@@ -61,7 +61,7 @@
         document.getElementById('profileTable').textContent = tbl;
         const t = db.tables[tbl];
         document.getElementById('profileRows').textContent = `(${t.rowCount.toLocaleString()} rows × ${stats.length} columns)`;
-        document.getElementById('profileNote').textContent = t.rowCount === 0 ? '空のテーブルです' : '';
+        document.getElementById('profileNote').textContent = t.rowCount === 0 ? i18nT('空のテーブルです') : '';
 
         const table = document.createElement('table');
         table.className = 'w-full text-xs border-collapse';
@@ -83,13 +83,13 @@
             nameBtn.className = 'font-mono text-blue-600 hover:underline profile-col-btn';
             nameBtn.dataset.column = st.column;
             nameBtn.textContent = st.column;
-            nameBtn.title = 'この列の分布を出すクエリをエディタへ';
+            nameBtn.title = i18nT('この列の分布を出すクエリをエディタへ');
             nameTd.appendChild(nameBtn);
             if (st.unique && st.rows > 0) {
                 const b = document.createElement('span');
                 b.className = 'ml-1 text-[9px] px-1 py-0.5 rounded border font-semibold bg-violet-100 text-violet-700 border-violet-200';
                 b.textContent = 'UQ';
-                b.title = 'この列の非NULL値はすべて異なる';
+                b.title = i18nT('この列の非NULL値はすべて異なる');
                 nameTd.appendChild(b);
             }
             tr.appendChild(nameTd);
@@ -134,7 +134,7 @@
     }
 
     function openProfile(tbl) {
-        if (!db.tables[tbl]) { showToast(`テーブル '${tbl}' がありません。`, true); return; }
+        if (!db.tables[tbl]) { showToast(i18nT('テーブル \'{0}\' がありません。', tbl), true); return; }
         renderProfile(tbl);
         openModal('profileModal');
     }
@@ -172,9 +172,9 @@
         const body = document.getElementById('erBody');
         const { names, edges, depth } = buildErModel();
         document.getElementById('erCount').textContent = `(${names.length} tables, ${edges.length} foreign keys)`;
-        document.getElementById('erNote').textContent = edges.length === 0 ? '外部キーはまだありません' : '';
+        document.getElementById('erNote').textContent = edges.length === 0 ? i18nT('外部キーはまだありません') : '';
         if (names.length === 0) {
-            body.innerHTML = '<div class="p-8 text-center text-gray-400 text-sm">テーブルがありません。</div>';
+            body.innerHTML = `<div class="p-8 text-center text-gray-400 text-sm">${i18nT('テーブルがありません。')}</div>`;
             return;
         }
 
@@ -308,13 +308,13 @@
     document.getElementById('openErBtn').addEventListener('click', openEr);
     document.getElementById('erCopyBtn').addEventListener('click', () => {
         const svg = document.querySelector('#erBody svg');
-        if (!svg) { showToast('図がありません。', true); return; }
+        if (!svg) { showToast(i18nT('図がありません。'), true); return; }
         const text = new XMLSerializer().serializeToString(svg);
         if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(text)
-                .then(() => showToast('SVG をコピーしました。'))
-                .catch(() => showToast('コピーに失敗しました。', true));
+                .then(() => showToast(i18nT('SVG をコピーしました。')))
+                .catch(() => showToast(i18nT('コピーに失敗しました。'), true));
         } else {
-            showToast('この環境ではコピーできません。', true);
+            showToast(i18nT('この環境ではコピーできません。'), true);
         }
     });

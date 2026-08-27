@@ -75,7 +75,7 @@
        if (filtered.length === 0) {
           if (reset) {
               els.resArea.innerHTML = `<div class="m-auto text-gray-500 text-sm">`
-                  + `「${escapeHtml(resultFilter)}」に一致する行がありません（全 ${currentResultData.length.toLocaleString()} 件）。</div>`;
+                  + `${i18nT('「{0}」に一致する行がありません（全 {1} 件）。', escapeHtml(resultFilter), currentResultData.length.toLocaleString())}</div>`;
           }
           return;
        }
@@ -207,7 +207,7 @@
         prettyBtn.onclick = () => { pre.textContent = JSON.stringify(parsed, null, 2); };
         document.getElementById('cellModalCopy').onclick = () => {
             if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(pre.textContent).then(() => showToast('セルの値をコピーしました。')).catch(() => {});
+                navigator.clipboard.writeText(pre.textContent).then(() => showToast(i18nT('セルの値をコピーしました。'))).catch(() => {});
             }
         };
         openModal('cellModal');
@@ -234,11 +234,11 @@
         if (editContext.editable) {
             badge.className = 'inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded border text-[11px] font-medium border-blue-200 bg-blue-50 text-blue-700';
             text.textContent = `Editable: ${editContext.table}`;
-            badge.title = `結果セルをダブルクリックすると ${editContext.table} を直接更新します（キー: ${editContext.keyCols.join(', ')}）`;
+            badge.title = i18nT('結果セルをダブルクリックすると {0} を直接更新します（キー: {1}）', editContext.table, editContext.keyCols.join(', '));
         } else {
             badge.className = 'inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded border text-[11px] font-medium border-gray-200 bg-gray-50 text-gray-400';
             text.textContent = 'Read-only';
-            badge.title = `直接編集できません: ${editContext.reason}`;
+            badge.title = i18nT('直接編集できません: {0}', editContext.reason);
         }
     }
 
@@ -262,9 +262,9 @@
         const keys = Object.keys(row);
         const col = keys[Number(td.dataset.c)];
         // キー列そのものの編集は行の同定を壊すので許さない（実クライアントも同様）
-        if (editContext.keyCols.includes(col)) { showToast('キー列は直接編集できません。', true); return; }
+        if (editContext.keyCols.includes(col)) { showToast(i18nT('キー列は直接編集できません。'), true); return; }
         const baseCol = editContext.colMap[col];
-        if (!baseCol) { showToast(`列 '${col}' は基底表の列ではないため編集できません。`, true); return; }
+        if (!baseCol) { showToast(i18nT('列 \'{0}\' は基底表の列ではないため編集できません。', col), true); return; }
 
         const original = { text: td.textContent, value: row[col] };
         const input = document.createElement('input');
@@ -322,8 +322,8 @@
         renderDisplay(true);
         renderTree();
         triggerAutoSave();
-        showToast(`${editContext.table}.${baseCol} を更新しました。`);
-        logToConsole('query', sqlSummary(sql), `1 行処理 · セル編集`, sql);
+        showToast(i18nT('{0}.{1} を更新しました。', editContext.table, baseCol));
+        logToConsole('query', sqlSummary(sql), i18nT('1 行処理 · セル編集'), sql);
     }
 
     els.resArea.addEventListener('dblclick', (e) => {
@@ -366,8 +366,8 @@
         // 空行を1つ足す。既定値・AUTO_INCREMENT はエンジン側が埋める
         const res = LuminaDB.query(`INSERT INTO ${editContext.table} DEFAULT VALUES`);
         if (res && res.error) { showToast(res.error, true); return; }
-        showToast(`${editContext.table} に行を追加しました。`);
-        logToConsole('query', `INSERT INTO ${editContext.table} DEFAULT VALUES`, '1 行処理 · 行追加', `INSERT INTO ${editContext.table} DEFAULT VALUES`);
+        showToast(i18nT('{0} に行を追加しました。', editContext.table));
+        logToConsole('query', `INSERT INTO ${editContext.table} DEFAULT VALUES`, i18nT('1 行処理 · 行追加'), `INSERT INTO ${editContext.table} DEFAULT VALUES`);
         renderTree();
         triggerAutoSave();
         runQuery();   // 追加行を含めて取り直す
@@ -385,8 +385,8 @@
         try { res = LuminaDB.query(sql, params); } catch (err) { res = { error: err.message }; }
         if (res && res.error) { showToast(res.error, true); logToConsole('error', sqlSummary(sql), res.error, sql); return; }
         selectedRowIdx = null;
-        showToast(`${editContext.table} から 1 行削除しました。`);
-        logToConsole('query', sqlSummary(sql), '1 行処理 · 行削除', sql);
+        showToast(i18nT('{0} から 1 行削除しました。', editContext.table));
+        logToConsole('query', sqlSummary(sql), i18nT('1 行処理 · 行削除'), sql);
         renderTree();
         triggerAutoSave();
         runQuery();

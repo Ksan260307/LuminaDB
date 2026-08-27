@@ -29,13 +29,13 @@
             const body = $('consoleBody');
             if (!body) return;
             if (entries.length === 0) {
-                body.innerHTML = '<div class="text-gray-600 italic">ログはまだありません。クエリを実行すると記録されます。</div>';
+                body.innerHTML = `<div class="text-gray-600 italic">${i18nT('ログはまだありません。クエリを実行すると記録されます。')}</div>`;
             } else {
                 body.innerHTML = entries.map((e, i) => {
                     const detail = e.detail ? ` <span class="text-gray-500">— ${escapeHtml(e.detail)}</span>` : '';
                     // SQL を持つ行はクリックでエディタへ再読込できる
                     const attrs = e.sql
-                        ? ` data-cidx="${i}" title="クリックでエディタに読込" class="leading-relaxed whitespace-pre-wrap break-words cursor-pointer hover:bg-gray-800 rounded px-1 -mx-1"`
+                        ? ` data-cidx="${i}" title="${i18nT('クリックでエディタに読込')}" class="leading-relaxed whitespace-pre-wrap break-words cursor-pointer hover:bg-gray-800 rounded px-1 -mx-1"`
                         : ` class="leading-relaxed whitespace-pre-wrap break-words"`;
                     return `<div${attrs}>`
                         + `<span class="text-gray-600">${e.time}</span> `
@@ -85,9 +85,9 @@
         if (copyBtn) copyBtn.addEventListener('click', () => {
             const text = entries.map(e => `${e.time} [${typeLabel(e.type)}] ${e.msg}${e.detail ? ' — ' + e.detail : ''}`).join('\n');
             if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(text).then(() => showToast('ログをコピーしました。')).catch(() => showToast('コピーに失敗しました。', true));
+                navigator.clipboard.writeText(text).then(() => showToast(i18nT('ログをコピーしました。'))).catch(() => showToast(i18nT('コピーに失敗しました。'), true));
             } else {
-                showToast('この環境ではコピーできません。', true);
+                showToast(i18nT('この環境ではコピーできません。'), true);
             }
         });
 
@@ -102,7 +102,7 @@
                 else els.query.value = entry.sql;
                 if (typeof updateHighlight === 'function') updateHighlight();
                 els.query.focus();
-                showToast('コンソールのクエリをエディタに読み込みました。');
+                showToast(i18nT('コンソールのクエリをエディタに読み込みました。'));
             }
         });
 

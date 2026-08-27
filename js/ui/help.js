@@ -750,8 +750,10 @@
 
       let matchCount = 0;
       const sections = helpData.map(group => {
+        // 表示は言語に合わせる。コマンド名と SQL 例の中の日本語（説明コメント）は
+        // 辞書にあれば英語へ差し替える。辞書に無いものはそのまま出る
         const items = group.cmds
-          .map(cmd => ({ cmd, q: cmd.sql.replace(/\{table\}/g, tbl) }))
+          .map(cmd => ({ cmd: { name: i18nT(cmd.name), sql: cmd.sql }, q: i18nT(cmd.sql).replace(/\{table\}/g, tbl) }))
           .filter(({ cmd, q }) => !termLower || cmd.name.toLowerCase().includes(termLower) || q.toLowerCase().includes(termLower));
         if (items.length === 0) return '';
         matchCount += items.length;
@@ -769,7 +771,7 @@
       const noRes = document.getElementById('helpNoResults');
       if (noRes) noRes.classList.toggle('hidden', matchCount > 0);
       const countEl = document.getElementById('helpSearchCount');
-      if (countEl) countEl.textContent = term ? `${matchCount} 件ヒット` : '';
+      if (countEl) countEl.textContent = term ? i18nT('{0} 件ヒット', matchCount) : '';
     }
 
     // 検索ボックスのワイヤリング（入力で絞り込み・Esc/✕でクリア・モーダル表示時に自動フォーカス）

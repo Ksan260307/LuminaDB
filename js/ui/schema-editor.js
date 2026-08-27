@@ -229,14 +229,14 @@
 
         const activeCols = editingSchema.cols.filter(c => !c.isDeleted && c.newName !== '');
         if(activeCols.length === 0) {
-            errorEl.textContent = "テーブルには少なくとも1つのカラムが必要です。";
+            errorEl.textContent = i18nT('テーブルには少なくとも1つのカラムが必要です。');
             errorEl.classList.remove('hidden');
             return;
         }
 
         const names = activeCols.map(c => c.newName.toLowerCase());
         if(new Set(names).size !== names.length) {
-            errorEl.textContent = "カラム名が重複しています。";
+            errorEl.textContent = i18nT('カラム名が重複しています。');
             errorEl.classList.remove('hidden');
             return;
         }
@@ -279,11 +279,11 @@
             // --- 制約の適用（engine-ddl の CREATE TABLE / ADD 制約と同じ正規化・検証） ---
             const lc = s => s.toLowerCase();
             const pks = activeCols.filter(c => c.pk);
-            if (pks.length > 1) throw new Error("PRIMARY KEY は1カラムのみ指定できます。");
+            if (pks.length > 1) throw new Error(i18nT('PRIMARY KEY は1カラムのみ指定できます。'));
             const pkCol = pks.length === 1 ? lc(pks[0].newName) : null;
 
             const ais = activeCols.filter(c => c.autoInc);
-            if (ais.length > 1) throw new Error("AUTO_INCREMENT は1カラムのみ指定できます。");
+            if (ais.length > 1) throw new Error(i18nT('AUTO_INCREMENT は1カラムのみ指定できます。'));
             const aiCol = ais.length === 1 ? lc(ais[0].newName) : null;
 
             // CREATE TABLE と同様に PK 列は uniqueCols から除外する
@@ -332,14 +332,14 @@
 
             renderTree();
             document.getElementById('schemaModal').classList.add('hidden');
-            showToast(`Table '${tName}' のスキーマを更新しました。`);
+            showToast(i18nT('Table \'{0}\' のスキーマを更新しました。', tName));
             triggerAutoSave();
         } catch (e) {
             // ロールバック
             backupTableObj.rebuildIndices();
             db.tables[tName] = backupTableObj;
 
-            errorEl.textContent = `エラー: ${e.message}`;
+            errorEl.textContent = i18nT('エラー: {0}', e.message);
             errorEl.classList.remove('hidden');
         }
     });

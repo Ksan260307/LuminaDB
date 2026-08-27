@@ -689,10 +689,10 @@
           t(`V45J ${aSql} WHERE ${pSql} GROUP BY g, id % 3`, () => {
             const got = rows(`SELECT g, id % 3 AS k, ${aSql} AS r FROM v45_f WHERE ${pSql} GROUP BY g, id % 3 ORDER BY g, k`);
             const m = new Map();
-            kept().forEach(r => { const key = r.g + ' ' + (r.id % 3);
+            kept().forEach(r => { const key = r.g + '\0' + (r.id % 3);
               if (!m.has(key)) m.set(key, []); m.get(key).push(r); });
             const want = [...m.keys()].sort().map(key => {
-              const [g, k] = key.split(' ');
+              const [g, k] = key.split('\0');
               return { g, k: Number(k), r: aFn(m.get(key)) };
             });
             return eq(got, want);

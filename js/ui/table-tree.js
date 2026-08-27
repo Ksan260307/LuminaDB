@@ -35,7 +35,7 @@
         const btn = document.createElement('button');
         btn.className = 'w-full text-left px-2 py-0.5 rounded hover:bg-gray-100 transition-colors flex items-center gap-1.5 group/col column-insert-btn';
         btn.dataset.column = col;
-        btn.title = 'クリックでカラム名をエディタへ挿入';
+        btn.title = i18nT('クリックでカラム名をエディタへ挿入');
 
         const nameEl = document.createElement('span');
         nameEl.className = 'text-xs text-gray-700 font-mono truncate';
@@ -95,17 +95,17 @@
         const li = document.createElement('li');
         li.innerHTML = `
         <div class="flex justify-between items-center group">
-          <button class="text-gray-400 hover:text-gray-700 px-1 shrink-0 tree-toggle-btn" data-table="${tbl}" title="カラムを表示">
+          <button class="text-gray-400 hover:text-gray-700 px-1 shrink-0 tree-toggle-btn" data-table="${tbl}" title="${i18nT('カラムを表示')}">
             <svg class="w-3 h-3 transition-transform ${isOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M9 5l7 7-7 7"></path></svg>
           </button>
           <button class="text-gray-600 hover:text-blue-600 text-sm flex justify-between flex-1 text-left px-1.5 py-1.5 rounded hover:bg-gray-100 font-medium transition-colors table-select-btn" data-table="${tbl}">
             <span>${tbl}</span>
             <span class="text-[10px] text-gray-400 bg-gray-50 border border-gray-200 px-1.5 rounded-full">${db.tables[tbl].rowCount}</span>
           </button>
-          <button class="text-gray-400 hover:text-blue-600 p-1.5 opacity-0 group-hover:opacity-100 transition-opacity profile-btn" data-table="${tbl}" title="列プロファイル（中身の要約）">
+          <button class="text-gray-400 hover:text-blue-600 p-1.5 opacity-0 group-hover:opacity-100 transition-opacity profile-btn" data-table="${tbl}" title="${i18nT('列プロファイル（中身の要約）')}">
              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path></svg>
           </button>
-          <button class="text-gray-400 hover:text-blue-600 p-1.5 opacity-0 group-hover:opacity-100 transition-opacity edit-schema-btn" data-table="${tbl}" title="Edit Schema">
+          <button class="text-gray-400 hover:text-blue-600 p-1.5 opacity-0 group-hover:opacity-100 transition-opacity edit-schema-btn" data-table="${tbl}" title="${i18nT('スキーマを編集')}">
              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
           </button>
         </div>`;
@@ -118,7 +118,7 @@
       if (csvSel) {
           const opt = document.createElement('option');
           opt.value = '__new__';
-          opt.textContent = '＋ 新しい表を作る';
+          opt.textContent = i18nT('＋ 新しい表を作る');
           // 末尾に置く（既存表を既定の取り込み先にしたいので先頭にはしない）
           csvSel.appendChild(opt);
           if (typeof syncCsvNewTableRow === 'function') syncCsvNewTableRow();
@@ -131,8 +131,8 @@
         else {
           note.classList.remove('hidden');
           note.textContent = shownTables === 0
-              ? `「${schemaSearchText}」に一致する表・列はありません（全 ${totalTables} 表）。`
-              : `${shownTables} / ${totalTables} 表を表示中`;
+              ? i18nT('「{0}」に一致する表・列はありません（全 {1} 表）。', schemaSearchText, totalTables)
+              : i18nT('{0} / {1} 表を表示中', shownTables, totalTables);
         }
       }
 
@@ -231,22 +231,22 @@
         if (!menu) return;
         const run = (sql) => { setQueryValue(sql); runQuery(); };
         const items = [
-            { label: 'データを見る（先頭 100 行）', act: () => run(`SELECT * FROM ${table} LIMIT 100`) },
-            { label: '件数を数える', act: () => run(`SELECT COUNT(*) AS rows FROM ${table}`) },
-            { label: 'DDL を表示', act: () => run(`SHOW CREATE TABLE ${table}`) },
-            { label: '列の一覧', act: () => run(`DESCRIBE ${table}`) },
-            { label: '列プロファイル', act: () => { if (typeof openProfile === 'function') openProfile(table); } },
-            { label: 'スキーマを編集', act: () => openSchemaEditor(table) },
-            { label: '表名をコピー', act: () => {
+            { label: i18nT('データを見る（先頭 100 行）'), act: () => run(`SELECT * FROM ${table} LIMIT 100`) },
+            { label: i18nT('件数を数える'), act: () => run(`SELECT COUNT(*) AS rows FROM ${table}`) },
+            { label: i18nT('DDL を表示'), act: () => run(`SHOW CREATE TABLE ${table}`) },
+            { label: i18nT('列の一覧'), act: () => run(`DESCRIBE ${table}`) },
+            { label: i18nT('列プロファイル'), act: () => { if (typeof openProfile === 'function') openProfile(table); } },
+            { label: i18nT('スキーマを編集'), act: () => openSchemaEditor(table) },
+            { label: i18nT('表名をコピー'), act: () => {
                 if (navigator.clipboard && navigator.clipboard.writeText) {
-                    navigator.clipboard.writeText(table).then(() => showToast(`'${table}' をコピーしました。`)).catch(() => {});
+                    navigator.clipboard.writeText(table).then(() => showToast(i18nT('\'{0}\' をコピーしました。', table))).catch(() => {});
                 }
             } },
             { sep: true },
-            { label: '表を削除', danger: true, act: () => {
+            { label: i18nT('表を削除'), danger: true, act: () => {
                 // 破壊的操作なのでエディタへ置くだけにし、実行はユーザーに委ねる
                 setQueryValue(`DROP TABLE ${table}`);
-                showToast(`DROP 文をエディタへ入れました。実行すると ${table} は消えます。`, true);
+                showToast(i18nT('DROP 文をエディタへ入れました。実行すると {0} は消えます。', table), true);
             } }
         ];
         menu.innerHTML = '';
