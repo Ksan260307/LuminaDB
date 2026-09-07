@@ -8,9 +8,17 @@
     }
     // 結果セットの書き出し系ボタンをまとめて有効/無効にする。
     // 5 つは「書き出し ▾」メニューの中にあるので、開くボタンも一緒に切り替える
-    function setResultExportEnabled(on) {
-      ['exportCsvBtn', 'exportJsonBtn', 'copyMdBtn', 'copyTsvBtn', 'copyInsertBtn', 'exportMenuBtn']
+    // why: 押せないときの理由。
+    // 押せない状態の説明が「絞り込み後の全行が対象です」のままだったので、
+    // **何をするか**は書いてあるのに**なぜ今は押せないか**はどこにも無かった
+    // （隣の「比較」は「先に 📌 で結果を留めてください」と言えている）。
+    const EXPORT_TIP_ON = () => i18nT('絞り込み後の全行が対象です（画面に出す件数の設定は影響しません）');
+    function setResultExportEnabled(on, why) {
+      ['exportCsvBtn', 'exportJsonBtn', 'exportReportBtn', 'copyMdBtn', 'copyTsvBtn', 'copyInsertBtn', 'exportMenuBtn']
           .forEach(id => { const el = document.getElementById(id); if (el) el.disabled = !on; });
+      const btn = document.getElementById('exportMenuBtn');
+      if (btn) btn.title = on ? EXPORT_TIP_ON()
+          : (why || i18nT('書き出せる表がありません。SELECT を実行すると押せるようになります。'));
       if (!on && typeof closeExportMenu === 'function') closeExportMenu();
     }
 
@@ -54,8 +62,114 @@
         document.addEventListener('click', (e) => {
             if (!e.target.closest || (!e.target.closest('#exportMenu') && !e.target.closest('#exportMenuBtn'))) closeExportMenu();
         });
-        document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeExportMenu(); });
+        // Esc は dismiss.js が 1 か所で捌く（ここで直に拾うと、
+        // モーダルを閉じたときにこのメニューまで巻き添えで閉じる）
+        luminaRegisterDismiss({
+            name: 'exportMenu',
+            priority: LUMINA_DISMISS_PRIORITY.popover,
+            isOpen: () => menu && !menu.classList.contains('hidden'),
+            close: closeExportMenu
+        });
     })();
+
+    // ------------------------------------------------------------------
+    // 実行の結末を支援技術へ伝える。
+    //
+    // 画面には件数・所要時間・結果の表が出るが、そのどれも aria-live 領域では
+    // なかった。実測すると、実行しても失敗しても読み上げは**完全に無音**で、
+    // 唯一の aria-live であるトーストは SELECT の成功では鳴らない。
+    // スクリーンリーダーで使う人は Ctrl+Enter を押したあと、
+    // 「3 件返ったのか、表が無くて落ちたのか」を自分で探しに行くしかなかった。
+    //
+    // 短く、要点だけを読ませる（表の中身は結果領域を辿れば読める）。
+    // aria-atomic="true" なので、毎回全文が読み直される
+    // ------------------------------------------------------------------
+    function announceResult(text) {
+        const el = document.getElementById('resultAnnounce');
+        if (!el) return;
+        // 同じ文言が続くと読み上げが起きない環境があるので、末尾に不可視の差を作る
+        el.textContent = (el.textContent === text) ? text + '​' : text;
+    }
+
+    // 結果セット / 状態行 / エラーのそれぞれに合った 1 文を作る
+    function announceQueryOutcome(res, sql) {
+        try {
+            if (!res) return;
+            if (res.error) {
+                announceResult(i18nT('エラー: {0}', String(res.error)));
+                return;
+            }
+            const rows = Array.isArray(res.data) ? res.data : [];
+            const ms = res.executionTime !== undefined ? String(res.executionTime) : null;
+            if (isResultSet(rows)) {
+                announceResult(rows.length === 0
+                    ? i18nT('該当する行はありません。')
+                    : i18nT('{0} 件取得しました{1}。', rows.length.toLocaleString(), ms ? i18nT('（{0} ms）', ms) : ''));
+            } else {
+                const msg = rows.length > 0 && rows[0].Message ? String(rows[0].Message) : i18nT('完了しました。');
+                announceResult(msg);
+            }
+        } catch (e) { /* 読み上げが作れなくても実行は妨げない */ }
+    }
+
+    // 読み取り専用のあいだ、状態バーに印を出す。
+    //
+    // SET read_only = ON はリファレンスから 1 クリックで実行できるのに、
+    // 入ったことを示すものが画面に何も無かった。以降の書き込みが全部
+    // 「Database is in read-only mode」で落ちるが、なぜそうなったかは判らない
+    function refreshReadOnlyBadge() {
+        const el = document.getElementById('readOnlyBadge');
+        if (!el) return;
+        // 文言は JS 側で入れる。この帯は data-i18n-skip の中（実行時に数字が変わる
+        // 領域なので DOM 走査の対象外）なので、辞書の自動差し替えが届かない
+        el.textContent = db.readOnlyLocked ? i18nT('読み取り専用（固定）') : i18nT('読み取り専用');
+        el.title = db.readOnlyLocked
+            ? i18nT('このページを組み込んだ側が固定しています。SQL からは解除できません。')
+            : i18nT('SET read_only = OFF で解除できます');
+        el.classList.toggle('hidden', !db.readOnly);
+        // ワーカー実行も書き込みを通さない。押せるままだと
+        // 「本体では断られたので裏で回す」という抜け道に見えてしまう
+        const bgBtn = document.getElementById('bgRunBtn');
+        if (bgBtn) {
+            bgBtn.classList.toggle('opacity-50', !!db.readOnly);
+            bgBtn.title = db.readOnly
+                ? i18nT('読み取り専用のあいだ、ワーカーでも書き込みは通りません。')
+                : i18nT('別スレッドで実行する（画面を止めない）');
+        }
+    }
+    window.refreshReadOnlyBadge = refreshReadOnlyBadge;
+    // 錠を掛け外ししたら、いま出ている結果の編集可否も当て直す。
+    // 帯だけ変えて grid をそのままにすると、
+    // 「読み取り専用」と「編集可」が同じ並びに出たままになる
+    window.luminaSyncEditableWithLock = function () {
+        if (typeof setEditContext !== 'function') return;
+        setEditContext(lastResultSql, lastResultSql ? undefined : 'no result');
+        if (typeof renderDisplay === 'function' && currentResultData) renderDisplay(true);
+    };
+    // 起動直後にも当てる（保存データを読んだ結果が読み取り専用のことがある）
+    try { refreshReadOnlyBadge(); } catch (e) { /* まだ帯が無ければ次回に任せる */ }
+
+    // エラーの置き場所。
+    //
+    // それまでは `m-auto text-center` で結果領域のど真ん中に置いていた。
+    // 波線が引かれるのは編集欄（画面の上）なので、文面はそこから
+    // 300px ほど下の、横も中央という**一番遠い場所**に出ていた。
+    // 左上へ寄せて編集欄の真下に着けると、赤い線と文面が一続きに読める
+    const ERR_BOX = 'w-full max-w-3xl text-left p-4';
+
+    // 実行時間の見せ方。
+    //
+    // エンジンは常に小数 2 桁で返すので、17,807.10 ms と 0.20 ms が
+    // 同じ書式・同じ桁数で並んでいた。桁が違えば読み方も違う
+    function formatMs(ms) {
+        const n = Number(ms);
+        if (!Number.isFinite(n)) return String(ms);
+        if (n >= 60000) return i18nT('{0} 分 {1} 秒', Math.floor(n / 60000), Math.round((n % 60000) / 1000));
+        if (n >= 1000) return i18nT('{0} 秒', (n / 1000).toFixed(n >= 10000 ? 0 : 1));
+        if (n >= 10) return i18nT('{0} ms', Math.round(n));
+        return i18nT('{0} ms', n.toFixed(2));
+    }
+    window.luminaFormatMs = formatMs;
 
     // ログ表示用にSQLを1行へ畳んで長さを制限する
     function sqlSummary(sql) {
@@ -68,6 +182,14 @@
     // ように Result という列名を持つ**本物の結果セット**が状態行と誤判定され、
     // 書き出し・コピーの5ボタンが理由も出さずに無効化されていた。
     // 状態行は必ず {Result, Message} の2キーだけなので、そこまで見て判定する
+    // いま出ている結果が「並べ替えてはいけないもの」か。
+    // 実行計画は Step の順に読むもので、Details で並べ替えると意味が壊れる
+    window.currentResultOrdered = false;
+    function markResultOrdered(sql) {
+        window.currentResultOrdered = /^\s*explain\b/i.test(String(sql || ''));
+    }
+    window.markResultOrdered = markResultOrdered;
+
     function isStatusRows(data) {
       if (!Array.isArray(data) || data.length === 0) return false;
       const k = Object.keys(data[0]);
@@ -78,6 +200,178 @@
     }
     window.isStatusRows = isStatusRows;
     window.isResultSet = isResultSet;
+
+    // ------------------------------------------------------------------
+    // エラーが起きた場所をエディタで指す
+    //
+    // エンジンのメッセージは「何が悪いか」は言うが「どこが悪いか」は言わない。
+    // 20 文のスクリプトで 'Column x not found' とだけ出ても、目で探すしかなかった。
+    // locateSqlError（editor.js）が当てた範囲に波線を引き、結果領域からも飛べるようにする
+    // ------------------------------------------------------------------
+    function markSqlError(message, statement) {
+        if (typeof setSqlErrorRange !== 'function') return null;
+        // エディタの中身に対して位置を出す。sqlOverride で走らせた文も
+        // 元はエディタに書いてあるので、そこを探せば当たる
+        const range = locateSqlError(els.query.value, message, statement);
+        return setSqlErrorRange(range);
+    }
+
+    // 「エラー箇所へ」のリンク。範囲を当てられなかったときは出さない
+    // （押しても何も起きないボタンは、無いほうがましなので）
+    // ------------------------------------------------------------------
+    // エンジンのエラーに、表示言語での補足を 1 行添える。
+    //
+    // エンジンのメッセージは表示言語にかかわらず英語で返す（他のデータベースの
+    // メッセージと見比べられるように、という決めごと。README にも書いてある）。
+    // ただ「英語だから直せない」ではなく「英語のまま、何をすればよいかが判らない」
+    // のが実際の詰まりどころなので、原文はそのまま出して、下に読み方を足す。
+    //
+    // 当てはまるものが無ければ何も出さない（当てずっぽうを出さない）。
+    // 日本語表示なら日本語、英語表示なら英語で出るので、
+    // 英語で使っている人にも「次にどうするか」は届く
+    // ------------------------------------------------------------------
+    const SQL_ERROR_HINTS = [
+        [/Table '([^']+)' not found/i,
+            () => i18nT('表の名前が違うか、まだ作られていません。左のツリーに一覧があります（SHOW TABLES でも出ます）。')],
+        [/Column '([^']+)' not found/i,
+            (m, sql) => {
+                // FROM が無い SELECT で列が見つからないのは、たいてい
+                // 「列名の誤り」ではなく「FROM の書き忘れ」。
+                //   SELECT id users  →  Column 'id' not found.
+                // 原因のほうを先に言う
+                if (/^\s*select\b/i.test(String(sql || '')) && !/\bfrom\b/i.test(String(sql || ''))) {
+                    return i18nT('この文に FROM がありません。どの表から読むのかを FROM で指定してください（例: SELECT {0} FROM 表名）。', m[1]);
+                }
+                return i18nT('列名が違うか、その表には無い列です。表名をクリックすると列の一覧が出ます。');
+            }],
+        [/Function '([^']+)' does not exist/i,
+            () => i18nT('関数名が違います。Help（コマンドリファレンス）で似た名前を探せます。')],
+        [/requires an OVER clause/i,
+            () => i18nT('ウィンドウ関数は OVER (...) が要ります。例: ROW_NUMBER() OVER (ORDER BY id)')],
+        [/Malformed expression/i,
+            () => i18nT('式の形が崩れています。括弧の閉じ忘れ・引用符の閉じ忘れ・演算子の右側が空、のどれかが多いです（エディタが括弧の対応を色で示します）。')],
+        [/Syntax Error/i,
+            () => i18nT('その位置の綴りと区切りを見てください。赤い波線がある場合はそこが原因です。')],
+        [/Type mismatch/i,
+            () => i18nT('列の型と入れようとした値が合いません。CAST(値 AS 型) で揃えられます。')],
+        [/(?:Foreign key constraint failed|violates foreign key)/i,
+            () => i18nT('参照先に無い値を入れようとしています。先に参照先の行を作るか、参照先の値に合わせてください。')],
+        [/(?:UNIQUE|PRIMARY KEY) constraint failed|Duplicate entry|already exists in column/i,
+            () => i18nT('既にある値と重なっています。値を変えるか、INSERT の代わりに UPSERT（ON CONFLICT）を使ってください。')],
+        [/NOT NULL constraint failed/i,
+            () => i18nT('その列は空にできません。値を入れるか、既定値を決めてください。')],
+        [/statement timeout|exceeded .* ms/i,
+            () => i18nT('時間の上限に達しました。WHERE で絞る / LIMIT を付ける / 対象の列に索引を作る / ⧉ ワーカーで実行する、のいずれかを試してください。どうしても最後まで走らせたいときだけ SET statement_timeout = 0 で上限を外せます（外すと止める手段がありません）。')],
+        [/read-only/i,
+            () => i18nT('読み取り専用にしているので、書き込みは通りません。')],
+        [/Correlated subquery failed/i,
+            () => i18nT('相関サブクエリの中でエラーが起きています。内側だけを取り出して、単独で実行してみてください。')]
+    ];
+
+    // エラー文に対する補足の HTML（無ければ空文字）
+    // 全角の記号 -> 半角。日本語入力のまま SQL を打つと必ず混ざる。
+    // 括弧・カンマ・引用符・空白・演算子・セミコロンが対象
+    const FULLWIDTH_MAP = {
+        '（': '(', '）': ')', '，': ',', '、': ',', '；': ';', '：': ':',
+        '＝': '=', '＜': '<', '＞': '>', '＊': '*', '＋': '+', '－': '-', '／': '/',
+        '＇': "'", '’': "'", '‘': "'", '”': '"', '“': '"', '｀': '`',
+        '［': '[', '］': ']', '｛': '{', '｝': '}', '％': '%', '｜': '|', '　': ' ',
+        '．': '.', '！': '!', '＆': '&', '＿': '_', '＠': '@', '＃': '#', '＄': '$', '？': '?'
+    };
+    const FULLWIDTH_RE = new RegExp('[' + Object.keys(FULLWIDTH_MAP).join('') + ']', 'g');
+
+    // 文字列リテラルの中は触らない（'（テスト）' はそのままでよい）。
+    // 引用符そのものが全角だと literal を認識できないので、素朴に
+    // 「半角の ' " ` に挟まれた範囲」だけを避ける
+    function maskSqlStrings(sql) {
+        return String(sql).replace(/'(?:[^']|'')*'|"(?:[^"])*"|`(?:[^`])*`/g, (m) => ' '.repeat(m.length));
+    }
+
+    // SQL の外側（＝リテラルでない場所）にある全角記号を拾う
+    function fullwidthOutsideStrings(sql) {
+        const masked = maskSqlStrings(sql);
+        const hits = new Set();
+        let m;
+        FULLWIDTH_RE.lastIndex = 0;
+        while ((m = FULLWIDTH_RE.exec(masked))) hits.add(m[0]);
+        return [...hits];
+    }
+
+    // 全角記号を半角へ直した SQL（リテラルの中は残す）
+    function normalizeFullwidth(sql) {
+        const s = String(sql);
+        const masked = maskSqlStrings(s);
+        let out = '';
+        for (let i = 0; i < s.length; i++) {
+            // masked が空白に潰されている位置＝リテラルの中なので触らない
+            const inLiteral = masked[i] === ' ' && s[i] !== ' ' && s[i] !== '　';
+            out += (!inLiteral && FULLWIDTH_MAP[s[i]]) ? FULLWIDTH_MAP[s[i]] : s[i];
+        }
+        return out;
+    }
+
+    // 文が 2 つ以上あるか（素朴に、リテラルの外のセミコロンを数える）
+    function looksMultiStatement(sql) {
+        const masked = maskSqlStrings(String(sql)).replace(/--[^\n]*/g, '');
+        return masked.replace(/;\s*$/, '').indexOf(';') !== -1;
+    }
+
+    // エラーの手掛かり。メッセージだけでなく **書かれた SQL 本文**も見る。
+    //
+    // 以前はメッセージしか渡していなかったので、日本語入力で混ざった全角の
+    // 「（」「、」「’」も、複文も、区別なく「式の形が崩れています」で片付いていた。
+    // いちばん多い詰まり方に、いちばん一般的な助言しか返せていなかったことになる
+    function renderErrorHintHtml(msg, sql) {
+        const text = String(msg || '');
+        const wrap = (html, extra) =>
+            `<div class="mt-2 text-xs text-gray-600 max-w-xl">${html}${extra || ''}</div>`;
+
+        if (sql) {
+            const fw = fullwidthOutsideStrings(sql);
+            if (fw.length > 0) {
+                const fixed = normalizeFullwidth(sql);
+                lastFullwidthFix = fixed;
+                return wrap(
+                    escapeHtml(i18nT('全角の記号が混ざっています: {0}。SQL の記号は半角で書きます（文字列の中はそのままで構いません）。',
+                        fw.map(c => `「${c}」`).join(' '))),
+                    `<div class="mt-1.5"><button type="button" id="fixFullwidthBtn"`
+                    + ` class="text-xs px-2 py-1 rounded border border-blue-300 text-blue-700 bg-blue-50 hover:bg-blue-100">`
+                    + `${escapeHtml(i18nT('半角に直す'))}</button></div>`);
+            }
+            if (looksMultiStatement(sql) && /Malformed expression|Syntax Error/i.test(text)) {
+                return wrap(escapeHtml(i18nT('文が 2 つ以上あります。画面の実行（Ctrl+Enter）はまとめて流せますが、JS API から 1 本ずつ渡すときは LuminaDB.exec(script) を使ってください。')));
+            }
+        }
+
+        for (const [re, make] of SQL_ERROR_HINTS) {
+            // 助言によっては、文そのものを見て言い方を変える（FROM の書き忘れなど）
+            const m = re.exec(text);
+            if (m) return wrap(escapeHtml(make(m, sql)));
+        }
+        return '';
+    }
+
+    // 「半角に直す」で入れ替える中身（直前に組み立てたもの）
+    let lastFullwidthFix = null;
+    document.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('#fixFullwidthBtn');
+        if (!b || lastFullwidthFix === null) return;
+        loadIntoEditor(lastFullwidthFix);
+        lastFullwidthFix = null;
+        showToast(i18nT('記号を半角に直しました。もう一度実行してください。'));
+        els.query.focus();
+    });
+
+    function renderErrorJumpHtml() {
+        if (typeof luminaSqlErrorRange !== 'function' || !luminaSqlErrorRange()) return '';
+        return `<button type="button" id="errorJumpBtn"`
+            + ` class="mt-3 text-xs border border-red-300 bg-red-50 hover:bg-red-100 text-red-700 px-3 py-1.5 rounded transition-colors">`
+            + `${escapeHtml(i18nT('エラー箇所へ移動'))}</button>`;
+    }
+    function bindErrorJump() {
+        const b = document.getElementById('errorJumpBtn');
+        if (b) b.addEventListener('click', () => { if (typeof focusSqlError === 'function') focusSqlError(); });
+    }
 
     // 複数文スクリプトの結果セット群。タブで切り替える。
     // 要素は成功なら { sql, data }、失敗なら { sql, error }。
@@ -130,22 +424,35 @@
         // 「エラー」の見出しを付けて、何を読まされているのかを明示する。
         // エンジンのメッセージは英語なので、見出しが無いと結果セットとの区別が付きにくい。
         // XSS対策: SQL・エラーメッセージともユーザー入力由来なのでエスケープする
-        els.resArea.innerHTML = `<div class="m-auto text-sm font-mono max-w-full overflow-auto p-4">`
+        setResultSource(s.sql);
+        els.resArea.innerHTML = `<div class="w-full text-sm font-mono max-w-full overflow-auto p-4">`
             + `<div class="text-red-600 font-semibold mb-1">${escapeHtml(i18nT('エラー'))}</div>`
             + `<div class="text-red-600 font-medium mb-2">${escapeHtml(s.error)}</div>`
             + `<div class="text-gray-600 text-xs whitespace-pre-wrap">${escapeHtml(s.sql)}</div>`
+            + renderErrorJumpHtml()
             + `</div>`;
+        // タブを切り替えたら、エディタの波線もその文へ移す
+        markSqlError(s.error, s.sql);
+        announceResult(i18nT('エラー: {0}', String(s.error)));
+        bindErrorJump();
         currentResultData = [];
-        setEditContext(null);
-        setResultExportEnabled(false);
+        setEditContext(null, 'no result');
+        setResultExportEnabled(false, i18nT('この文はエラーで終わりました。書き出せる表がありません。'));
         els.mRows.textContent = '---';
         renderResultTabs();
         return;
       }
       currentResultData = s.data;
       currentSort = { col: null, asc: true };
+      setResultSource(s.sql);
+      markResultOrdered(s.sql);
+      setRowsMetricKind(isResultSet(s.data) ? 'rows' : 'affected');
+      // この結果を出した文。セルからの絞り込みはこれを包んで組み立てる
+      lastResultSql = isResultSet(s.data) ? s.sql : null;
+      if (typeof clearSqlErrorRange === 'function') clearSqlErrorRange();
       renderDisplay(true);
-      setResultExportEnabled(isResultSet(s.data) && s.data.length > 0);
+      setResultExportEnabled(isResultSet(s.data) && s.data.length > 0,
+          isResultSet(s.data) ? i18nT('返ってきた行が 0 件です。') : i18nT('この文は表を返しません（実行の結末だけです）。'));
       els.mRows.textContent = s.data.length.toLocaleString();
       renderResultTabs();
     }
@@ -188,7 +495,15 @@
     // テストが呼ぶ runQuery() の契約は変えていない
     // ------------------------------------------------------------------
     const SLOW_HINT_MS = 1500;   // これを超えたらワーカー実行を案内する
+    // 「古い写しの上に書く」ことを一度断ったか。毎回止めると邪魔になる
+    let staleWriteAcked = false;
     function setRunBusy(on) {
+        // 走り始めたら、前の実行について出していた知らせを畳む。
+        // 残しておくと、新しい結果の手前に**別の実行の話**が重なって出る
+        if (on) {
+            if (typeof clearToasts === 'function') clearToasts();
+            if (typeof luminaCommitTabName === 'function') luminaCommitTabName();
+        }
         const run = document.getElementById('executeBtn');
         const bg = document.getElementById('bgRunBtn');
         if (run) {
@@ -199,6 +514,81 @@
         if (bg) bg.disabled = on;
         const area = document.getElementById('resultsContainer');
         if (area) area.setAttribute('aria-busy', on ? 'true' : 'false');
+    }
+
+    // ------------------------------------------------------------------
+    // 一度待たされたクエリは、次から裏で走らせる。
+    //
+    // これまでは「Run ⧉ で実行すると固まりません」と案内するだけだった。
+    // 案内を読んでボタンを覚えて次から押し分ける、というのは
+    // **こちらが知っていることを利用者に肩代わりさせている**。
+    // 同じクエリが前回 1.5 秒かかったのなら、今回もかかると判って呼んでいる。
+    //
+    // 条件は 3 つ。ひとつでも欠けたら従来どおり同期で走る:
+    //   ・前回の実測が閾値を超えている（推測ではなく、この端末での実測）
+    //   ・全ての文が参照系（書き込みはメインスレッドの担当。唯一の正を割らない）
+    //   ・ワーカーが使える（file:// では使えない）
+    // 勝手に切り替わったことは必ずコンソールへ書く（黙って経路が変わらない）。
+    // ------------------------------------------------------------------
+    // 正規化した SQL -> 直近の実測 ms。この 1 セッションのあいだだけ覚える
+    const slowQuerySeen = new Map();
+    const SLOW_MEMO_MAX = 200;
+    // 文字の並びではなく「どの表を、どういう形で読むか」で覚える。
+    // 以前は空白を畳んだ SQL そのものを鍵にしていたので、
+    // `LIMIT 10` を `LIMIT 20` に変えるだけで前回の実測を見失い、
+    // また 3 秒固まるところからやり直しになっていた。
+    // 数値リテラル・文字列リテラルは形に含めない
+    const normalizeForMemo = (sql) => String(sql)
+        .replace(/'(?:[^'\\]|\\.|'')*'/g, "'?'")   // 文字列リテラル
+        .replace(/\b\d+(?:\.\d+)?\b/g, '?')         // 数値リテラル
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+
+    // 実測が無いときの見当。
+    //
+    // 「前回かかったから次は裏で」は、**初回の 1 回は必ず固まる**という意味でもある。
+    // 3.4 秒のあいだ画面は完全に止まり、中止も出ない（中止はワーカー経路にしか無い）。
+    // 実測が無くても、読む対象が大きければ最初から裏で走らせる。
+    // 参照系に限るので、唯一の正（メインスレッド側の db）は割らない
+    const BIG_SCAN_ROWS = 200000;   // 参照する表の合計行数がこれを超えたら裏で走らせる
+    function estimatedScanRows(sql) {
+        try {
+            const names = Object.keys(db.tables);
+            const low = String(sql).toLowerCase();
+            let total = 0;
+            for (const n of names) {
+                if (n.startsWith('__tmp_')) continue;
+                // 語として現れる表だけ数える（`users` が `users_old` に当たらないように）
+                if (new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(low)) {
+                    total += db.tables[n].rowCount || 0;
+                }
+            }
+            return total;
+        } catch (e) { return 0; }
+    }
+
+    function rememberDuration(sql, ms) {
+        const key = normalizeForMemo(sql);
+        if (!key) return;
+        // 覚えすぎない。古いものから捨てる（Map は挿入順）
+        if (slowQuerySeen.size >= SLOW_MEMO_MAX && !slowQuerySeen.has(key)) {
+            slowQuerySeen.delete(slowQuerySeen.keys().next().value);
+        }
+        slowQuerySeen.set(key, ms);
+    }
+
+    function shouldAutoWorker(sql) {
+        if (typeof isTesting !== 'undefined' && isTesting) return false;
+        const prev = slowQuerySeen.get(normalizeForMemo(sql));
+        // 実測が無くても、読む対象が大きいなら裏で走らせる（初回の固まりを避ける）
+        const big = prev === undefined && estimatedScanRows(sql) >= BIG_SCAN_ROWS;
+        if (!(prev >= SLOW_HINT_MS) && !big) return false;
+        if (typeof LuminaDB === 'undefined' || !LuminaDB.worker || !LuminaDB.worker.supported()) return false;
+        try {
+            const stmts = db.splitStatements(sql);
+            return stmts.length > 0 && stmts.every(st => db._isReadOnlyStatement(st));
+        } catch (e) { return false; }
     }
 
     // 画面から呼ぶ実行。busy を 1 タスク分見せてから同期実行する
@@ -214,6 +604,30 @@
             runNow();
             return;
         }
+        // 前回この端末で待たされたクエリは、案内せずにそのまま裏へ回す
+        if (!atCursor && shouldAutoWorker(src)) {
+            const prev = slowQuerySeen.get(normalizeForMemo(src));
+            logToConsole('info', sqlSummary(src), prev !== undefined
+                ? i18nT('前回 {0} ms かかったので、画面を止めないようワーカーで実行します（中止できます）。', Math.round(prev))
+                : i18nT('読む対象が {0} 行あるので、画面を止めないようワーカーで実行します（中止できます）。',
+                        estimatedScanRows(src).toLocaleString()));
+            runQueryInWorker(src);
+            return;
+        }
+        // 別のタブが先に保存しているのに、こちらが書こうとしているとき。
+        // 黙って進むと 2 つの写しが分かれるので、一度だけ確かめる
+        if (typeof luminaIsStale === 'function' && luminaIsStale() && !staleWriteAcked) {
+            let writes = false;
+            try { writes = db.splitStatements(src).some(st => !db._isReadOnlyStatement(st)); } catch (e) { writes = false; }
+            if (writes) {
+                staleWriteAcked = true;   // 一度断ったら、そのあとは通す（毎回止めない）
+                showToast(i18nT('別のタブの更新をまだ取り込んでいません。このまま書くと、2 つのタブの内容が分かれます。'), true, {
+                    label: i18nT('このまま実行'),
+                    fn: () => runQueryFromUi(sqlOverride, atCursor)
+                });
+                return;
+            }
+        }
         setRunBusy(true);
         // rAF は隠れたタブで発火しないので setTimeout だけで 1 タスク譲る
         setTimeout(() => {
@@ -226,12 +640,13 @@
             // 待たされたときだけ、次はワーカーで走らせられることを伝える。
             // 毎回出すと邪魔なので、閾値を超えたときと参照系のときに限る
             const ms = performance.now() - t0;
+            rememberDuration(src, ms);
             if (ms >= SLOW_HINT_MS && typeof db._isReadOnlyStatement === 'function') {
                 try {
                     const stmts = db.splitStatements(src);
                     if (stmts.every(st => db._isReadOnlyStatement(st))) {
                         logToConsole('info', i18nT('{0} ms かかりました', ms.toFixed(0)),
-                            i18nT('Run ⧉（Ctrl+Alt+Enter）で実行すると画面が固まらず、途中で止められます。'));
+                            i18nT('次に同じクエリを実行するときは、自動でワーカーへ回します（Run ⧉ / Ctrl+Alt+Enter でいつでも手動実行できます）。'));
                     }
                 } catch (e) { /* 判定できなければ案内しないだけ */ }
             }
@@ -307,7 +722,7 @@
         if (r.error) { showToast(i18nT('元に戻せませんでした: {0}', r.error), true); return; }
         db.executeQuery(`DROP SNAPSHOT IF EXISTS ${UNDO_SNAPSHOT}`);
         currentResultData = null;
-        setEditContext(null);
+        setEditContext(null, 'no result');
         renderTree();
         renderDisplay(true);
         triggerAutoSave();
@@ -316,7 +731,21 @@
 
     // sqlOverride を渡すとエディタの内容ではなくその文を実行する
     function runQuery(sqlOverride) {
-      const sql = (sqlOverride === undefined ? els.query.value : sqlOverride).trim();
+      let sql = (sqlOverride === undefined ? els.query.value : sqlOverride).trim();
+      // プレースホルダ（:name / ?）があれば、実行の直前に画面の値を埋める。
+      // 埋め込みは JS API と同じ bindQueryParams を通す（引用符の扱いを二重に書かない）。
+      // 履歴とコンソールには**埋めた後**の文を残す — 後から見て何が走ったのか判るように
+      if (typeof bindParamsForRun === 'function') {
+        const bound = bindParamsForRun(sql);
+        if (bound.error) {
+          els.resArea.innerHTML = `<div class="${ERR_BOX}"><div class="text-red-600 text-sm font-mono font-medium">${escapeHtml(bound.error)}</div>`
+              + renderErrorHintHtml(bound.error, sql) + `</div>`;
+          showToast(bound.error, true);
+          logToConsole('error', sqlSummary(sql), bound.error, sql);
+          return;
+        }
+        sql = bound.sql.trim();
+      }
       // 空のまま押されたら黙って帰らない。画面でいちばん大きいボタンが
       // 無反応なのは、初めて触った人にとって行き止まりでしかない
       if (!sql) {
@@ -343,6 +772,11 @@
       // ';' 区切りの複数文はスクリプトとして順次実行し、最後の結果セットを表示する
       const statements = db.splitStatements(sql);
       if (statements.length > 1) {
+          // 途中で転んでも、そこまでの文は当たったままになる
+          //（実測: 4 文中 3 文目が失敗して 1・2・4 文目が適用された）。
+          // 書き込む文が混ざっているなら、走らせる前に退避を取っておく
+          const scriptWrites = statements.some(st => { try { return !db._isReadOnlyStatement(st); } catch (e) { return true; } });
+          const scriptUndo = scriptWrites ? takeUndoSnapshot() : false;
           const script = db.executeScript(sql);
           const errors = script.results.filter(r => r.error);
           // 表示する結果セットは「最後の**結果セット**」。以前は
@@ -363,9 +797,18 @@
               const firstBad = scriptResultSets.findIndex(r => r.error);
               scriptActiveSet = firstBad >= 0 ? firstBad : 0;
               showResultSet(scriptActiveSet);
-              showToast(i18nT('{0} / {1} 文が成功（{2}）。タブで結果とエラーを切り替えられます。',
-                  script.succeeded, script.total,
-                  i18nPlural(errors.length, 'エラー', 'error', 'errors')), true);
+              // 「タブで切り替えられます」と言えるのは、実際にタブが出るときだけ。
+              // 結果セットが 1 つも無いスクリプト（INSERT ばかり等）では
+              // タブは 0 個で、案内だけが宙に浮いていた。
+              // そして、途中まで当たっていることを言い、戻す手立てを添える
+              const canTab = scriptResultSets.length > 1;
+              const head = i18nT('{0} / {1} 文が成功（{2}）。', script.succeeded, script.total,
+                  i18nPlural(errors.length, 'エラー', 'error', 'errors'));
+              const tail = canTab ? i18nT('タブで結果とエラーを切り替えられます。') : '';
+              const changed = scriptWrites && script.succeeded > 0
+                  ? i18nT('成功した {0} 文はすでに反映されています。', script.succeeded) : '';
+              showToast(head + changed + tail, true,
+                  scriptUndo ? { label: i18nT('実行前へ戻す'), fn: restoreUndoSnapshot } : null);
               logToConsole('error', i18nT('Script: {0}/{1} 文成功', script.succeeded, script.total), i18nT('{0} 件のエラー: {1}', errors.length, errors[0] ? errors[0].error : ''), sql);
           } else if (lastData) {
               scriptActiveSet = scriptResultSets.length - 1;
@@ -381,9 +824,20 @@
               clearResultTabs();
               showToast(i18nT('{0} / {1} 文を実行しました。', script.succeeded, script.total));
           }
+          // 警告はコンソールへ流す。WHERE を書き忘れた DELETE / UPDATE がいちばん
+          // 起きやすいのは複数文をまとめて流すときなのに、そこだけ警告が
+          // どこにも出ていなかった（engine 側で束ねるようにしたぶんをここで拾う）
+          (script.warnings || []).forEach(w => {
+              logToConsole('warn', `${w.Code}`, `${w.Message}${w.Statement ? ` — ${w.Statement}` : ''}`, w.Statement || sql);
+          });
+          if ((script.warnings || []).some(w => w.Code === 'NO_WHERE')) {
+              showToast(i18nT('WHERE の無い UPDATE / DELETE が {0} 件ありました（コンソールに残しています）。',
+                  script.warnings.filter(w => w.Code === 'NO_WHERE').length), true);
+          }
           // 実行時間は各文の合計、件数は表示中の結果セットの件数（showResultSet が設定する）
           const totalMs = script.results.reduce((a, r) => a + (Number(r.executionTime) || 0), 0);
-          els.mTime.textContent = `${totalMs.toFixed(2)} ms`;
+          setResultBarState(true);
+          els.mTime.textContent = formatMs(totalMs);
           // 件数は表示中の結果セットのもの（showResultSet が入れる）。
           // 以前はここで**文の本数**を上書きしていたため、「件数 3」が
           // 3 行ではなく 3 文の意味になっていた
@@ -402,16 +856,44 @@
 
       const res = db.executeQuery(sql);
       if (res.error) {
+        // 前のクエリの数字を残さない。
+        //
+        // 失敗しても「実行時間 19.90 ms / 件数 5」が前の成功のまま出ていたので、
+        // エラー画面に**別のクエリの答え**が併記されている状態だった
+        els.mTime.textContent = '---';
+        els.mRows.textContent = '---';
+        setResultBarState(false);
+        setResultExportEnabled(false, i18nT('この文はエラーで終わりました。書き出せる表がありません。'));
         // XSS対策: エラーメッセージにはユーザー入力由来の値が含まれるためエスケープする
-        els.resArea.innerHTML = `<div class="m-auto text-red-600 text-sm font-mono font-medium">${escapeHtml(res.error)}</div>`;
-        setEditContext(null);
+        markSqlError(res.error, sql);
+        announceResult(i18nT('エラー: {0}', String(res.error)));
+        els.resArea.innerHTML = `<div class="${ERR_BOX}">`
+            // 最初に目へ入る 1 行を、読み手の言語にする。
+            // エンジンのメッセージは英語のままにしておく（検索できる原文として要る）が、
+            // 「何が起きたか」の見出しが無いと、英語の 1 文が唐突に出るだけだった
+            + `<div class="text-red-600 text-sm font-semibold mb-1">${escapeHtml(i18nT('実行できませんでした'))}</div>`
+            + `<div class="text-red-600 text-sm font-mono font-medium">${escapeHtml(res.error)}</div>`
+            + renderErrorHintHtml(res.error, sql)
+            + renderErrorJumpHtml()
+            + `</div>`;
+        bindErrorJump();
+        setEditContext(null, 'no result');
+        lastResultSql = null;
         logToConsole('error', sqlSummary(sql), res.error, sql);
         (res.warnings || []).forEach(w => logToConsole('warn', `${w.Code}`, w.Message, sql));
       } else {
-        els.mTime.textContent = `${res.executionTime} ms`;
+        // 通ったら波線を消す。残しておくと「直したのにまだ赤い」に見える
+        if (typeof clearSqlErrorRange === 'function') clearSqlErrorRange();
+        setResultBarState(true);
+        markResultOrdered(sql);
+        if (typeof luminaDropStaleResultUi === 'function') luminaDropStaleResultUi();
+        if (typeof luminaResetResultView === 'function') luminaResetResultView();
+        setResultSource(sql);
+        els.mTime.textContent = formatMs(res.executionTime);
         els.mRows.textContent = res.scannedRows.toLocaleString();
         // 結果セット(SELECT等)は取得件数、DML/DDLは処理行数を表示する
         const isSet = isResultSet(res.data);
+        setRowsMetricKind(isSet ? 'rows' : 'affected');
         const detail = isSet
             ? i18nT('{0} 件取得 · {1} ms', res.data.length.toLocaleString(), res.executionTime)
             : i18nT('{0} 行処理 · {1} ms', (res.scannedRows || 0).toLocaleString(), res.executionTime);
@@ -428,15 +910,27 @@
         // コンソールへ出す。SQL からは SHOW WARNINGS でも読める
         (res.warnings || []).forEach(w => logToConsole('warn', `${w.Code}`, w.Message, sql));
 
+        refreshReadOnlyBadge();
         currentResultData = res.data;
-        // 結果グリッドの直接編集の可否を判定してから描画する
-        const isSelect = /^select\b/i.test(sql);
-        setEditContext(isSelect ? sql : null);
+        // 0 件でも見出しを出せるよう、エンジンが返した列名を控える
+        currentResultColumns = Array.isArray(res.columns) ? res.columns : null;
+        announceQueryOutcome(res, sql);
+        // セルの右クリックから「この値だけ見る」を組み立てるのに、
+        // いまの結果を出した文が要る（結果の列名は別名かもしれないので、
+        // 元の文を導出表として包む形にする）
+        lastResultSql = isSet ? sql : null;
+        // 判定はエンジンに任せる。
+        //
+        // ここで /^select/ を先に見ていたので、`-- メモ` を 1 行足すだけで
+        // 「SELECT ではない」と判定され、結果グリッドが編集できなくなっていた
+        // （エンジン側はコメントを落として正しく判定できる）
+        setEditContext(sql);
         renderDisplay(true);
 
         // 書き出し・コピーは「行のある結果セット」でだけ有効。
         // Result という別名の列があるだけで無効化されないよう共通判定を使う
-        setResultExportEnabled(isSet && res.data.length > 0);
+        setResultExportEnabled(isSet && res.data.length > 0,
+            isSet ? i18nT('返ってきた行が 0 件です。') : i18nT('この文は表を返しません（実行の結末だけです）。'));
 
         renderTree();
         if (!/^(select|explain)\s+/i.test(sql)) triggerAutoSave();
@@ -458,6 +952,27 @@
     // ============================================================================
     let bgSyncedVersion = null;      // 最後にワーカーへ渡した内容の目印
     let bgRunning = false;
+    let bgStartedAt = 0;
+    let bgTimer = null;
+
+    // ワーカー実行の進み具合。
+    // 17.8 秒かかる問い合わせに対して、画面には何も動くものが無かった
+    // （手掛かりは道具列に出る「中止」だけ）。
+    // 何秒経ったかを出して、止まったのか走っているのかを見分けられるようにする
+    function renderWorkerProgress(on) {
+        const bar = document.getElementById('workerProgress');
+        if (!bar) return;
+        clearInterval(bgTimer);
+        if (!on) { bar.classList.add('hidden'); bar.textContent = ''; return; }
+        bgStartedAt = performance.now();
+        const paint = () => {
+            const s = (performance.now() - bgStartedAt) / 1000;
+            bar.textContent = i18nT('ワーカーで実行中… {0} 秒（「中止」で止められます）', s.toFixed(1));
+        };
+        paint();
+        bar.classList.remove('hidden');
+        bgTimer = setInterval(paint, 200);
+    }
 
     // 表ごとの変更世代を集めた目印。1 つでも変わっていれば複製し直す
     function dbStateSignature() {
@@ -476,12 +991,25 @@
         const run = document.getElementById('executeBtn');
         if (cancel) cancel.classList.toggle('hidden', !on);
         if (bg) bg.disabled = on;
-        if (run) run.disabled = on;
+        if (run) {
+            run.disabled = on;
+            // 同期実行と同じ顔にする。ワーカー実行のときだけ
+            // 「実行」のままだったので、2 つの経路で見え方が違っていた
+            run.textContent = on ? i18nT('実行中…') : i18nT('実行');
+            run.setAttribute('aria-busy', on ? 'true' : 'false');
+        }
+        // 走っているあいだ、結果領域には前のクエリの表が残っていた
+        // （実測 17.8 秒。古いことを示すものは何も無かった）。
+        // 薄くして「いま作り直している」ことを見せ、進み具合も出す
         // 実行中であることをメインスレッド側と同じ形で伝える。
         // Cancel ボタンは出るのに aria-busy が立っておらず、
         // 支援技術には二つの実行経路が違う顔に見えていた
         const area = document.getElementById('resultsContainer');
-        if (area) area.setAttribute('aria-busy', on ? 'true' : 'false');
+        if (area) {
+            area.classList.toggle('lumina-busy', on);
+            area.setAttribute('aria-busy', on ? 'true' : 'false');
+        }
+        renderWorkerProgress(on);
     }
 
     async function runQueryInWorker(sqlOverride) {
@@ -509,13 +1037,16 @@
             }
             const res = await LuminaDB.worker.query(sql);
             const ms = (performance.now() - started).toFixed(2);
-            els.mTime.textContent = `${ms} ms`;
+            els.mTime.textContent = formatMs(ms);
             els.mRows.textContent = (res.scannedRows || 0).toLocaleString();
             const isSet = isResultSet(res.data);
             currentResultData = res.data;
-            setEditContext(null);        // ワーカー由来の結果は行の直接編集に使わない
+            lastResultSql = isSet ? sql : null;
+            if (typeof clearSqlErrorRange === 'function') clearSqlErrorRange();
+            setEditContext(null, 'it came from the worker copy');
             renderDisplay(true);
-            setResultExportEnabled(isSet && res.data.length > 0);
+            setResultExportEnabled(isSet && res.data.length > 0,
+                isSet ? i18nT('返ってきた行が 0 件です。') : i18nT('この文は表を返しません（実行の結末だけです）。'));
             logToConsole('query', sqlSummary(sql),
                 i18nT('{0} 件取得 · {1} ms（ワーカー）', (res.data || []).length.toLocaleString(), ms), sql);
         } catch (e) {
@@ -524,10 +1055,18 @@
                 els.resArea.innerHTML = `<div class="m-auto text-gray-500 text-sm">${escapeHtml(i18nT('実行を中止しました。'))}</div>`;
                 logToConsole('warn', sqlSummary(sql), i18nT('実行を中止しました。'), sql);
             } else {
-                els.resArea.innerHTML = `<div class="m-auto text-red-600 text-sm font-mono font-medium">${escapeHtml(msg)}</div>`;
+                markSqlError(msg, sql);
+                announceResult(i18nT('エラー: {0}', String(msg)));
+                els.resArea.innerHTML = `<div class="${ERR_BOX}">`
+                    + `<div class="text-red-600 text-sm font-mono font-medium">${escapeHtml(msg)}</div>`
+            + renderErrorHintHtml(msg, sql)
+                    + renderErrorJumpHtml()
+                    + `</div>`;
+                bindErrorJump();
                 logToConsole('error', sqlSummary(sql), msg, sql);
             }
-            setEditContext(null);
+            lastResultSql = null;
+            setEditContext(null, 'no result');
         } finally {
             setBgRunning(false);
         }
@@ -550,16 +1089,126 @@
     // Explain: カーソル位置（無ければ全体）の SELECT の実行計画だけを見る。
     // データを書き換えないので、重い UPDATE/DELETE を「先に確かめる」用途にも使える
     // ============================================================================
+    // ------------------------------------------------------------------
+    // 書き込む文を「実行せずに」確かめる（下見）
+    //
+    // 実行計画は SELECT 専用なので、UPDATE / DELETE / TRUNCATE には
+    // 事前に確かめる経路が 1 つも無かった。押した後に「元に戻す」を出す仕組みは
+    // v1.43 で入れたが、あれは事後の手当てで、しかも大きな DB では退避を取らない。
+    //
+    // ここでは WHERE をそのままにして SELECT へ読み替え、
+    // **これから変わる行**を先に見せる。読み替えが忠実にできない形
+    // （複数表の UPDATE ... FROM / DELETE ... USING / JOIN）は、
+    // 黙って別のものを見せるより「できない」と言うほうが安全なので断る
+    // ------------------------------------------------------------------
+    // 文字列リテラルと行コメントを空白へ潰した写し（位置は元と 1 対 1）
+    function bareSql(src) {
+        let out = '', inStr = false, i = 0;
+        const s = String(src);
+        while (i < s.length) {
+            const ch = s[i];
+            if (inStr) {
+                if (ch === "'" ) { inStr = false; out += ' '; i++; continue; }
+                out += ' '; i++; continue;
+            }
+            if (ch === "'") { inStr = true; out += ' '; i++; continue; }
+            if (ch === '-' && s[i + 1] === '-') {
+                while (i < s.length && s[i] !== '\n') { out += ' '; i++; }
+                continue;
+            }
+            out += ch; i++;
+        }
+        return out;
+    }
+
+    // 書き込む文 -> 対象行を数える SELECT。読み替えられなければ { reason } を返す
+    function dmlToSelect(sql) {
+        const src = String(sql).trim().replace(/;\s*$/, '');
+        const bare = bareSql(src);
+        if (/\b(join|using)\b/i.test(bare) || /\bset\b[\s\S]*\bfrom\b/i.test(bare)) {
+            return { reason: i18nT('複数の表にまたがる文は下見できません（対象を 1 つの表に絞れないため）。') };
+        }
+        // 別名（`DELETE FROM t x WHERE …` の x）は省けるが、素直に書くと
+        // 後ろの **WHERE を別名として食う**。そうなると WHERE が消えた
+        // `SELECT * FROM t WHERE` が組み上がって構文エラーになり、
+        // 下見が黙って前の結果を出したままになる（UPDATE は後ろに SET があるので
+        // 後戻りして助かっていた ＝ DELETE でだけ起きる）
+        const ALIAS = '(?:as\\s+([A-Za-z_][A-Za-z0-9_]*)'
+            + '|(?!where\\b|order\\b|limit\\b|returning\\b|using\\b|set\\b|from\\b|join\\b)([A-Za-z_][A-Za-z0-9_]*))?';
+        let m = new RegExp('^\\s*delete\\s+from\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*' + ALIAS, 'i').exec(bare);
+        if (m) return { sql: buildPreviewSelect(src, bare, m), verb: 'DELETE' };
+        m = new RegExp('^\\s*update\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*' + ALIAS + '\\s+set\\b', 'i').exec(bare);
+        if (m) return { sql: buildPreviewSelect(src, bare, m), verb: 'UPDATE' };
+        m = /^\s*truncate\s+(?:table\s+)?([A-Za-z_][A-Za-z0-9_]*)/i.exec(bare);
+        if (m) return { sql: `SELECT * FROM ${m[1]}`, verb: 'TRUNCATE' };
+        return { reason: i18nT('この文は下見できません（対象になる行を数えられる形ではありません）。') };
+    }
+
+    // WHERE から後ろ（ORDER BY / LIMIT を含む）は原文のまま持ち越す。
+    // 潰した写しで位置を探し、切り出しは原文から行う（リテラルを壊さないため）
+    function buildPreviewSelect(src, bare, m) {
+        const table = m[1];
+        const alias = m[2] || m[3] || '';
+        const w = /\bwhere\b/i.exec(bare.slice(m[0].length));
+        const tail = w ? src.slice(m[0].length + w.index) : '';
+        return `SELECT * FROM ${table}${alias ? ' ' + alias : ''}${tail ? '\n' + tail : ''}`;
+    }
+
+    // 「実行していない」ことを見間違えようがない形で出す
+    function showDryRunBanner(verb, sql, count) {
+        const area = els.resArea;
+        if (!area) return;
+        const zero = count === 0;
+        const html = `<div class="mb-3 shrink-0 rounded border px-3 py-2 text-xs leading-relaxed `
+            + (zero ? 'border-gray-300 bg-gray-50 text-gray-700' : 'border-amber-300 bg-amber-50 text-amber-900') + `">`
+            + `<div class="font-semibold mb-0.5">${escapeHtml(i18nT('下見 — まだ実行していません'))}</div>`
+            + `<div>${escapeHtml(zero
+                  ? i18nT('この {0} が対象にする行はありません。', verb)
+                  : i18nT('この {0} を実行すると、下の {1} 行が対象になります。', verb, count.toLocaleString()))}</div>`
+            + `<div class="mt-1 font-mono text-[11px] opacity-80">${escapeHtml(sql.replace(/\s+/g, ' ').slice(0, 200))}</div>`
+            + `</div>`;
+        area.insertAdjacentHTML('afterbegin', html);
+    }
+
     function explainCurrent() {
       const whole = els.query.value.trim().replace(/;$/, '').trim();
       const stmt = (statementAtCursor(els.query.value, els.query.selectionStart) || whole).trim();
       if (!stmt) return;
       if (/^explain\b/i.test(stmt)) { runQuery(stmt); return; }
-      if (!/^(select|with|table|values)\b/i.test(stmt)) {
-        showToast(i18nT('Explain は SELECT / WITH の文にだけ使えます。'), true);
+      if (/^(select|with|table|values)\b/i.test(stmt)) { runQuery(`EXPLAIN ${stmt}`); return; }
+
+      // 書き込む文は「実行計画」ではなく「対象になる行」を見せる
+      const plan = dmlToSelect(stmt);
+      if (!plan.sql) {
+        showToast(plan.reason, true);
         return;
       }
-      runQuery(`EXPLAIN ${stmt}`);
+      const res = db.executeQuery(plan.sql);
+      if (res.error) {
+        markSqlError(res.error, stmt);
+        announceResult(i18nT('エラー: {0}', String(res.error)));
+        els.resArea.innerHTML = `<div class="${ERR_BOX}">`
+            + `<div class="text-red-600 text-sm font-mono font-medium">${escapeHtml(res.error)}</div>`
+            + renderErrorHintHtml(res.error, stmt)
+            + renderErrorJumpHtml() + `</div>`;
+        bindErrorJump();
+        return;
+      }
+      clearResultTabs();
+      currentResultData = res.data;
+      currentSort = { col: null, asc: true };
+      markResultOrdered(plan.sql);
+      lastResultSql = plan.sql;
+      // 下見の結果はセル編集の対象にしない（元の文はまだ走っていないので、
+      // ここで 1 行だけ直せてしまうと「何をしたのか」が判らなくなる）
+      setEditContext(null, 'it is a preview, not the statement itself');
+      renderDisplay(true);
+      setResultExportEnabled(res.data.length > 0, i18nT('対象になる行がありません。'));
+      els.mTime.textContent = formatMs(res.executionTime);
+      els.mRows.textContent = res.data.length.toLocaleString();
+      showDryRunBanner(plan.verb, stmt, res.data.length);
+      logToConsole('info', i18nT('下見: {0}', sqlSummary(stmt)),
+          i18nT('{0} 行が対象（実行はしていません）', res.data.length.toLocaleString()), plan.sql);
     }
     const explainBtn = document.getElementById('explainBtn');
     if (explainBtn) explainBtn.addEventListener('click', () => { saveQueryState(); explainCurrent(); });
@@ -576,12 +1225,41 @@
       const ind = document.getElementById('txnIndicator');
       if (!dot || !label || !ind) return;
       dot.className = `w-2 h-2 rounded-full ${inTx ? 'bg-amber-500 animate-pulse' : 'bg-gray-300'}`;
-      label.textContent = inTx ? i18nT('IN TRANSACTION ({0} 変更)', db.undoLog.length) : 'AUTOCOMMIT';
+      // SQL の語（BEGIN / COMMIT / ROLLBACK）はそのままにするが、
+      // 状態の説明は読み手の言葉で出す。
+      // 帯だけが `IN TRANSACTION (0 変更)` と混ざっていた
+      label.textContent = inTx
+          ? i18nT('トランザクション中 · {0} 件の変更', db.undoLog.length.toLocaleString())
+          : i18nT('自動確定（AUTOCOMMIT）');
       ind.className = `inline-flex items-center gap-1.5 font-semibold ${inTx ? 'text-amber-600' : 'text-gray-500'}`;
       document.getElementById('txnBeginBtn').disabled = inTx;
       document.getElementById('txnCommitBtn').disabled = !inTx;
       document.getElementById('txnRollbackBtn').disabled = !inTx;
+      // 押せないときの理由。「COMMIT — 変更を確定」とだけ書いてあっても、
+      // なぜ今は押せないのかは分からない
+      document.getElementById('txnBeginBtn').title = inTx
+          ? i18nT('すでにトランザクション中です。')
+          : i18nT('BEGIN — トランザクションを開始');
+      document.getElementById('txnCommitBtn').title = inTx
+          ? i18nT('COMMIT — 変更を確定')
+          : i18nT('確定する変更がありません。先に Begin でトランザクションを開始してください。');
+      document.getElementById('txnRollbackBtn').title = inTx
+          ? i18nT('ROLLBACK — 変更を破棄')
+          : i18nT('破棄する変更がありません。先に Begin でトランザクションを開始してください。');
+      // トランザクション中は自動保存が止まる。保存状態の行にもそれを出す
+      if (typeof refreshStorageState === 'function') refreshStorageState();
     }
+    // 言語を切り替えたら描き直す（帯の文言は描いた時点の言語で焼き付く）
+    window.renderTxnState = renderTxnState;
+
+    // エンジンの結末（英語）を、画面の言葉へ寄せる。
+    // 原文は SQL の結果として残る（コンソールにも出る）ので、
+    // ここで訳しても「検索できる原文が消える」ことにはならない
+    const TXN_MESSAGE_JA = {
+        'Transaction Started': 'トランザクションを開始しました。COMMIT するまで、このブラウザへは書き込みません。',
+        'Transaction Committed': 'トランザクションを確定しました。',
+        'Transaction Rolled Back': 'トランザクションを取り消しました。開始時点へ戻しています。'
+    };
 
     // トランザクション文をエディタを経由せず直接実行する（履歴も汚さない）
     function runTxnCommand(sql) {
@@ -590,8 +1268,9 @@
         showToast(res.error, true);
         logToConsole('error', sqlSummary(sql), res.error, sql);
       } else {
-        showToast(res.data[0].Message || sql);
-        logToConsole('query', sqlSummary(sql), res.data[0].Message || '', sql);
+        const raw = res.data[0].Message || sql;
+        showToast(TXN_MESSAGE_JA[raw] ? i18nT(TXN_MESSAGE_JA[raw]) : raw);
+        logToConsole('query', sqlSummary(sql), raw, sql);
         renderTree();
         // COMMIT / ROLLBACK でメモリ上の状態が確定したので永続化を促す
         if (/^(commit|rollback)/i.test(sql)) triggerAutoSave();

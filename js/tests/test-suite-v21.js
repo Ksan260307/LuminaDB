@@ -540,15 +540,24 @@
           db.executeQuery("DROP TABLE IF EXISTS v21_bulk");
           db.executeQuery("CREATE TABLE v21_bulk (id INTEGER, n INTEGER)");
           db.executeQuery("INSERT INTO v21_bulk SELECT value, value FROM GENERATE_SERIES(1, 30000)");
-          const t0 = performance.now();
-          await saveDB(db.exportForIDB());           // 初回＝全書き込み
-          const fullMs = performance.now() - t0;
-          db.executeQuery("INSERT INTO v21_out VALUES ('tiny', 1)");
-          const t1 = performance.now();
-          await saveDB(db.exportForIDB());           // 2 回目＝小さい表だけ
-          const deltaMs = performance.now() - t1;
+          // 時間の比較は 1 回だけ測ると、ちょうどそのとき GC が入っただけで
+          // 落ちる。実際に「1 度落ちて 2 回通る」不安定な検査になっていた。
+          // 3 回測って中央値で比べる（速さの主張は変えず、判定だけ安定させる）
+          const med = (a) => a.slice().sort((x, y) => x - y)[1];
+          const fulls = [], deltas = [];
+          for (let i = 0; i < 3; i++) {
+            await clearDB();
+            const t0 = performance.now();
+            await saveDB(db.exportForIDB());           // 初回＝全書き込み
+            fulls.push(performance.now() - t0);
+            db.executeQuery(`INSERT INTO v21_out VALUES ('tiny${i}', 1)`);
+            const t1 = performance.now();
+            await saveDB(db.exportForIDB());           // 2 回目＝小さい表だけ
+            deltas.push(performance.now() - t1);
+          }
+          const fullMs = med(fulls), deltaMs = med(deltas);
           const st = LuminaDB.saveStats();
-          db.executeQuery("DELETE FROM v21_out WHERE k = 'tiny'");
+          db.executeQuery("DELETE FROM v21_out WHERE k LIKE 'tiny%'");
           db.executeQuery("DROP TABLE IF EXISTS v21_bulk");
           // 大きい表を書き直していない＝差分保存が効いている
           return st.written === 1 && deltaMs <= Math.max(fullMs * 0.7, 30);

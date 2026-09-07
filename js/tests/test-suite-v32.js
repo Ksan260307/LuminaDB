@@ -438,8 +438,12 @@
       // ============================================================
       fn('V32Uni CHAR_LENGTH counts an emoji as one character', () =>
         one("SELECT CHAR_LENGTH('\u{1F600}') AS c") === 1);
-      fn('V32Uni LENGTH still reports UTF-16 units', () =>
-        one("SELECT LENGTH('\u{1F600}') AS c") === 2);
+      // LENGTH は CHAR_LENGTH / SUBSTRING と同じ「文字数」を数える。
+      // 以前は UTF-16 の符号単位で 2 を返し、SUBSTR(s, INSTR(s, x)) が 1 文字ずれていた
+      fn('V32Uni LENGTH counts an emoji as one character', () =>
+        one("SELECT LENGTH('\u{1F600}') AS c") === 1);
+      fn('V32Uni LENGTH and CHAR_LENGTH agree', () =>
+        one("SELECT LENGTH('\u{1F600}x') - CHAR_LENGTH('\u{1F600}x') AS c") === 0);
       fn('V32Uni SUBSTRING steps over an emoji', () =>
         one("SELECT SUBSTRING('\u{1F600}abc',2,1) AS s") === 'a');
       fn('V32Uni REVERSE keeps the emoji intact', () =>
@@ -821,11 +825,33 @@
         if (tds.length < 2) return false;
         return tds.every(td => !/text-green-600|text-red-600|bg-red-50/.test(td.className));
       });
-      fn('V32Ui a real status row is still coloured', () => {
+      // v1.49: 1 文の DML/DDL の結末はグリッドではなく札で出す。
+      // 1 行 2 列の「Success / 1 row inserted.」に、並べ替えのできる列見出し・
+      // 行番号の列・「1 / 1 件を表示」の脚注が付いていたのをやめた。
+      // 成否の色分けは札の側で続ける（緑＝通った / 赤＝通らなかった）
+      fn('V32Ui a single DML result is a status card, not a grid', () => {
         els.query.value = "INSERT INTO v32_notes VALUES (3,'x')";
         runQuery();
-        const td = els.resArea.querySelector('td[data-c="0"]');
-        return !!td && /text-green-600/.test(td.className);
+        const grid = els.resArea.querySelector('table');
+        const card = els.resArea.querySelector('.bg-green-50');
+        return !grid && !!card && /1 row inserted/.test(card.textContent);
+      });
+      fn('V32Ui the status card drops the grid furniture', () => {
+        // 並べ替えのできる列見出し・行番号の列・件数の脚注は、
+        // 1 行 2 列の結末に対しては相手が居ない
+        els.query.value = "INSERT INTO v32_notes VALUES (4,'y')";
+        runQuery();
+        return !els.resArea.querySelector('.row-no-cell')
+            && !els.resArea.querySelector('#resultsNote')
+            && !els.resArea.querySelector('.col-menu-btn');
+      });
+      fn('V32Ui a two-row Result/Message result stays a grid', () => {
+        // 札にするのは 1 行のときだけ。同じ列名でも行が並ぶなら表のまま
+        // （`SELECT note AS Result` のような本物の結果セットを畳まないため）
+        els.query.value = "SELECT note AS Result, note AS Message FROM v32_notes";
+        runQuery();
+        const rows = els.resArea.querySelectorAll('#resultsTbody tr').length;
+        return rows >= 2 && !!els.resArea.querySelector('table');
       });
       fn('V32Ui NULL and the string "null" and empty string look different', () => {
         q("DROP TABLE IF EXISTS v32_nul");

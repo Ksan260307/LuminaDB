@@ -15,7 +15,7 @@
     function getV41Tests() {
       // 道具立ては js/tests/test-helpers.js の makeTestKit から受け取る
       const { T, q, t, rowsOf: rows, oneOf: one, numEq: same, expect, expectDeep, val, sum, cnt, uniq,
-              byKey } = makeTestKit('V41');
+              byKey, sum0 } = makeTestKit('V41');
       const run = (sql) => { const r = q(sql); if (r.error) throw new Error(r.error); return r; };
 
       // ----------------------------------------------------------------
@@ -176,7 +176,7 @@
         t('V41C DELETE ' + (wh[0] || '(every row)') + ' leaves the right total', () => {
           buildW();
           run("DELETE FROM v41_w " + wh[0]);
-          return expect(one("SELECT COALESCE(SUM(v), 0) FROM v41_w"), sum(SRC.filter(r => !wh[1](r)), r => r.v));
+          return expect(one("SELECT COALESCE(SUM(v), 0) FROM v41_w"), sum0(SRC.filter(r => !wh[1](r)), r => r.v));
         });
         t('V41C DELETE ' + (wh[0] || '(every row)') + ' reports the count', () => {
           buildW();
@@ -547,7 +547,7 @@
               const p = spec[0] + ' ' + op[0] + ' ' + lit;
               const hit = SRC.filter(r => op[1](spec[1](r), lit));
               G_QUERIES.push(["SELECT COUNT(*) FROM v41_src WHERE " + p, hit.length]);
-              G_QUERIES.push(["SELECT COALESCE(SUM(v), 0) FROM v41_src WHERE " + p, sum(hit, r => r.v)]);
+              G_QUERIES.push(["SELECT COALESCE(SUM(v), 0) FROM v41_src WHERE " + p, sum0(hit, r => r.v)]);
             });
           });
         });
@@ -633,8 +633,8 @@
        ["nv IS NULL", r => r.nv === null], ["nv IS NOT NULL", r => r.nv !== null]].forEach(p => G_PREDS.push(p));
       const G_AGGS = [
         ['COUNT(*)', g => g.length],
-        ['COALESCE(SUM(v), 0)', g => sum(g, r => r.v)],
-        ['COALESCE(SUM(w), 0)', g => sum(g, r => r.w)],
+        ['COALESCE(SUM(v), 0)', g => sum0(g, r => r.v)],
+        ['COALESCE(SUM(w), 0)', g => sum0(g, r => r.w)],
         ['COUNT(DISTINCT g)', g => uniq(g, r => r.g)],
         ['COUNT(nv)', g => cnt(g, r => r.nv !== null)]
       ];

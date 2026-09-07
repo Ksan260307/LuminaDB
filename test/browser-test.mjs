@@ -14,16 +14,14 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { requireBrowser } from '../tools/find-browser.mjs';
 
 const PROJECT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.argv[2]) || 8801;
 const DEBUG_PORT = PORT + 1000;
 const URL = `http://localhost:${PORT}/LuminaDB.html`;
 
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const BROWSER = existsSync(CHROME) ? CHROME : (existsSync(EDGE) ? EDGE : null);
-if (!BROWSER) { console.error('ERROR: Chrome も Edge も見つかりません。'); process.exit(2); }
+const BROWSER = requireBrowser();
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 let server, browser, profile;

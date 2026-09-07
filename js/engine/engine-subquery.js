@@ -7,7 +7,7 @@
 
     Object.assign(DatabaseEngine.prototype, {
 
-      findInnerSubquery(sql) {
+      _findInnerSubquery(sql) {
           let depth = 0, maxDepth = 0, startIdx = -1, endIdx = -1;
           for (let i = 0; i < sql.length; i++) {
               if (sql[i] === '(') {
@@ -74,7 +74,7 @@
           return { refs: [...refs] };
       },
 
-      // 相関サブクエリを実行時評価用トークンへ置き換える（expandSubqueries から呼ばれる）。
+      // 相関サブクエリを実行時評価用トークンへ置き換える（_expandSubqueries から呼ばれる）。
       // 外側参照 (alias.col) を __OREF_i__ マーカーへ差し替えた SQL をレジストリへ登録し、
       // 文脈（EXISTS / IN / スカラ）に応じたトークン文字列を返す。FROM/JOIN 直後は非対応。
       _registerCorrelatedSub(subSql, refs, strMap, beforeStr) {
@@ -95,6 +95,14 @@
           if (/\bEXISTS\s*$/i.test(trimmed)) return { token: `__CORREX_${k}__`, consumeExists: true };
           if (/\bIN\s*$/i.test(trimmed)) return { token: `__CORRIN_${k}__`, consumeExists: false };
           return { token: `__CORRSC_${k}__`, consumeExists: false };
+      },
+
+      // 副問い合わせから畳んだ IN の値リストを文単位のレジストリへ預け、番号を返す。
+      // 条件式には `(__INREG_k__)` という短い印だけを残し、値そのものは
+      // SQL 文へ書き戻さない（テキスト書き換えのコンパイルに 10 万文字を通さない）
+      _registerInList(values) {
+          if (!this._inLists) this._inLists = [];
+          return this._inLists.push(values) - 1;
       },
 
       // FROM / JOIN の直後の括弧の中が「枝を括弧で包んだ集合演算」
@@ -127,11 +135,11 @@
           return out;
       },
 
-      expandSubqueries(sql, strMap) {
+      _expandSubqueries(sql, strMap) {
           let expandedSql = this._flattenDerivedSetOps(sql);
           let expansions = 0;
           while(true) {
-              let match = this.findInnerSubquery(expandedSql);
+              let match = this._findInnerSubquery(expandedSql);
               if (!match) break;
 
               // DoSガード: 1文あたりのサブクエリ展開回数を制限する
@@ -153,9 +161,9 @@
               }
 
               // サブクエリ本文の表関数（SELECT 句の集合返し関数を含む）を先に展開する。
-              // executeQuery は isSubquery のとき expandTableFunctions を通さないため、
+              // executeQuery は isSubquery のとき _expandTableFunctions を通さないため、
               // ここで通さないと派生表の中の UNNEST(...) が解決できない
-              let subResult = this.executeQuery(this.expandTableFunctions(match.query, strMap), true, strMap);
+              let subResult = this.executeQuery(this._expandTableFunctions(match.query, strMap), true, strMap);
               if(subResult.error) throw new Error(subResult.error);
 
               const beforeStr = expandedSql.slice(0, match.start);
@@ -167,7 +175,7 @@
               } else if (/\bNOT\s+IN\s*$/i.test(beforeStr.trim()) || /\bIN\s*$/i.test(beforeStr.trim())
                          || /\b(?:ANY|SOME|ALL)\s*$/i.test(beforeStr.trim())) {
                   // IN / NOT IN / 量化比較 (= ANY, > ALL, ...): 結果1列目を値リストへ畳み込む。
-                  // 量化比較の展開（OR/AND への分配）は compileCondition が担う。
+                  // 量化比較の展開（OR/AND への分配）は _compileCondition が担う。
                   // 文字列値はエスケープした上で strMap へ退避する
                   // （生のまま埋め込むとデータ中の引用符がJSソースを汚染し得るため）
                   const lit = (v) => {
@@ -184,7 +192,7 @@
                       return v;
                   };
                   // 左辺が行コンストラクタ `(a, b) IN (SELECT a, b FROM ...)` の場合は
-                  // 全列を括弧付きの値グループへ畳む（compileCondition の
+                  // 全列を括弧付きの値グループへ畳む（_compileCondition の
                   // _rewriteRowConstructors が「括弧付きグループ」を要求するため）
                   const arity = this._rowCtorArityBefore(beforeStr);
                   let valsStr;
@@ -217,7 +225,22 @@
                       if (ncols !== 1) {
                           throw new Error(`Operand should contain 1 column(s), but the subquery returns ${ncols}.`);
                       }
-                      valsStr = dedup(subResult.data.map(r => lit(Object.values(r)[0]))).join(', ');
+                      const vals = dedup(subResult.data.map(r => Object.values(r)[0]));
+                      // 値が多いときは SQL 文へ書き戻さず、レジストリへ預けて番号で指す。
+                      //
+                      // 2 万件返す `id NOT IN (SELECT id FROM u)` は、畳んだ結果
+                      // 129KB の条件式になっていた。式のコンパイルはテキスト書き換えなので
+                      // その 129KB に数十本の正規表現が掛かり、**しかもキャッシュに載らない**。
+                      // 実測 730ms（同義の NOT EXISTS は 5.6ms）。番号で指せば条件式は
+                      // 短いままなので、コンパイルも 1 度きりで済む。
+                      // `IN` の側は索引走査へ回るので従来どおりで速い
+                      const isPlainIn = /\b(?:NOT\s+)?IN\s*$/i.test(beforeStr.trim());
+                      if (isPlainIn && vals.length > 64) {
+                          const k = this._registerInList(vals);
+                          expandedSql = expandedSql.slice(0, match.start) + `(__INREG_${k}__)` + expandedSql.slice(match.end + 1);
+                          continue;
+                      }
+                      valsStr = vals.map(lit).join(', ');
                   }
                   expandedSql = expandedSql.slice(0, match.start) + `(${valsStr})` + expandedSql.slice(match.end + 1);
               } else if (/\bFROM\s*$/i.test(beforeStr.trim()) || /\bJOIN\s*$/i.test(beforeStr.trim())) {
@@ -273,7 +296,7 @@
           }
           if (j < 0) return 1;
           if (j > 0 && /[a-zA-Z0-9_.\]]/.test(head[j - 1])) return 1;
-          const items = this.splitSelectClause(head.slice(j + 1, head.length - 1));
+          const items = this._splitSelectClause(head.slice(j + 1, head.length - 1));
           return items.length >= 2 ? items.length : 1;
       },
 
@@ -301,11 +324,11 @@
 
       // テーブル関数 GENERATE_SERIES(start, stop [, step]) を一時テーブルへ実体化して
       // FROM/JOIN 句のテーブル名に置換する。列名は 'value'（AS t(n) の列リストで変更可）。
-      // expandSubqueries より前に呼ぶ（サブクエリ引数は非対応、定数式のみ）
+      // _expandSubqueries より前に呼ぶ（サブクエリ引数は非対応、定数式のみ）
       // FROM (VALUES (...), (...)) [AS] alias [(c1, c2, ...)] — 表値コンストラクタを
       // 派生表として使う形（SQL標準 / PostgreSQL / SQL Server）。
-      // findInnerSubquery は '(SELECT' しか拾わないため、専用の前処理として実体化する。
-      expandValuesTables(sql, strMap) {
+      // _findInnerSubquery は '(SELECT' しか拾わないため、専用の前処理として実体化する。
+      _expandValuesTables(sql, strMap) {
           if (!/\(\s*values\b/i.test(sql)) return sql;
           for (let guard = 0; guard < 32; guard++) {
               const m = sql.match(/\b(FROM|JOIN)\s+\(\s*VALUES\b/i);
@@ -343,12 +366,12 @@
               const inner = sql.slice(open + 1, close);
               const colsAt = inner.search(/\bCOLUMNS\s*\(/i);
               if (colsAt === -1) throw new Error("Syntax Error in JSON_TABLE. Use JSON_TABLE(json, '$[*]' COLUMNS (col TYPE PATH '$.x', ...)).");
-              const head = this.splitSelectClause(inner.slice(0, colsAt)).map(x => x.trim()).filter(x => x !== '');
+              const head = this._splitSelectClause(inner.slice(0, colsAt)).map(x => x.trim()).filter(x => x !== '');
               if (head.length !== 2) throw new Error("JSON_TABLE requires a JSON document and a row path.");
               const colOpen = inner.indexOf('(', colsAt);
               const colClose = this._scanBalanced(inner, colOpen);
               if (colClose === -1) throw new Error("Syntax Error in JSON_TABLE COLUMNS list.");
-              const specs = this.splitSelectClause(inner.slice(colOpen + 1, colClose)).map(part => {
+              const specs = this._splitSelectClause(inner.slice(colOpen + 1, colClose)).map(part => {
                   const cm = part.trim().match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s+([a-zA-Z][a-zA-Z0-9_]*(?:\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?)?\s*(?:PATH\s+(__STR_\d+__|'[^']*'))?$/i);
                   if (!cm) throw new Error(`Invalid JSON_TABLE column definition '${part.trim()}'.`);
                   const pathTok = cm[3];
@@ -356,8 +379,8 @@
                   return { name: cm[1].toLowerCase(), type: (cm[2] || 'TEXT').toUpperCase().replace(/\s*\(.*$/, ''), path };
               });
               if (specs.length === 0) throw new Error("JSON_TABLE requires at least one column.");
-              const jsonVal = this.compileCondition(head[0], strMap)({}, this.tables, {});
-              const rowPath = (this.compileCondition(head[1], strMap)({}, this.tables, {}) || '$');
+              const jsonVal = this._compileCondition(head[0], strMap)({}, this.tables, {});
+              const rowPath = (this._compileCondition(head[1], strMap)({}, this.tables, {}) || '$');
               let doc;
               try { doc = jsonVal == null ? null : (typeof jsonVal === 'string' ? JSON.parse(jsonVal) : jsonVal); }
               catch (e) { throw new Error("JSON_TABLE: the first argument is not valid JSON."); }
@@ -466,7 +489,7 @@
           if (fromAt !== -1) {
               throw new Error("Set-returning functions in the SELECT list are only supported without a FROM clause. Use `FROM UNNEST(...) AS t(v)` instead.");
           }
-          const items = this.splitSelectClause(head.replace(/^\s*select\s+/i, ''));
+          const items = this._splitSelectClause(head.replace(/^\s*select\s+/i, ''));
           if (items.length !== 1) {
               throw new Error("A set-returning function in the SELECT list must be the only select item. Use `FROM UNNEST(...) AS t(v)` instead.");
           }
@@ -556,7 +579,7 @@
           };
           const rowPred = (text) => {
               if (!text) return null;
-              const fn = this.compileCondition(unqualify(text).replace(/\bprior\s+/gi, ''), strMap);
+              const fn = this._compileCondition(unqualify(text).replace(/\bprior\s+/gi, ''), strMap);
               const dummyCols = {};
               cols.forEach(c => dummyCols[c] = true);
               return (row) => {
@@ -582,7 +605,7 @@
           });
 
           // 兄弟の並び順（ORDER SIBLINGS BY col [ASC|DESC], ...）
-          const sibKeys = siblingsBy ? this.splitSelectClause(siblingsBy).map(x => {
+          const sibKeys = siblingsBy ? this._splitSelectClause(siblingsBy).map(x => {
               const d = x.trim().match(/^([a-zA-Z_][a-zA-Z0-9_.]*)(?:\s+(asc|desc))?$/i);
               if (!d) throw new Error("ORDER SIBLINGS BY accepts plain column names only.");
               return { col: d[1].replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase(), desc: /^desc$/i.test(d[2] || '') };
@@ -610,7 +633,7 @@
           });
           const pathSpecs = [];
           selectClause.replace(/\bsys_connect_by_path\s*\(([^()]*)\)/gi, (mm, args) => {
-              const a = this.splitSelectClause(args).map(x => x.trim());
+              const a = this._splitSelectClause(args).map(x => x.trim());
               pathSpecs.push({ text: mm, col: (a[0] || '').replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase(), sep: a[1] || "'/'" });
               return mm;
           });
@@ -720,7 +743,7 @@
           return out;
       },
 
-      expandTableFunctions(sql, strMap) {
+      _expandTableFunctions(sql, strMap) {
           // システムバージョン管理表（時制テーブル）は未実装。FROM 句の構文エラーとして
           // 出るより「対応していない」と言われたほうが判るので明示的に弾く
           if (/\bfor\s+system_time\b/i.test(sql)) {
@@ -729,7 +752,7 @@
           sql = this._expandRownum(sql);
           sql = this._expandConnectBy(sql, strMap);
           sql = this._expandSelectListSRF(sql, strMap);
-          sql = this.expandValuesTables(sql, strMap);
+          sql = this._expandValuesTables(sql, strMap);
           sql = this._expandJsonTable(sql, strMap);
           sql = this._expandTableSample(sql, strMap);
           sql = this._expandSplitFunctions(sql, strMap);
@@ -743,9 +766,9 @@
               const cols = colList ? colList.split(',').map(c => c.trim().toLowerCase()) : null;
               const col = (cols && cols[0]) ? cols[0] : 'value';
               const ordCol = (cols && cols[1]) ? cols[1] : 'ordinality';
-              const argTexts = this.splitSelectClause(args).map(a => a.trim());
+              const argTexts = this._splitSelectClause(args).map(a => a.trim());
               if (argTexts.length < 2 || argTexts.length > 3) throw new Error("GENERATE_SERIES requires 2 or 3 arguments (start, stop [, step]).");
-              const vals = argTexts.map(a => this.compileCondition(a, strMap)({}, this.tables, {}));
+              const vals = argTexts.map(a => this._compileCondition(a, strMap)({}, this.tables, {}));
               const GUARD = 1000000;
               const rows = [];
               const isTimeSeries = argTexts.length === 3 && /\bINTERVAL\b/i.test(argTexts[2]);
@@ -805,7 +828,7 @@
           if (!/\b(string_split|unnest)\s*\(/i.test(sql)) return sql;
           const re = /\b(FROM|JOIN)\s+(STRING_SPLIT|UNNEST)\s*\(((?:[^()]|\([^()]*\))*)\)(?:\s+WITH\s+ORDINALITY)?(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)(?:\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)(?:\s*,\s*([a-zA-Z_][a-zA-Z0-9_]*))?\s*\))?)?/gi;
           return sql.replace(re, (m, kw, fn, args, aliasName, colName, ordName) => {
-              const parts = this.splitSelectClause(args).map(a => this.compileCondition(a.trim(), strMap)({}, this.tables, {}));
+              const parts = this._splitSelectClause(args).map(a => this._compileCondition(a.trim(), strMap)({}, this.tables, {}));
               const col = colName ? colName.toLowerCase() : 'value';
               let rows;
               if (fn.toUpperCase() === 'STRING_SPLIT') {
@@ -838,9 +861,9 @@
       },
 
       // PIVOT / UNPIVOT / CROSS APPLY / OUTER APPLY / LATERAL を一時テーブルへ実体化して
-      // FROM 句のテーブル名に置換する（expandSubqueries より前・expandViews より後に呼ぶ）。
+      // FROM 句のテーブル名に置換する（_expandSubqueries より前・_expandViews より後に呼ぶ）。
       // いずれも「等価な通常クエリへ書き換えて実行し、その結果を実体化する」方式。
-      expandRelationalOps(sql, strMap) {
+      _expandRelationalOps(sql, strMap) {
           if (!/\b(pivot|unpivot|apply|lateral)\b/i.test(sql)) return sql;
           let out = sql;
           for (let guard = 0; guard < 20; guard++) {
@@ -979,7 +1002,7 @@
           if (!forSplit) throw new Error(`Syntax Error in ${isUnpivot ? 'UNPIVOT' : 'PIVOT'}. Use ( <spec> FOR <column> IN (...) ).`);
           const head = forSplit[1].trim();
           const forCol = forSplit[2].toLowerCase();
-          const inItems = this.splitSelectClause(forSplit[3]).map(s => s.trim()).filter(Boolean);
+          const inItems = this._splitSelectClause(forSplit[3]).map(s => s.trim()).filter(Boolean);
           if (inItems.length === 0) throw new Error("PIVOT/UNPIVOT requires at least one item in the IN list.");
 
           const tmpName = '__tmp_pivot_' + (this._tmpCounter = (this._tmpCounter || 0) + 1);
@@ -1030,7 +1053,14 @@
                       outName = String(lit).replace(/^['"]|['"]$/g, '').toLowerCase();
                   }
                   names.push(outName);
-                  sels.push(`${aggFn}(CASE WHEN ${forCol} = ${valTxt} THEN ${aggArg} END) AS __pv_${i}`);
+                  // 交差セルに該当行が無いとき、集約の答えは NULL になる（標準どおり）。
+                  // ただし PIVOT の表としては 0 で埋まっていたほうが読める（集計表なので、
+                  // 「その四半期の売上は無かった」は 0 が自然）。ここだけ COALESCE で埋める。
+                  // 埋めるのは足し合わせ系（SUM）だけにする——AVG や MIN の空セルを 0 と
+                  // 書くと「平均 0 円」「最小 0 円」という別の意味になってしまう
+                  const cell = `${aggFn}(CASE WHEN ${forCol} = ${valTxt} THEN ${aggArg} END)`;
+                  const filled = /^SUM$/i.test(aggFn) ? `COALESCE(${cell}, 0)` : cell;
+                  sels.push(`${filled} AS __pv_${i}`);
               });
               outCols = [...groupCols, ...names];
               const selectList = [...groupCols, ...sels].join(', ');
@@ -1169,8 +1199,19 @@
               if (rres.data.length > 0 && !rightCols) {
                   rightCols = Object.keys(rres.data[0]);
                   rightMap = new Map();
-                  rightCols.forEach(c => rightMap.set(c,
-                      leftColSet.has(c.toLowerCase()) ? `${rightAlias || 'apply'}_${c}` : c));
+                  // 左と同じ名前の列は付け替える（そのままだと左の値を黙って上書きする）。
+                  // 付け方は結果セットの重複解決と揃える（`v` / `v_1`）。
+                  // ここだけ `x_v` という別の綴りを使っていたので、
+                  // 同じ「名前がぶつかった」状況に 2 通りの答えがあった
+                  const usedNames = new Set([...leftColSet]);
+                  rightCols.forEach(c => {
+                      const lc = c.toLowerCase();
+                      if (!usedNames.has(lc)) { usedNames.add(lc); rightMap.set(c, c); return; }
+                      let n = 1;
+                      while (usedNames.has(`${lc}_${n}`)) n++;
+                      usedNames.add(`${lc}_${n}`);
+                      rightMap.set(c, `${c}_${n}`);
+                  });
               }
               if (rres.data.length === 0) {
                   if (kind === 'OUTER') outRows.push({ ...lrow, __apply_null: 1 });
@@ -1252,7 +1293,7 @@
               return `${kw} ${workName} ${cteName}${aliasPart || ''}`;
           });
           const runSeg = (segSql) => {
-              const expanded = this.expandSubqueries(this.expandRelationalOps(this.expandTableFunctions(this.expandViews(this.expandInfoSchema(segSql), strMap), strMap), strMap), strMap);
+              const expanded = this._expandSubqueries(this._expandRelationalOps(this._expandTableFunctions(this._expandViews(this._expandInfoSchema(segSql), strMap), strMap), strMap), strMap);
               const r = this.executeQuery(expanded, true, strMap);
               if (r.error) throw new Error(`Recursive CTE '${cteName}': ${r.error}`);
               return r.data;
@@ -1467,7 +1508,7 @@
                   // 自己参照あり → 再帰CTE（サブクエリ展開は各セグメントの実行時に行う）
                   this._materializeRecursiveCTE(name, body, tmpName, strMap, colNames, searchSpec, cycleSpec);
               } else {
-                  body = this.expandSubqueries(this.expandRelationalOps(this.expandTableFunctions(this.expandViews(this.expandInfoSchema(body), strMap), strMap), strMap), strMap);
+                  body = this._expandSubqueries(this._expandRelationalOps(this._expandTableFunctions(this._expandViews(this._expandInfoSchema(body), strMap), strMap), strMap), strMap);
                   const res = this.executeQuery(body, true, strMap);
                   if (res.error) throw new Error(`CTE '${name}': ${res.error}`);
                   // 0 件の CTE でも列は残す（`WITH e AS (SELECT v ... WHERE 偽) SELECT SUM(v) FROM e`）
@@ -1484,8 +1525,20 @@
           return replaceRefs(rest);
       },
 
+      // 展開したビューの後ろに別名が書かれているか。
+      // 書かれていなければビュー名をそのまま別名にする（`vw.id` と書けるように）
+      _hasExplicitAlias(rest) {
+          const s = String(rest || '').replace(/^\s+/, '');
+          if (s === '') return false;
+          if (/^(?:as\s+)/i.test(s)) return true;
+          const m = /^([a-zA-Z_][a-zA-Z0-9_]*)/.exec(s);
+          if (!m) return false;
+          // 別名の位置に来られる語ではないキーワードなら「別名なし」
+          return !/^(on|using|where|group|order|having|limit|offset|join|inner|left|right|full|cross|natural|union|intersect|except|minus|window|fetch|for|into|set|values|returning|and|or|not)$/i.test(m[1]);
+      },
+
       // FROM / JOIN に現れるビュー名をサブクエリへインライン展開する
-      expandViews(sql, strMap) {
+      _expandViews(sql, strMap) {
           if (Object.keys(this.views).length === 0) return sql;
           let guard = 0;
           let changed = true;
@@ -1497,8 +1550,25 @@
                   // DELETE の対象テーブルにビューは指定不可（展開せずテーブル未存在エラーに委ねる）
                   if (/^\s*delete\s*$/i.test(sql.slice(0, offset))) return m;
                   changed = true;
-                  return `${kw} (${this._maskStrings(viewSql, strMap)})`;
+                  // 展開すると名前が消えるので、別名が書かれていなければビュー名を当てる。
+                  //
+                  // これが無かったため `SELECT vw.id FROM vw` も `JOIN vw ON vw.id = t.id` も
+                  // `Column 'vw.id' not found` で落ちていた（`FROM vw a` と別名を付けた
+                  // ときだけ通る、という一貫しない状態だった）。ビューを結合するときは
+                  // 名前で修飾するのがふつうなので、実質「ビューは結合できない」に近かった
+                  const rest = sql.slice(offset + m.length);
+                  const alias = this._hasExplicitAlias(rest) ? '' : ` ${name}`;
+                  return `${kw} (${this._maskStrings(viewSql, strMap)})${alias}`;
               });
+          }
+          // 上限まで回っても展開しきれない＝ビューが互いを参照している。
+          // 黙って止めると `Table 'c2' not found. Did you mean 'c2'?` という
+          // 意味の通らない案内になるので、原因を名指しする
+          if (changed) {
+              const stuck = (sql.match(/\b(?:FROM|JOIN)\s+([a-zA-Z0-9_]+)/gi) || [])
+                  .map(s => s.replace(/^\S+\s+/, '').toLowerCase())
+                  .filter(n => this.views[n]);
+              throw new Error(`View expansion did not terminate${stuck.length ? ` (involving ${[...new Set(stuck)].join(', ')})` : ''}: the views reference each other in a cycle.`);
           }
           return sql;
       },
@@ -1674,7 +1744,7 @@
 
           if (orderByStr && combined.length > 0) {
               // 括弧内カンマ（関数呼び出し等）を保護して分割する
-              const orderCols = this.splitSelectClause(orderByStr).map(s => {
+              const orderCols = this._splitSelectClause(orderByStr).map(s => {
                   let e = s.trim();
                   // NULLS FIRST / LAST（SELECT 本体の ORDER BY と同じ扱い）
                   let nulls = null;

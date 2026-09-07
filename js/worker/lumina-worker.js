@@ -13,15 +13,17 @@
 // プロトコル: { id, op, ... } を受け、{ id, ok, result } / { id, ok:false, error } を返す
 // ============================================================================
 importScripts(
-    '../engine/table.js',
-    '../engine/engine-core.js',
-    '../engine/engine-expression.js',
-    '../engine/engine-subquery.js',
-    '../engine/engine-select.js',
-    '../engine/engine-dml.js',
-    '../engine/engine-ddl.js',
-    '../engine/engine-transaction.js',
-    '../engine/engine-io.js'
+    '../engine/table.js?v=71cd72',
+    '../engine/engine-params.js?v=a0fb02',
+    '../engine/engine-core.js?v=1c2ac2',
+    '../engine/engine-expr-lib.js?v=5862b8',
+    '../engine/engine-expression.js?v=16f522',
+    '../engine/engine-subquery.js?v=d74f00',
+    '../engine/engine-select.js?v=12dad2',
+    '../engine/engine-dml.js?v=92f279',
+    '../engine/engine-ddl.js?v=230c90',
+    '../engine/engine-transaction.js?v=6a3436',
+    '../engine/engine-io.js?v=c17b73'
 );
 
 // eslint-disable-next-line no-undef
@@ -41,7 +43,14 @@ const OPS = {
     tables: () => wdb.executeQuery('SHOW TABLES'),
     // 文単位タイムアウト（ワーカー側にも独立して設定できる）
     timeout: (m) => { wdb.statementTimeoutMs = Math.max(0, Math.trunc(Number(m.ms) || 0)); return { timeout: wdb.statementTimeoutMs }; },
-    readOnly: (m) => { wdb.readOnly = !!m.value; return { readOnly: wdb.readOnly }; },
+    // 読み取り専用は、錠（SQL からは解除できない）も一緒に受け取る。
+    // メイン側が LuminaDB.readOnly(true, { lock: true }) を掛けているのに
+    // ワーカーの写しだけ書き込み可能、という抜けを塞ぐ
+    readOnly: (m) => {
+        wdb.readOnly = !!m.value;
+        wdb.readOnlyLocked = !!m.locked;
+        return { readOnly: wdb.readOnly, locked: wdb.readOnlyLocked };
+    },
     ping: () => ({ pong: true, version: (typeof LUMINA_VERSION !== 'undefined' ? LUMINA_VERSION : '?') })
 };
 

@@ -3,7 +3,49 @@
     // 各機能メソッドは engine-*.js で prototype 拡張として定義される
     // ============================================================================
     // エンジンバージョン（VERSION() 関数 / SHOW STATUS / 外部APIが参照する）
-    var LUMINA_VERSION = '1.38.0';
+    var LUMINA_VERSION = '2.0.0';
+
+    // 失敗の**種類**を表す短い印。呼ぶ側が文言を読まずに分岐できるようにする。
+    //
+    // エラーの文言は 500 か所以上に直書きされていて、そこへコードを埋めて回るのは
+    // 全部の文言を書き換えることになる。代わりに、`{error}` を返す境目で
+    // 文言から種類を引く。**文言は今までどおり**（他DBと見比べられるように英語で、
+    // 何を直せばよいかを名指しする形を保つ）で、印だけが増える。
+    //
+    // 使う側:
+    //     const r = db.query(sql, params);
+    //     if (r.errorCode === 'CONSTRAINT_UNIQUE') { ... }
+    //
+    // 印の付かない失敗は 'OTHER'。**印が無いことに意味を持たせない**こと
+    // （分類が増えれば OTHER だったものが別の印になる）
+    const LUMINA_ERROR_CODES = [
+            [/^Empty query$/i,                                'EMPTY'],
+        [/^Cannot bind|^Cannot convert|^Missing value for parameter|^Nested arrays/i, 'BIND'],
+        [/^Statement timeout:/i,                          'TIMEOUT'],
+            [/read-only mode/i,                               'READ_ONLY'],
+            [/^Syntax Error|^Malformed expression|Unexpected token/i, 'SYNTAX'],
+            [/Table '.*' not found|Table '.*' does not exist/i, 'TABLE_NOT_FOUND'],
+            [/Table '.*' already exists/i,                    'TABLE_EXISTS'],
+            [/Column '.*' not found/i,                        'COLUMN_NOT_FOUND'],
+            [/Column '.*' already exists/i,                   'COLUMN_EXISTS'],
+            [/View '.*' not found/i,                          'VIEW_NOT_FOUND'],
+            [/Index '.*' not found/i,                         'INDEX_NOT_FOUND'],
+            [/(Procedure|Function|Trigger|Sequence) '.*' not found/i, 'ROUTINE_NOT_FOUND'],
+            [/PRIMARY KEY constraint failed/i,                'CONSTRAINT_PRIMARY_KEY'],
+            [/UNIQUE constraint failed/i,                     'CONSTRAINT_UNIQUE'],
+            [/NOT NULL constraint failed/i,                   'CONSTRAINT_NOT_NULL'],
+            [/CHECK constraint failed/i,                      'CONSTRAINT_CHECK'],
+            [/Foreign key constraint failed/i,                'CONSTRAINT_FOREIGN_KEY'],
+            [/CHECK OPTION failed/i,                          'VIEW_CHECK_OPTION'],
+            [/Type mismatch|cannot be used as|Integer out of exact range|Unknown type/i, 'TYPE'],
+            [/Division by zero/i,                             'DIVISION_BY_ZERO'],
+            [/Unknown collation/i,                            'COLLATION'],
+            [/Transaction already active|No active transaction|Savepoint/i, 'TRANSACTION'],
+            [/Query too long|too long|exceeded .* iterations|ran for .* without finishing/i, 'LIMIT'],
+            [/REGEXP pattern/i,                               'REGEXP_REFUSED'],
+            [/is reserved/i,                                  'RESERVED'],
+            [/not supported|is not available|takes no parameter object/i, 'UNSUPPORTED'],
+    ];
 
     class DatabaseEngine {
       constructor() {
@@ -12,6 +54,12 @@
         this.tables = Object.create(null);
         this.views = Object.create(null);
         this.procedures = Object.create(null);
+        // 0 で割ったときの答え。'null'（MySQL / SQLite 方式・既定）か 'error'（標準）。
+        // SET division_by_zero = error で切り替える
+        this.divisionByZero = 'null';
+        // 表名も小文字へ畳んで持つが、書かれた綴りは覚えておく（列と同じ理由）。
+        // 小文字名 -> 元の綴り。参照は tableLabel(name) を通す
+        this.tableLabels = Object.create(null);
         // トリガー定義: name -> { name, timing, event, table, statements }
         this.triggers = Object.create(null);
         // ビューの付随情報: name -> { checkOption: 'LOCAL'|'CASCADED' }。
@@ -56,6 +104,8 @@
         this.statementTimeoutMs = 0;
         // 直近クエリのプロファイル（SHOW PROFILE）と遅いクエリのリングバッファ
         this.lastProfile = null;
+        // 直近のクエリの実測値（`SHOW PROFILE n` 用。最大 100 本）
+        this.profileLog = [];
         this.slowLog = [];
         this.slowLogThresholdMs = 50;
         // 読み取り専用モード。ON の間は DML/DDL を拒否する（外部APIの安全な公開用）。
@@ -69,6 +119,8 @@
         this.lastInsertId = 0;
         // 相関サブクエリの文単位レジストリ（executeQuery のトップレベルでリセット）
         this._corrSubs = [];
+        // 副問い合わせから畳んだ IN の値リスト（文単位。下の _registerInList が積む）
+        this._inLists = [];
         // 文単位の警告。SHOW WARNINGS がこれを読む（その文自身ではリセットしない）
         this._warnings = [];
         this._isShowWarnings = false;
@@ -158,6 +210,44 @@
           this._warnings.push({ Level: 'Warning', Code: code, Message: message });
       }
 
+      // 倍精度で表せない整数リテラルを見つけて警告する。
+      //
+      // 値は Float64Array に入るので、18 桁の受注番号や Twitter のような
+      // 64 ビット ID を書くと、黙って隣の数へ丸まる:
+      //
+      //     INSERT INTO t VALUES (9007199254740993)   -- 9007199254740992 になる
+      //
+      // 実害は「入れた値と取り出した値が違う」なので、書いた時点で言う。
+      // 文字列リテラルは退避済みなので、'9007199254740993' は対象外
+      // （ID は TEXT 列に入れるのが正しい、という案内もそこに乗せる）
+      _warnUnsafeIntegers(sql) {
+          // 15 桁以上の数字の並びだけを見る（2^53 は 16 桁）。
+          // 識別子の一部（col123456789012345）や小数部は拾わない
+          const re = /(?<![\w.])\d{15,}(?![\w.])/g;
+          let m;
+          while ((m = re.exec(sql)) !== null) {
+              const n = Number(m[0]);
+              if (!Number.isSafeInteger(n)) {
+                  this._warn('NUMERIC_PRECISION_LOSS',
+                      `The integer ${m[0]} cannot be represented exactly (values are IEEE-754 doubles); `
+                      + `it becomes ${n}. Store identifiers of this size in a TEXT column.`);
+              }
+          }
+      }
+
+      // `{error}` を返す入口。文言から種類の印を引いて添える
+      _errResult(msg) {
+          return { error: msg, errorCode: this._errorCodeOf(msg) };
+      }
+
+      _errorCodeOf(msg) {
+          const s = String(msg || '');
+          for (const [re, code] of LUMINA_ERROR_CODES) {
+              if (re.test(s)) return code;
+          }
+          return 'OTHER';
+      }
+
       // タイプミス提案用の簡易編集距離（挿入/削除/置換）。長さ差2超は早期棄却
       _editDistance(a, b) {
           if (Math.abs(a.length - b.length) > 2) return 99;
@@ -185,6 +275,70 @@
               if (d < bestD) { bestD = d; best = c; }
           }
           return best;
+      }
+
+      // 文の頭のキーワードを綴り違いとして拾う。
+      //
+      //   SELCT * FROM users  →  Syntax Error or Unsupported Command.
+      //
+      // 表名・列名には 'Did you mean ...' が出るのに、キーワードだけは
+      // 何も言わずに落ちていた。ここがいちばん打ち間違えやすい
+      _syntaxErrorMessage(sql) {
+          const base = 'Syntax Error or Unsupported Command.';
+          const head = String(sql || '').trim().match(/^([a-zA-Z_]+)/);
+          if (!head) return base;
+          const word = head[1];
+          const KEYWORDS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'DROP', 'ALTER',
+              'TRUNCATE', 'WITH', 'EXPLAIN', 'SHOW', 'DESCRIBE', 'MERGE', 'REPLACE', 'VALUES',
+              'BEGIN', 'COMMIT', 'ROLLBACK', 'SET', 'RESET', 'GRANT', 'REVOKE', 'CALL',
+              'PREPARE', 'EXECUTE', 'DEALLOCATE', 'ANALYZE', 'VACUUM', 'PRAGMA', 'TABLE', 'USE'];
+          if (KEYWORDS.includes(word.toUpperCase())) return base;
+          const s = this._suggestName(word, KEYWORDS);
+          return s ? `${base} Did you mean '${s}'?` : base;
+      }
+
+      // 値を埋めてから 1 文を実行する。
+      //
+      //   db.query('SELECT * FROM t WHERE id = ?', [1])
+      //   db.query('SELECT * FROM t WHERE id = :id', { id: 1 })
+      //
+      // これまで画面用の API（window.LuminaDB）にしか無かったので、
+      // npm から使う人は文字列連結で SQL を組むしかなかった——
+      // README が「SQL 文そのものを組み立てさせないこと」と書いている形そのもの。
+      // エスケープの実装は js/engine/engine-params.js の 1 本だけにする
+      query(sql, params) {
+          if (typeof sql !== 'string' || sql.trim() === '') return this._errResult('Empty query' );
+          let bound;
+          try { bound = luminaBindParams(sql, params); }
+          catch (e) { return this._errResult(e.message); }
+          return this.executeQuery(bound);
+      }
+
+      // 失敗を戻り値ではなく例外で受け取りたいとき。
+      //
+      // これまでは `{ error }` を返すだけだったので、`res.error` を見忘れても
+      // 何も起きず、`res.data` が undefined のまま次へ渡っていた。
+      // 「見忘れたら止まる」ほうが安全な場面のために、投げる版を用意する
+      queryOrThrow(sql, params) {
+          const res = this.query(sql, params);
+          if (res.error) throw new Error(res.error);
+          return res;
+      }
+
+      executeQueryOrThrow(sql) {
+          const res = this.executeQuery(sql);
+          if (res.error) throw new Error(res.error);
+          return res;
+      }
+
+      // 表名・列名を SQL へ入れる（値のバインドでは渡せないもの）
+      quoteIdent(name) { return luminaQuoteIdent(name); }
+
+      // 画面・SHOW・DDL の再構成に使う「書かれたとおりの表名」。
+      // 内部の照合はすべて小文字名で行うので、表の取り出しには使わないこと
+      tableLabel(name) {
+          const lc = String(name).toLowerCase();
+          return (this.tableLabels && this.tableLabels[lc]) || lc;
       }
 
       // 「テーブルが見つからない」エラーをタイプミス提案付きで生成する
@@ -290,12 +444,29 @@
       executeQuery(rawSql, isSubquery = false, externalStrMap = null) {
         const startTime = performance.now();
         if (!rawSql || typeof rawSql !== 'string' || rawSql.trim() === '') {
-            return { error: "Empty query" };
+            return this._errResult("Empty query" );
         }
         // DoSガード: 異常に長いクエリ（外部API経由を含む）を拒否する
         if (rawSql.length > 1000000) {
-            return { error: "Query too long (max 1,000,000 characters)." };
+            return this._errResult("Query too long (max 1,000,000 characters)." );
         }
+        // 第 2 引数は「サブクエリとして呼ばれたか」の真偽値であって、
+        // パラメータではない。README が LuminaDB.query(sql, params) を勧めているので、
+        // ESM から createDatabase() を使う人が同じ書き方をすると
+        //   null is not an object (evaluating 'strMap.forEach')
+        // という内部の例外がそのまま漏れていた。何を呼ぶべきかを名指しする
+        if (isSubquery !== false && isSubquery !== true && isSubquery !== undefined && isSubquery !== null) {
+            return this._errResult("executeQuery(sql) takes no parameter object — its second argument is an internal flag."
+                + " Use the bound API instead: LuminaDB.query(sql, params) in the browser,"
+                + " or build the statement with literal values.");
+        }
+        // 相関サブクエリとシーケンス関数は tables.__engine__ 経由でここへ戻ってくる。
+        // その参照は tables 辞書そのものに張ってあるので、`db.tables = {}` のように
+        // 辞書を差し替えられると外れる。外れても文法は通り、式の評価が投げ、
+        // それが NULL に畳まれるので、**EXISTS が黙って 0 行を返す**形にしかならない。
+        // （createDatabase() で見本の 3 表を落とすときに実際に踏んだ。）
+        // 参照が 1 つずれているだけなので、毎文の頭で張り直す
+        if (!isSubquery && this.tables && this.tables.__engine__ !== this) this._attachEngineRef();
         let sql = rawSql;
         // SQLコメントを除去（-- 行コメント / C形式ブロックコメント）。
         // 文字列リテラルは代替パターンで先にマッチさせて保護する。
@@ -305,7 +476,7 @@
                 (m, str) => str !== undefined ? m : ' ');
         }
         sql = sql.trim().replace(/;$/, '');
-        if (sql === '') return { error: "Empty query" };
+        if (sql === '') return this._errResult("Empty query" );
 
         let strMap = externalStrMap;
         const isTopLevel = !isSubquery && !externalStrMap;
@@ -313,6 +484,7 @@
             strMap = [];
             // 相関サブクエリのレジストリは文単位（コンパイル済み式が実行中に参照する）
             this._corrSubs = [];
+            this._inLists = [];
             // 警告も文単位。ただし SHOW WARNINGS / SHOW COUNT(*) WARNINGS は
             // 「直前の文」の警告を読む文なので、この 2 つだけはリセットしない（MySQL と同じ）
             this._isShowWarnings = /^\s*show\s+(?:count\s*\(\s*\*\s*\)\s+)?warnings\b/i.test(sql);
@@ -320,7 +492,7 @@
             // ここはまだ try の外なので、投げると呼び出し側へ生の JS 例外が漏れる。
             // _maskStrings は 16 進リテラルの桁数不正で throw し得るため包む
             try { sql = this._maskStrings(sql, strMap); }
-            catch (e) { return { error: e.message }; }
+            catch (e) { return this._errResult(e.message); }
             // バッククォートで囲んだ識別子（MySQL 形式）を素の識別子へ戻す。
             // 文字列を退避した後に行うので、データ中のバッククォートには触らない。
             // 従来は素通しで、`` `order` `` という列名がそのまま作られたり
@@ -329,23 +501,34 @@
             // 例外のまま投げると呼び出し側へ生の JS 例外として漏れる）
             if (sql.indexOf('`') !== -1) {
                 try { sql = this._unquoteBacktickIdents(sql); }
-                catch (e) { return { error: e.message }; }
+                catch (e) { return this._errResult(e.message); }
             }
             // 文単位の実行時間上限。ネストした executeQuery は最上位の期限を引き継ぐ
             this._deadline = this.statementTimeoutMs > 0 ? (startTime + this.statementTimeoutMs) : 0;
+            // 手続きのループの時間番人が基準にする、文の開始時刻
+            this._procLoopStart = Date.now();
+            // 倍精度で表せない整数リテラルの警告（SHOW WARNINGS の邪魔をしないよう、その文では見ない）
+            if (!this._isShowWarnings) this._warnUnsafeIntegers(sql);
+            this._lastIndexUsed = null;   // 文ごとに消す（前の文の答えを持ち越さない）
+            // 0 除算のふるまいは共有の旗で持つ。文の実行は同期なので、
+            // 文の頭で自分の設定へ合わせておけば混ざらない。
+            // **式ライブラリの返す物には入れないこと**（js/engine/engine-expr-lib.js に理由）
+            if (typeof LUMINA_DIV_CFG !== 'undefined') {
+                LUMINA_DIV_CFG.error = (this.divisionByZero === 'error');
+            }
         }
         // エンジン参照は tables 辞書の非列挙プロパティなので、SQL の識別子として
         // 書かれると「テーブルとして見つかってしまう」。予約語として明示的に弾く
         // （文字列リテラルは退避済みなので、データ中の同名文字列には反応しない）
         if (/\b__engine__\b/.test(sql)) {
-            return { error: "Identifier '__engine__' is reserved." };
+            return this._errResult("Identifier '__engine__' is reserved." );
         }
         // 読み取り専用モード: 参照系以外を実行前に拒否する（外部公開時の保護）。
         // 解除は SET read_only = OFF か LuminaDB.readOnly(false)。ただし
         // LuminaDB.readOnly(true, { lock: true }) でロックした場合は SQL からは解除できない
         if (this.readOnly && !this._isReadOnlyStatement(sql)) {
             const unlock = !this.readOnlyLocked && /^set\s+(?:session\s+|local\s+|global\s+)?read_only\b/i.test(sql);
-            if (!unlock) return { error: "Database is in read-only mode: this statement is not allowed." };
+            if (!unlock) return this._errResult("Database is in read-only mode: this statement is not allowed." );
         }
 
         let isExplain = false;
@@ -359,7 +542,7 @@
             if (fmt) {
                 const f = fmt.replace(/^FORMAT\s+/, '');
                 if (f !== 'JSON' && f !== 'TEXT') {
-                    return { error: `Unsupported EXPLAIN format '${f}'. Use FORMAT JSON or FORMAT TEXT.` };
+                    return this._errResult(`Unsupported EXPLAIN format '${f}'. Use FORMAT JSON or FORMAT TEXT.` );
                 }
                 explainJson = f === 'JSON';
             }
@@ -438,7 +621,7 @@
           // SHOW 文の FROM はメタデータの対象指定（`SHOW COLUMNS FROM v` / `SHOW TRIGGERS FROM v`）
           // であってクエリのデータ源ではない。ビュー展開に通すと名前が SELECT へ
           // 書き換わって対象が特定できなくなるため除外する
-          // CHECK 制約・DEFAULT 式の中のサブクエリは、この後の expandSubqueries が
+          // CHECK 制約・DEFAULT 式の中のサブクエリは、この後の _expandSubqueries が
           // 「定義した瞬間の結果」へ畳み込んでしまう。畳み込まれた式はそのまま
           // スキーマへ保存されるので、後から親表が変わっても追従せず、
           // 正しい行を拒否し・不正な行を通す（両方向に誤る）。実DBはどれも
@@ -459,11 +642,11 @@
               && !/^create\s+(or\s+replace\s+)?(view|procedure|trigger|function)\b/i.test(sql)
               && !/^show\b/i.test(sql)
               && !/^merge\s+into\b/i.test(sql)) {
-              sql = this.expandInfoSchema(sql);
-              sql = this.expandViews(sql, strMap);
-              sql = this.expandTableFunctions(sql, strMap);
-              sql = this.expandRelationalOps(sql, strMap);
-              sql = this.expandSubqueries(sql, strMap);
+              sql = this._expandInfoSchema(sql);
+              sql = this._expandViews(sql, strMap);
+              sql = this._expandTableFunctions(sql, strMap);
+              sql = this._expandRelationalOps(sql, strMap);
+              sql = this._expandSubqueries(sql, strMap);
           }
 
           if (isAnalyze && !/^select/i.test(sql)) {
@@ -683,8 +866,8 @@
              if (!tm || !/^(\s+order\s+by\s+[a-zA-Z0-9_\s,]+?)?(\s+limit\s+\d+(?:\s*,\s*\d+)?)?(\s+offset\s+\d+)?\s*$/i.test(tail)) {
                  throw new Error("Syntax Error in TABLE. Use TABLE <name> [ORDER BY col [ASC|DESC]] [LIMIT n] [OFFSET n].");
              }
-             let tsql = this.expandViews(`SELECT * FROM ${tm[1]}${tail}`, strMap);
-             tsql = this.expandSubqueries(tsql, strMap);
+             let tsql = this._expandViews(`SELECT * FROM ${tm[1]}${tail}`, strMap);
+             tsql = this._expandSubqueries(tsql, strMap);
              const parsed = this._parseSelect(tsql);
              const plan = this._optimizeSelect(parsed, false, strMap);
              const res = this._executeSelectPlan(plan, strMap);
@@ -723,16 +906,19 @@
              }
           }
           else {
-             throw new Error("Syntax Error or Unsupported Command.");
+             // 先頭の語を見て、綴り違いなら候補を添える。
+             // 表名・列名には 'Did you mean ...' が出るのに、
+             // 文の頭のキーワードだけは何も言わずに落ちていた
+             throw new Error(this._syntaxErrorMessage(sql));
           }
 
         } catch (e) {
           if (!isSubquery) this.cleanupTempTables();
           const msg = this._humanizeError(e.message, strMap);
           if (isTopLevel) { this._deadline = 0; this._recordProfile(rawSql, startTime, -1, msg); }
-          return this._warnings && this._warnings.length > 0
-              ? { error: msg, warnings: this._warnings.slice() }
-              : { error: msg };
+          const out = { error: msg, errorCode: this._errorCodeOf(msg) };
+          if (this._warnings && this._warnings.length > 0) out.warnings = this._warnings.slice();
+          return out;
         }
 
         if (!isSubquery) this.cleanupTempTables();
@@ -752,8 +938,13 @@
         const out = {
           data: resultSet,
           executionTime: Math.max(0.01, executionTime).toFixed(2),
+          // 名前に反して「走査した行数」ではなく **結果の行数（DML なら変更した行数）** です。
+          // 走査した行数はどこでも数えていません（数えると走査そのものが遅くなるため）。
+          // 索引が効いたかどうかは下の indexUsed で判ります
           scannedRows: affectedRows
         };
+        // 索引が使えた場合だけ 'table(column)' が入る。全表走査なら付かない
+        if (this._lastIndexUsed) out.indexUsed = this._lastIndexUsed;
         if (outColumns && (!resultSet || resultSet.length === 0)) out.columns = outColumns;
         // SHOW WARNINGS 自身の結果には（読み取った）警告を重ねて付けない
         if (!this._isShowWarnings && this._warnings && this._warnings.length > 0) out.warnings = this._warnings.slice();
@@ -809,7 +1000,17 @@
       _recordProfile(sql, startTime, rows, error) {
           const ms = performance.now() - startTime;
           const text = String(sql).replace(/\s+/g, ' ').trim().slice(0, 200);
+          // 「直前のクエリ」を読むための文が、自分自身をその「直前」にしていた。
+          // 実行時間パネルは開くたびに SHOW PROFILE と SHOW SLOW QUERIES を流すので、
+          // 2 回目に開くと直前のクエリが **SHOW SLOW QUERIES** になり、
+          // 見たかった問い合わせが消えていた。読むだけの文は記録しない
+          if (/^\s*show\s+(?:profile|slow\s+queries|warnings|count\s*\(\s*\*\s*\)\s+warnings)\b/i.test(text)) return;
           this.lastProfile = { sql: text, ms: Number(ms.toFixed(3)), rows, error: error || null };
+          // 直近の何本かを持っておく（`SHOW PROFILE 10` が読む）。
+          // 1 本しか無いと「さっき遅かったのはどれか」を追えない
+          if (!this.profileLog) this.profileLog = [];
+          this.profileLog.push(this.lastProfile);
+          if (this.profileLog.length > 100) this.profileLog.shift();
           if (ms >= this.slowLogThresholdMs || error) {
               this.slowLog.push(this.lastProfile);
               if (this.slowLog.length > 100) this.slowLog.shift();

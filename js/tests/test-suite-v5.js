@@ -153,7 +153,7 @@
             return html.includes('エラー') && html.includes('no_such_v5');
         }},
         { name: "V5Ui: Query History Navigate", fn: () => {
-            localStorage.setItem('luminadb_query_history', JSON.stringify(['SELECT 1 AS a', 'SELECT 2 AS b']));
+            luminaSecretSave('query_history', (['SELECT 1 AS a', 'SELECT 2 AS b']));
             historyIndex = -1;
             els.query.value = 'draft text';
             navigateHistory(-1);
@@ -172,7 +172,8 @@
             db.executeQuery("CREATE TRIGGER v5trg AFTER INSERT ON v5tt FOR EACH ROW SELECT 1");
             renderTree();
             const html = document.getElementById('tableTree').innerHTML;
-            const ok = html.includes('Views') && html.includes('v5tv') && html.includes('Triggers') && html.includes('v5trg');
+            // v1.52: 節の見出しは読み手の言葉（すぐ上が「表」なのに、ここだけ英語だった）
+            const ok = html.includes('ビュー') && html.includes('v5tv') && html.includes('トリガー') && html.includes('v5trg');
             db.executeQuery("DROP TRIGGER v5trg");
             db.executeQuery("DROP VIEW v5tv");
             db.executeQuery("DROP TABLE v5tt");

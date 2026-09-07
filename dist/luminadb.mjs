@@ -1,5 +1,5 @@
 // ============================================================================
-// LuminaDB 1.38.0 — generated bundle. DO NOT EDIT.
+// LuminaDB 2.0.0 — generated bundle. DO NOT EDIT.
 //
 // Rebuild with:  bun tools/build-esm.mjs
 // Source of truth: js/engine/*.js
@@ -35,6 +35,11 @@ const __lumina = (() => {
             // 通常の {} だと '__proto__' や 'constructor' というキーがプロトタイプ汚染や
             // Object.prototype 由来の誤ヒットを引き起こすため
             this.cols = Object.create(null);
+            // 列名は小文字へ畳んで持つ（照合を単純にするため）が、**書かれた綴り**は
+            // 別に覚えておく。CSV の見出し `OrderID` を取り込んで書き出すと
+            // `orderid` になって返ってくる、という往復の目減りを防ぐためのもの。
+            // 小文字名 -> 元の綴り。参照は必ず label(col) を通す
+            this.colLabels = Object.create(null);
             this.colTypes = Object.create(null); // データ型の保持用
             this.strPools = Object.create(null);
             this.strMaps = Object.create(null);
@@ -83,8 +88,10 @@ const __lumina = (() => {
         }
 
         addColumn(col, type = 'ANY') {
+            const written = String(col);
             col = col.toLowerCase();
             if (this.cols[col]) return;
+            if (written !== col) this.colLabels[col] = written;
             this.version++;
             this.colVersion[col] = (this.colVersion[col] || 0) + 1;
             this.colTypes[col] = type;
@@ -161,12 +168,18 @@ const __lumina = (() => {
 
         renameColumn(oldCol, newCol) {
             this.version++;
+            const written = String(newCol);
             oldCol = oldCol.toLowerCase();
             newCol = newCol.toLowerCase();
             if (!this.cols[oldCol] || this.cols[newCol] || oldCol === newCol) return;
 
             this.cols = Table._renameKeyInPlace(this.cols, oldCol, newCol);
             this.colTypes = Table._renameKeyInPlace(this.colTypes, oldCol, newCol);
+            // 改名したら元の綴りも新しいほうへ移す（呼び出し側が書いた綴りは
+            // engine 側で setColumnLabel を通して入れ直す）
+            delete this.colLabels[oldCol];
+            if (written !== newCol) this.colLabels[newCol] = written;
+            else delete this.colLabels[newCol];
             if (this.colTypeSpec && oldCol in this.colTypeSpec) {
                 this.colTypeSpec = Table._renameKeyInPlace(this.colTypeSpec, oldCol, newCol);
             }
@@ -222,6 +235,7 @@ const __lumina = (() => {
             col = col.toLowerCase();
             if (!this.cols[col]) return;
             delete this.cols[col];
+            delete this.colLabels[col];
             delete this.colTypes[col];
             if (this.colTypeSpec) delete this.colTypeSpec[col];
             delete this.strPools[col];
@@ -375,17 +389,39 @@ const __lumina = (() => {
                     if (isNaN(val.getTime())) throw new Error(`Type mismatch: Invalid DATE for column '${col}'`);
                 } else if (typeof val === 'string') {
                     const s = val.trim();
-                    // Basic ISO or SQL date format check
-                    if (!/^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(s)) {
-                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'. Format must be YYYY-MM-DD`);
+                    // 受け付ける書き方は式の側（engine-expression の __date_parse）と揃える。
+                    //
+                    // ここだけが 0 埋めの `YYYY-MM-DD` しか通さなかったため、
+                    // `SELECT DATE('2026/1/6')` は読めるのに
+                    // `INSERT INTO t (d) VALUES ('2026/1/6')` は落ちる、という
+                    // 片側だけの制限になっていた。Excel が書き出す `YYYY/M/D` が
+                    // まさにその形なので、CSV の日付列を DATE にできなかった
+                    // 時刻の後ろの Z / ±HH:MM も従来どおり受ける
+                    const ymd = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(s);
+                    if (!ymd) {
+                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'. Use YYYY-MM-DD or YYYY/M/D (an optional time may follow)`);
                     }
-                    let dStr = s.replace(' ', 'T');
-                    if (dStr.indexOf('T') !== -1 && !dStr.endsWith('Z') && !/[+-]\d{2}:\d{2}$/.test(dStr)) dStr += 'Z';
-                    let d = new Date(dStr);
-                    if (isNaN(d.getTime())) {
-                        d = new Date(val); // fallback
-                        if (isNaN(d.getTime())) throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
+                    // 月だけは範囲を見る（13 月は入力の誤り）。日は従来どおり繰り上げる
+                    // — `2023-02-29` が 3/1 になるのは以前からの挙動で、そこは変えない
+                    const mm = +ymd[2];
+                    if (mm < 1 || mm > 12) {
+                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
                     }
+                    // 数字から直に組む。文字列を JS の解釈に渡すと、区切りの違いで
+                    // UTC とローカルが入れ替わって 1 日ずれる
+                    const d = new Date(0);
+                    d.setUTCFullYear(+ymd[1], mm - 1, +ymd[3]);   // 0-99 年が 1900 年代へ寄るのを避ける
+                    d.setUTCHours(+(ymd[4] || 0), +(ymd[5] || 0), +(ymd[6] || 0), +(ymd[7] || 0));
+                    // 末尾の時差表記があれば UTC へ寄せる
+                    const tz = ymd[8];
+                    if (tz && tz !== 'Z') {
+                        const tm = /^([+-])(\d{2}):?(\d{2})$/.exec(tz);
+                        if (tm) {
+                            const off = (Number(tm[2]) * 60 + Number(tm[3])) * (tm[1] === '-' ? -1 : 1);
+                            d.setTime(d.getTime() - off * 60000);
+                        }
+                    }
+                    if (isNaN(d.getTime())) throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
                     val = d;
                 } else {
                     throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
@@ -394,7 +430,12 @@ const __lumina = (() => {
                 // そのまま保持され、同じ日が時刻ごとに別の値として扱われていた
                 // （GROUP BY / DISTINCT / 等値比較が日単位にならない）
                 if (/^DATE$/i.test(expectedType) && val instanceof Date && !isNaN(val.getTime())) {
-                    val = new Date(Date.UTC(val.getUTCFullYear(), val.getUTCMonth(), val.getUTCDate()));
+                    // Date.UTC は 0〜99 年を 1900 年代へ寄せるので、
+                    // `0001-01-01` が 1901 年になっていた。setUTCFullYear は寄せない
+                    const only = new Date(0);
+                    only.setUTCFullYear(val.getUTCFullYear(), val.getUTCMonth(), val.getUTCDate());
+                    only.setUTCHours(0, 0, 0, 0);
+                    val = only;
                 }
             } else if (expectedType === 'TEXT') {
                 val = typeof val === 'object' ? JSON.stringify(val) : String(val);
@@ -499,6 +540,18 @@ const __lumina = (() => {
             return Object.keys(this.cols);
         }
 
+        // 画面・結果の見出し・書き出しに使う「書かれたとおりの綴り」。
+        // 内部の照合はすべて小文字名で行うので、値の取り出しには使わないこと
+        label(col) {
+            const lc = String(col).toLowerCase();
+            return this.colLabels[lc] || lc;
+        }
+
+        // 元の綴りの一覧（getColumnNames と同じ並び）
+        getColumnLabels() {
+            return Object.keys(this.cols).map(c => this.label(c));
+        }
+
         reorderColumns(newOrder) {
             const newCols = Object.create(null);
             const newColTypes = Object.create(null);
@@ -542,6 +595,62 @@ const __lumina = (() => {
             let cols = Object.keys(this.indices);
             this.indices = Object.create(null);
             cols.forEach(c => this.createIndex(c));
+        }
+
+        // 行を削除した後の索引を、値を読み直さずに詰め直す。
+        //
+        // 削除のたびに rebuildIndices() を呼んでいたが、あれは全行について
+        // getValue() を掛け直す（文字列列では文字列プールの引き直しが行数ぶん走る）。
+        // 20 万行の表から 1 行消すのに 23ms かかっていた原因はここだった。
+        // 消えた行番号より後ろは一律に前へ詰まるだけなので、
+        // 索引に入っている行番号を **付け替える**だけで足りる。
+        // delSorted は昇順・重複なしの削除行番号
+        remapIndicesAfterDelete(delSorted) {
+            const cols = Object.keys(this.indices);
+            if (cols.length === 0 || delSorted.length === 0) return;
+            // 索引の要素数は行数と同じ桁になるので、1 要素あたりの手数を削る。
+            // 1 行だけ消す（画面の「行を削除」）が圧倒的に多いので、その場合は
+            // 二分探索も Set も使わず、しきい値との比較 1 回で済ませる
+            const dl = delSorted.length;
+            const d0 = delSorted[0];
+            const dLast = delSorted[dl - 1];
+            const delSet = dl > 1 ? new Set(delSorted) : null;
+            const shiftOf = dl === 1
+                ? (r) => (r < d0 ? r : (r === d0 ? -1 : r - 1))
+                : (r) => {
+                      if (r < d0) return r;
+                      if (delSet.has(r)) return -1;
+                      let lo = 0, hi = dl;
+                      while (lo < hi) { const mid = (lo + hi) >> 1; if (delSorted[mid] < r) lo = mid + 1; else hi = mid; }
+                      return r - lo;
+                  };
+            let empties = null;
+            for (const c of cols) {
+                const map = this.indices[c];
+                for (const [val, arr] of map) {
+                    // 全部が削除位置より前なら、この値は動かない（多くはここで終わる）
+                    if (arr.length === 1) {
+                        const r = arr[0];
+                        if (r < d0) continue;
+                        const n = shiftOf(r);
+                        if (n === -1) { (empties || (empties = [])).push([map, val]); }
+                        else arr[0] = n;
+                        continue;
+                    }
+                    let w = 0;
+                    for (let i = 0; i < arr.length; i++) {
+                        const r = arr[i];
+                        if (r < d0) { arr[w++] = r; continue; }
+                        if (r > dLast) { arr[w++] = r - dl; continue; }
+                        const n = shiftOf(r);
+                        if (n !== -1) arr[w++] = n;
+                    }
+                    if (w === 0) (empties || (empties = [])).push([map, val]);
+                    else if (w !== arr.length) arr.length = w;
+                }
+            }
+            // 空になった値は最後にまとめて外す（走査中の delete を避ける）
+            if (empties) for (const [map, val] of empties) map.delete(val);
         }
 
         // UNIQUE / PRIMARY KEY チェック用: 指定値を持つ行インデックスを返す
@@ -808,13 +917,200 @@ const __lumina = (() => {
     };
 
 
+// ---- js/engine/engine-params.js ----
+    // ============================================================================
+    // [Params] - 値を SQL のリテラルへ埋める
+    //
+    // これはもともと js/api/api.js（画面用の外部 API）の中だけにあった。
+    // その結果、**npm から使う人には値を安全に渡す手段が無かった**:
+    //
+    //     import { createDatabase } from 'luminadb';
+    //     const db = createDatabase();
+    //     db.query("SELECT * FROM t WHERE id = ?", [1]);   // ← 存在しなかった
+    //
+    // README は「値を渡すのは安全、SQL 文そのものを組み立てさせない」と書いている。
+    // ところが配っているパッケージにはその道が無く、利用者は文字列連結で
+    // SQL を組むしかなかった——README が禁じている形そのものになる。
+    //
+    // 実装をエンジン側に 1 本だけ置き、画面用の API もここを呼ぶ。
+    // エスケープの実装が 2 つあると、片方だけ直る事故が起きる。
+    //
+    // 注意: これは**本物のバインド変数ではない**。値をリテラルとして
+    // 文字列に埋めてから解析する。型と形は検査するが、
+    // 「SQL 文の一部」を渡す用途には使えない（識別子は quoteIdent を使う）。
+    // ============================================================================
+
+    // 1 つの値を SQL のリテラルへ。
+    //
+    // オブジェクト・関数・シンボルは、意味の決まった変換が無い。
+    // String() に落とすと '[object Object]' や '() => 1' が値として入るので、
+    // 何が起きたか判るエラーにして止める
+    function luminaScalarLiteral(v) {
+        if (v === null || v === undefined) return 'NULL';
+        if (typeof v === 'number') {
+            if (!isFinite(v)) throw new Error('Cannot bind non-finite number parameter.');
+            return String(v);
+        }
+        if (typeof v === 'bigint') return String(v);
+        if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+        if (v instanceof Date) {
+            if (isNaN(v.getTime())) throw new Error('Cannot bind an Invalid Date parameter.');
+            return `DATE('${v.toISOString().replace('T', ' ').slice(0, 19)}')`;
+        }
+        if (typeof v === 'string') return `'${v.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+        throw new Error(`Cannot bind a value of type ${typeof v}. `
+            + `Bind a string, number, boolean, Date, null, or an array of those.`);
+    }
+
+    function luminaToLiteral(v) {
+        if (Array.isArray(v)) {
+            // 配列は **カンマ区切りのリテラル列**へ展開する。`IN (:ids)` のためで、
+            // これが無かったころは [1, 3] が String() で '1,3' という 1 本の文字列になり、
+            //     WHERE id IN (:ids)  →  WHERE id IN ('1,3')
+            // が **エラーも警告も無く 0 件**を返していた。
+            //
+            // 空配列は IN () が書けないので、決して一致しない形にする
+            // （IN (NULL) は三値論理で「不明」になり、NOT IN でも真にならない）
+            if (v.length === 0) return 'NULL';
+            if (v.some(x => Array.isArray(x))) throw new Error('Cannot bind a nested array parameter.');
+            return v.map(luminaScalarLiteral).join(', ');
+        }
+        return luminaScalarLiteral(v);
+    }
+
+    // プレースホルダを安全なリテラルへ置換する（文字列リテラル内は無視）。
+    //   - 配列       : '?' を順番にバインドする
+    //   - オブジェクト: ':name' / '@name' を名前でバインドする
+    function luminaBindParams(sql, params) {
+        if (params == null) return sql;
+        const isNamed = !Array.isArray(params) && typeof params === 'object' && !(params instanceof Date);
+        if (!isNamed && params.length === 0) return sql;
+        let out = '';
+        let inStr = null;
+        let idx = 0;
+        let mixedAt = null;      // 混ざっていた場合の、残ってしまう側の書き方
+        for (let p = 0; p < sql.length; p++) {
+            const ch = sql[p];
+            if (inStr) {
+                // バックスラッシュエスケープは次の1文字ごと取り込む
+                // （'\\' の直後の引用符を「エスケープ済み」と誤認して文字列が閉じなくなるのを防ぐ）
+                if (ch === '\\') {
+                    out += ch;
+                    if (p + 1 < sql.length) { out += sql[p + 1]; p++; }
+                    continue;
+                }
+                out += ch;
+                if (ch === inStr) inStr = null;
+                continue;
+            }
+            if (ch === "'" || ch === '"') { inStr = ch; out += ch; continue; }
+            // '::' は PostgreSQL のキャスト演算子。名前付きバインドのときに
+            // 素通りさせると `age::TEXT` の 2 つ目の ':' が ':TEXT' という
+            // 名前付きプレースホルダに見えて、「TEXT の値が無い」と落ちていた
+            if (ch === ':' && sql[p + 1] === ':') { out += '::'; p++; continue; }
+            // 混在の検出は**走査の途中で**行う。あとから出来上がりを見ると、
+            // 文字列リテラルの中の '?'（`WHERE note LIKE 'a ? b'`）まで拾ってしまう
+            if (isNamed && ch === '?') { mixedAt = mixedAt || '?'; }
+            if (!isNamed && (ch === ':' || ch === '@')) {
+                const nm2 = sql.slice(p).match(/^[:@]([a-zA-Z_][a-zA-Z0-9_]*)/);
+                if (nm2) mixedAt = mixedAt || nm2[0];
+            }
+            if (!isNamed && ch === '?') {
+                if (idx >= params.length) throw new Error(`Parameter binding failed: placeholder #${idx + 1} has no value.`);
+                out += luminaToLiteral(params[idx++]);
+                continue;
+            }
+            if (isNamed && (ch === ':' || ch === '@')) {
+                const nm = sql.slice(p).match(/^[:@]([a-zA-Z_][a-zA-Z0-9_]*)/);
+                if (nm) {
+                    const key = nm[1];
+                    if (!(key in params)) throw new Error(`Parameter binding failed: no value for named parameter '${ch}${key}'.`);
+                    out += luminaToLiteral(params[key]);
+                    p += nm[0].length - 1;
+                    continue;
+                }
+            }
+            out += ch;
+        }
+        if (!isNamed && idx < params.length) throw new Error(`Parameter binding failed: ${params.length} values given but only ${idx} placeholders found.`);
+        // 位置指定（?）と名前指定（:name / @name）は混ぜられない。
+        //
+        // 混ぜると、埋まらなかったほうがそのまま SQL に残って
+        // 「Malformed expression: a = 1 AND b = :b」という、何が悪いのか
+        // 判らない構文エラーになっていた。ここで名指しする
+        if (mixedAt) {
+            throw new Error(`Parameter binding failed: the statement mixes '?' with named parameters `
+                + `(found '${mixedAt}' left over). Use one style for the whole statement — `
+                + `either query(sql, [v1, v2]) or query(sql, { name: v }).`);
+        }
+        return out;
+    }
+
+    // 表名・列名を SQL へ入れる。
+    //
+    // 値のバインドはあっても、**識別子を渡す手段が無かった**。
+    //     db.query(`SELECT * FROM ${table}`)      ← 利用者が組み立てるしかない
+    // 名前は値と違ってリテラルにできないので、検証して引用符で包む。
+    // 使える字だけを通し、それ以外は通さない（黙って直さない）
+    function luminaQuoteIdent(name) {
+        const s = String(name === null || name === undefined ? '' : name);
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s)) {
+            throw new Error(`'${s}' cannot be used as a table or column name. `
+                + `Use letters, digits and underscores, starting with a letter or underscore.`);
+        }
+        return `"${s}"`;
+    }
+
+
 // ---- js/engine/engine-core.js ----
     // ============================================================================
     // [DatabaseEngine Core] - コンストラクタ / 初期データ / クエリディスパッチ
     // 各機能メソッドは engine-*.js で prototype 拡張として定義される
     // ============================================================================
     // エンジンバージョン（VERSION() 関数 / SHOW STATUS / 外部APIが参照する）
-    var LUMINA_VERSION = '1.38.0';
+    var LUMINA_VERSION = '2.0.0';
+
+    // 失敗の**種類**を表す短い印。呼ぶ側が文言を読まずに分岐できるようにする。
+    //
+    // エラーの文言は 500 か所以上に直書きされていて、そこへコードを埋めて回るのは
+    // 全部の文言を書き換えることになる。代わりに、`{error}` を返す境目で
+    // 文言から種類を引く。**文言は今までどおり**（他DBと見比べられるように英語で、
+    // 何を直せばよいかを名指しする形を保つ）で、印だけが増える。
+    //
+    // 使う側:
+    //     const r = db.query(sql, params);
+    //     if (r.errorCode === 'CONSTRAINT_UNIQUE') { ... }
+    //
+    // 印の付かない失敗は 'OTHER'。**印が無いことに意味を持たせない**こと
+    // （分類が増えれば OTHER だったものが別の印になる）
+    const LUMINA_ERROR_CODES = [
+            [/^Empty query$/i,                                'EMPTY'],
+        [/^Cannot bind|^Cannot convert|^Missing value for parameter|^Nested arrays/i, 'BIND'],
+        [/^Statement timeout:/i,                          'TIMEOUT'],
+            [/read-only mode/i,                               'READ_ONLY'],
+            [/^Syntax Error|^Malformed expression|Unexpected token/i, 'SYNTAX'],
+            [/Table '.*' not found|Table '.*' does not exist/i, 'TABLE_NOT_FOUND'],
+            [/Table '.*' already exists/i,                    'TABLE_EXISTS'],
+            [/Column '.*' not found/i,                        'COLUMN_NOT_FOUND'],
+            [/Column '.*' already exists/i,                   'COLUMN_EXISTS'],
+            [/View '.*' not found/i,                          'VIEW_NOT_FOUND'],
+            [/Index '.*' not found/i,                         'INDEX_NOT_FOUND'],
+            [/(Procedure|Function|Trigger|Sequence) '.*' not found/i, 'ROUTINE_NOT_FOUND'],
+            [/PRIMARY KEY constraint failed/i,                'CONSTRAINT_PRIMARY_KEY'],
+            [/UNIQUE constraint failed/i,                     'CONSTRAINT_UNIQUE'],
+            [/NOT NULL constraint failed/i,                   'CONSTRAINT_NOT_NULL'],
+            [/CHECK constraint failed/i,                      'CONSTRAINT_CHECK'],
+            [/Foreign key constraint failed/i,                'CONSTRAINT_FOREIGN_KEY'],
+            [/CHECK OPTION failed/i,                          'VIEW_CHECK_OPTION'],
+            [/Type mismatch|cannot be used as|Integer out of exact range|Unknown type/i, 'TYPE'],
+            [/Division by zero/i,                             'DIVISION_BY_ZERO'],
+            [/Unknown collation/i,                            'COLLATION'],
+            [/Transaction already active|No active transaction|Savepoint/i, 'TRANSACTION'],
+            [/Query too long|too long|exceeded .* iterations|ran for .* without finishing/i, 'LIMIT'],
+            [/REGEXP pattern/i,                               'REGEXP_REFUSED'],
+            [/is reserved/i,                                  'RESERVED'],
+            [/not supported|is not available|takes no parameter object/i, 'UNSUPPORTED'],
+    ];
 
     class DatabaseEngine {
       constructor() {
@@ -823,6 +1119,12 @@ const __lumina = (() => {
         this.tables = Object.create(null);
         this.views = Object.create(null);
         this.procedures = Object.create(null);
+        // 0 で割ったときの答え。'null'（MySQL / SQLite 方式・既定）か 'error'（標準）。
+        // SET division_by_zero = error で切り替える
+        this.divisionByZero = 'null';
+        // 表名も小文字へ畳んで持つが、書かれた綴りは覚えておく（列と同じ理由）。
+        // 小文字名 -> 元の綴り。参照は tableLabel(name) を通す
+        this.tableLabels = Object.create(null);
         // トリガー定義: name -> { name, timing, event, table, statements }
         this.triggers = Object.create(null);
         // ビューの付随情報: name -> { checkOption: 'LOCAL'|'CASCADED' }。
@@ -867,6 +1169,8 @@ const __lumina = (() => {
         this.statementTimeoutMs = 0;
         // 直近クエリのプロファイル（SHOW PROFILE）と遅いクエリのリングバッファ
         this.lastProfile = null;
+        // 直近のクエリの実測値（`SHOW PROFILE n` 用。最大 100 本）
+        this.profileLog = [];
         this.slowLog = [];
         this.slowLogThresholdMs = 50;
         // 読み取り専用モード。ON の間は DML/DDL を拒否する（外部APIの安全な公開用）。
@@ -880,6 +1184,8 @@ const __lumina = (() => {
         this.lastInsertId = 0;
         // 相関サブクエリの文単位レジストリ（executeQuery のトップレベルでリセット）
         this._corrSubs = [];
+        // 副問い合わせから畳んだ IN の値リスト（文単位。下の _registerInList が積む）
+        this._inLists = [];
         // 文単位の警告。SHOW WARNINGS がこれを読む（その文自身ではリセットしない）
         this._warnings = [];
         this._isShowWarnings = false;
@@ -969,6 +1275,44 @@ const __lumina = (() => {
           this._warnings.push({ Level: 'Warning', Code: code, Message: message });
       }
 
+      // 倍精度で表せない整数リテラルを見つけて警告する。
+      //
+      // 値は Float64Array に入るので、18 桁の受注番号や Twitter のような
+      // 64 ビット ID を書くと、黙って隣の数へ丸まる:
+      //
+      //     INSERT INTO t VALUES (9007199254740993)   -- 9007199254740992 になる
+      //
+      // 実害は「入れた値と取り出した値が違う」なので、書いた時点で言う。
+      // 文字列リテラルは退避済みなので、'9007199254740993' は対象外
+      // （ID は TEXT 列に入れるのが正しい、という案内もそこに乗せる）
+      _warnUnsafeIntegers(sql) {
+          // 15 桁以上の数字の並びだけを見る（2^53 は 16 桁）。
+          // 識別子の一部（col123456789012345）や小数部は拾わない
+          const re = /(?<![\w.])\d{15,}(?![\w.])/g;
+          let m;
+          while ((m = re.exec(sql)) !== null) {
+              const n = Number(m[0]);
+              if (!Number.isSafeInteger(n)) {
+                  this._warn('NUMERIC_PRECISION_LOSS',
+                      `The integer ${m[0]} cannot be represented exactly (values are IEEE-754 doubles); `
+                      + `it becomes ${n}. Store identifiers of this size in a TEXT column.`);
+              }
+          }
+      }
+
+      // `{error}` を返す入口。文言から種類の印を引いて添える
+      _errResult(msg) {
+          return { error: msg, errorCode: this._errorCodeOf(msg) };
+      }
+
+      _errorCodeOf(msg) {
+          const s = String(msg || '');
+          for (const [re, code] of LUMINA_ERROR_CODES) {
+              if (re.test(s)) return code;
+          }
+          return 'OTHER';
+      }
+
       // タイプミス提案用の簡易編集距離（挿入/削除/置換）。長さ差2超は早期棄却
       _editDistance(a, b) {
           if (Math.abs(a.length - b.length) > 2) return 99;
@@ -998,6 +1342,70 @@ const __lumina = (() => {
           return best;
       }
 
+      // 文の頭のキーワードを綴り違いとして拾う。
+      //
+      //   SELCT * FROM users  →  Syntax Error or Unsupported Command.
+      //
+      // 表名・列名には 'Did you mean ...' が出るのに、キーワードだけは
+      // 何も言わずに落ちていた。ここがいちばん打ち間違えやすい
+      _syntaxErrorMessage(sql) {
+          const base = 'Syntax Error or Unsupported Command.';
+          const head = String(sql || '').trim().match(/^([a-zA-Z_]+)/);
+          if (!head) return base;
+          const word = head[1];
+          const KEYWORDS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'DROP', 'ALTER',
+              'TRUNCATE', 'WITH', 'EXPLAIN', 'SHOW', 'DESCRIBE', 'MERGE', 'REPLACE', 'VALUES',
+              'BEGIN', 'COMMIT', 'ROLLBACK', 'SET', 'RESET', 'GRANT', 'REVOKE', 'CALL',
+              'PREPARE', 'EXECUTE', 'DEALLOCATE', 'ANALYZE', 'VACUUM', 'PRAGMA', 'TABLE', 'USE'];
+          if (KEYWORDS.includes(word.toUpperCase())) return base;
+          const s = this._suggestName(word, KEYWORDS);
+          return s ? `${base} Did you mean '${s}'?` : base;
+      }
+
+      // 値を埋めてから 1 文を実行する。
+      //
+      //   db.query('SELECT * FROM t WHERE id = ?', [1])
+      //   db.query('SELECT * FROM t WHERE id = :id', { id: 1 })
+      //
+      // これまで画面用の API（window.LuminaDB）にしか無かったので、
+      // npm から使う人は文字列連結で SQL を組むしかなかった——
+      // README が「SQL 文そのものを組み立てさせないこと」と書いている形そのもの。
+      // エスケープの実装は js/engine/engine-params.js の 1 本だけにする
+      query(sql, params) {
+          if (typeof sql !== 'string' || sql.trim() === '') return this._errResult('Empty query' );
+          let bound;
+          try { bound = luminaBindParams(sql, params); }
+          catch (e) { return this._errResult(e.message); }
+          return this.executeQuery(bound);
+      }
+
+      // 失敗を戻り値ではなく例外で受け取りたいとき。
+      //
+      // これまでは `{ error }` を返すだけだったので、`res.error` を見忘れても
+      // 何も起きず、`res.data` が undefined のまま次へ渡っていた。
+      // 「見忘れたら止まる」ほうが安全な場面のために、投げる版を用意する
+      queryOrThrow(sql, params) {
+          const res = this.query(sql, params);
+          if (res.error) throw new Error(res.error);
+          return res;
+      }
+
+      executeQueryOrThrow(sql) {
+          const res = this.executeQuery(sql);
+          if (res.error) throw new Error(res.error);
+          return res;
+      }
+
+      // 表名・列名を SQL へ入れる（値のバインドでは渡せないもの）
+      quoteIdent(name) { return luminaQuoteIdent(name); }
+
+      // 画面・SHOW・DDL の再構成に使う「書かれたとおりの表名」。
+      // 内部の照合はすべて小文字名で行うので、表の取り出しには使わないこと
+      tableLabel(name) {
+          const lc = String(name).toLowerCase();
+          return (this.tableLabels && this.tableLabels[lc]) || lc;
+      }
+
       // 「テーブルが見つからない」エラーをタイプミス提案付きで生成する
       _tableNotFound(name, label = 'Table') {
           const s = this._suggestName(name, Object.keys(this.tables).concat(Object.keys(this.views)));
@@ -1013,35 +1421,78 @@ const __lumina = (() => {
         });
       }
 
+      // 起動時のサンプル 3 表。
+      //
+      // 以前はここで列を足すだけだったので、型も PRIMARY KEY も FOREIGN KEY も
+      // 無い表ができていた。その結果、初回に触れる範囲で
+      //   ・結果セルの直接編集（行を特定する鍵が無いので全表で不可）
+      //   ・+ Row / − Row（同上で常に無効）
+      //   ・ER 図（「3 表 / 外部キー 0」で線が 1 本も出ない。全列 ANY）
+      //   ・SHOW CREATE TABLE（`CREATE TABLE users (id, name, age)` としか出ない）
+      // が揃って「機能が壊れている」ように見えていた。画面のヒントは
+      // 「セルをダブルクリックで編集」と案内しているのに、案内された操作が
+      // どの表でも効かない状態だった。
+      //
+      // 型・主キー・外部キーを宣言して、最初の 1 分でその 4 つが動くようにする。
+      // DDL 文を流さず Table を直接組むのは、ここがコンストラクタの中で
+      // executeQuery の前提（トランザクション状態・警告・採番）がまだ整わないため
       _initDefaultData() {
-        const createTableFromData = (name, dataObj) => {
+        // spec: { cols: {名前: 型}, pk: 主キー列, fks: [{col, refTable, refCol}] }
+        const createTableFromData = (name, spec, dataObj) => {
             const t = new Table();
             const cols = Object.keys(dataObj);
             if(cols.length === 0) return t;
-            cols.forEach(c => t.addColumn(c));
+            cols.forEach(c => t.addColumn(c, (spec.cols && spec.cols[c]) || 'ANY'));
             const rows = dataObj[cols[0]].length;
             while(t.capacity < rows) t.grow();
             for(let i=0; i<rows; i++) {
                 cols.forEach(c => t.setValue(c, i, dataObj[c][i]));
             }
             t.rowCount = rows;
+            // 主キーは行の同一性の根拠なので NOT NULL も併せて立てる（宣言と実態を揃える）
+            if (spec.pk) {
+                t.primaryKey = spec.pk;
+                if (!t.notNullCols.includes(spec.pk)) t.notNullCols.push(spec.pk);
+            }
+            // 参照動作は ON DELETE CASCADE にする。
+            // 既定の RESTRICT だと、サンプルの users から 1 行消すだけで
+            // 「orders から参照されている」と拒否され、初めて触る人がいきなり
+            // 制約エラーに当たる。注文は利用者に属するので、親を消したら
+            // 一緒に消えるのが素直な模型でもある（SHOW CREATE TABLE にも出る）
+            if (spec.fks) t.foreignKeys = spec.fks.map(fk => ({
+                col: fk.col, refTable: fk.refTable, refCol: fk.refCol,
+                onDelete: 'CASCADE', onUpdate: 'CASCADE', name: null
+            }));
             this.tables[name.toLowerCase()] = t;
         };
 
-        createTableFromData('users', {
+        createTableFromData('users',
+          { cols: { id: 'INTEGER', name: 'TEXT', age: 'INTEGER' }, pk: 'id' },
+          {
             id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             name: ["Alice", "Bob", "Charlie", "Dave", "Eve", "Frank", "Grace", "Heidi", "Ivan", "Judy"],
             age: [25, 30, 22, 35, 28, 40, 29, 31, 24, 27]
         });
 
-        createTableFromData('products', {
+        createTableFromData('products',
+          { cols: { id: 'INTEGER', name: 'TEXT', price: 'INTEGER', stock: 'INTEGER' }, pk: 'id' },
+          {
             id: [101, 102, 103, 104, 105],
             name: ["Laptop", "Monitor", "Mouse", "Keyboard", "Router"],
             price: [1500, 800, 120, 250, 400],
             stock: [45, 12, 100, 80, 0]
         });
 
-        createTableFromData('orders', {
+        createTableFromData('orders',
+          {
+            cols: { order_id: 'INTEGER', user_id: 'INTEGER', product_id: 'INTEGER', amount: 'INTEGER' },
+            pk: 'order_id',
+            fks: [
+              { col: 'user_id', refTable: 'users', refCol: 'id' },
+              { col: 'product_id', refTable: 'products', refCol: 'id' }
+            ]
+          },
+          {
             order_id: [1001, 1002, 1003, 1004, 1005],
             user_id: [1, 2, 1, 3, 4],
             product_id: [101, 103, 105, 102, 104],
@@ -1058,12 +1509,29 @@ const __lumina = (() => {
       executeQuery(rawSql, isSubquery = false, externalStrMap = null) {
         const startTime = performance.now();
         if (!rawSql || typeof rawSql !== 'string' || rawSql.trim() === '') {
-            return { error: "Empty query" };
+            return this._errResult("Empty query" );
         }
         // DoSガード: 異常に長いクエリ（外部API経由を含む）を拒否する
         if (rawSql.length > 1000000) {
-            return { error: "Query too long (max 1,000,000 characters)." };
+            return this._errResult("Query too long (max 1,000,000 characters)." );
         }
+        // 第 2 引数は「サブクエリとして呼ばれたか」の真偽値であって、
+        // パラメータではない。README が LuminaDB.query(sql, params) を勧めているので、
+        // ESM から createDatabase() を使う人が同じ書き方をすると
+        //   null is not an object (evaluating 'strMap.forEach')
+        // という内部の例外がそのまま漏れていた。何を呼ぶべきかを名指しする
+        if (isSubquery !== false && isSubquery !== true && isSubquery !== undefined && isSubquery !== null) {
+            return this._errResult("executeQuery(sql) takes no parameter object — its second argument is an internal flag."
+                + " Use the bound API instead: LuminaDB.query(sql, params) in the browser,"
+                + " or build the statement with literal values.");
+        }
+        // 相関サブクエリとシーケンス関数は tables.__engine__ 経由でここへ戻ってくる。
+        // その参照は tables 辞書そのものに張ってあるので、`db.tables = {}` のように
+        // 辞書を差し替えられると外れる。外れても文法は通り、式の評価が投げ、
+        // それが NULL に畳まれるので、**EXISTS が黙って 0 行を返す**形にしかならない。
+        // （createDatabase() で見本の 3 表を落とすときに実際に踏んだ。）
+        // 参照が 1 つずれているだけなので、毎文の頭で張り直す
+        if (!isSubquery && this.tables && this.tables.__engine__ !== this) this._attachEngineRef();
         let sql = rawSql;
         // SQLコメントを除去（-- 行コメント / C形式ブロックコメント）。
         // 文字列リテラルは代替パターンで先にマッチさせて保護する。
@@ -1073,7 +1541,7 @@ const __lumina = (() => {
                 (m, str) => str !== undefined ? m : ' ');
         }
         sql = sql.trim().replace(/;$/, '');
-        if (sql === '') return { error: "Empty query" };
+        if (sql === '') return this._errResult("Empty query" );
 
         let strMap = externalStrMap;
         const isTopLevel = !isSubquery && !externalStrMap;
@@ -1081,6 +1549,7 @@ const __lumina = (() => {
             strMap = [];
             // 相関サブクエリのレジストリは文単位（コンパイル済み式が実行中に参照する）
             this._corrSubs = [];
+            this._inLists = [];
             // 警告も文単位。ただし SHOW WARNINGS / SHOW COUNT(*) WARNINGS は
             // 「直前の文」の警告を読む文なので、この 2 つだけはリセットしない（MySQL と同じ）
             this._isShowWarnings = /^\s*show\s+(?:count\s*\(\s*\*\s*\)\s+)?warnings\b/i.test(sql);
@@ -1088,7 +1557,7 @@ const __lumina = (() => {
             // ここはまだ try の外なので、投げると呼び出し側へ生の JS 例外が漏れる。
             // _maskStrings は 16 進リテラルの桁数不正で throw し得るため包む
             try { sql = this._maskStrings(sql, strMap); }
-            catch (e) { return { error: e.message }; }
+            catch (e) { return this._errResult(e.message); }
             // バッククォートで囲んだ識別子（MySQL 形式）を素の識別子へ戻す。
             // 文字列を退避した後に行うので、データ中のバッククォートには触らない。
             // 従来は素通しで、`` `order` `` という列名がそのまま作られたり
@@ -1097,23 +1566,34 @@ const __lumina = (() => {
             // 例外のまま投げると呼び出し側へ生の JS 例外として漏れる）
             if (sql.indexOf('`') !== -1) {
                 try { sql = this._unquoteBacktickIdents(sql); }
-                catch (e) { return { error: e.message }; }
+                catch (e) { return this._errResult(e.message); }
             }
             // 文単位の実行時間上限。ネストした executeQuery は最上位の期限を引き継ぐ
             this._deadline = this.statementTimeoutMs > 0 ? (startTime + this.statementTimeoutMs) : 0;
+            // 手続きのループの時間番人が基準にする、文の開始時刻
+            this._procLoopStart = Date.now();
+            // 倍精度で表せない整数リテラルの警告（SHOW WARNINGS の邪魔をしないよう、その文では見ない）
+            if (!this._isShowWarnings) this._warnUnsafeIntegers(sql);
+            this._lastIndexUsed = null;   // 文ごとに消す（前の文の答えを持ち越さない）
+            // 0 除算のふるまいは共有の旗で持つ。文の実行は同期なので、
+            // 文の頭で自分の設定へ合わせておけば混ざらない。
+            // **式ライブラリの返す物には入れないこと**（js/engine/engine-expr-lib.js に理由）
+            if (typeof LUMINA_DIV_CFG !== 'undefined') {
+                LUMINA_DIV_CFG.error = (this.divisionByZero === 'error');
+            }
         }
         // エンジン参照は tables 辞書の非列挙プロパティなので、SQL の識別子として
         // 書かれると「テーブルとして見つかってしまう」。予約語として明示的に弾く
         // （文字列リテラルは退避済みなので、データ中の同名文字列には反応しない）
         if (/\b__engine__\b/.test(sql)) {
-            return { error: "Identifier '__engine__' is reserved." };
+            return this._errResult("Identifier '__engine__' is reserved." );
         }
         // 読み取り専用モード: 参照系以外を実行前に拒否する（外部公開時の保護）。
         // 解除は SET read_only = OFF か LuminaDB.readOnly(false)。ただし
         // LuminaDB.readOnly(true, { lock: true }) でロックした場合は SQL からは解除できない
         if (this.readOnly && !this._isReadOnlyStatement(sql)) {
             const unlock = !this.readOnlyLocked && /^set\s+(?:session\s+|local\s+|global\s+)?read_only\b/i.test(sql);
-            if (!unlock) return { error: "Database is in read-only mode: this statement is not allowed." };
+            if (!unlock) return this._errResult("Database is in read-only mode: this statement is not allowed." );
         }
 
         let isExplain = false;
@@ -1127,7 +1607,7 @@ const __lumina = (() => {
             if (fmt) {
                 const f = fmt.replace(/^FORMAT\s+/, '');
                 if (f !== 'JSON' && f !== 'TEXT') {
-                    return { error: `Unsupported EXPLAIN format '${f}'. Use FORMAT JSON or FORMAT TEXT.` };
+                    return this._errResult(`Unsupported EXPLAIN format '${f}'. Use FORMAT JSON or FORMAT TEXT.` );
                 }
                 explainJson = f === 'JSON';
             }
@@ -1206,7 +1686,7 @@ const __lumina = (() => {
           // SHOW 文の FROM はメタデータの対象指定（`SHOW COLUMNS FROM v` / `SHOW TRIGGERS FROM v`）
           // であってクエリのデータ源ではない。ビュー展開に通すと名前が SELECT へ
           // 書き換わって対象が特定できなくなるため除外する
-          // CHECK 制約・DEFAULT 式の中のサブクエリは、この後の expandSubqueries が
+          // CHECK 制約・DEFAULT 式の中のサブクエリは、この後の _expandSubqueries が
           // 「定義した瞬間の結果」へ畳み込んでしまう。畳み込まれた式はそのまま
           // スキーマへ保存されるので、後から親表が変わっても追従せず、
           // 正しい行を拒否し・不正な行を通す（両方向に誤る）。実DBはどれも
@@ -1227,11 +1707,11 @@ const __lumina = (() => {
               && !/^create\s+(or\s+replace\s+)?(view|procedure|trigger|function)\b/i.test(sql)
               && !/^show\b/i.test(sql)
               && !/^merge\s+into\b/i.test(sql)) {
-              sql = this.expandInfoSchema(sql);
-              sql = this.expandViews(sql, strMap);
-              sql = this.expandTableFunctions(sql, strMap);
-              sql = this.expandRelationalOps(sql, strMap);
-              sql = this.expandSubqueries(sql, strMap);
+              sql = this._expandInfoSchema(sql);
+              sql = this._expandViews(sql, strMap);
+              sql = this._expandTableFunctions(sql, strMap);
+              sql = this._expandRelationalOps(sql, strMap);
+              sql = this._expandSubqueries(sql, strMap);
           }
 
           if (isAnalyze && !/^select/i.test(sql)) {
@@ -1451,8 +1931,8 @@ const __lumina = (() => {
              if (!tm || !/^(\s+order\s+by\s+[a-zA-Z0-9_\s,]+?)?(\s+limit\s+\d+(?:\s*,\s*\d+)?)?(\s+offset\s+\d+)?\s*$/i.test(tail)) {
                  throw new Error("Syntax Error in TABLE. Use TABLE <name> [ORDER BY col [ASC|DESC]] [LIMIT n] [OFFSET n].");
              }
-             let tsql = this.expandViews(`SELECT * FROM ${tm[1]}${tail}`, strMap);
-             tsql = this.expandSubqueries(tsql, strMap);
+             let tsql = this._expandViews(`SELECT * FROM ${tm[1]}${tail}`, strMap);
+             tsql = this._expandSubqueries(tsql, strMap);
              const parsed = this._parseSelect(tsql);
              const plan = this._optimizeSelect(parsed, false, strMap);
              const res = this._executeSelectPlan(plan, strMap);
@@ -1491,16 +1971,19 @@ const __lumina = (() => {
              }
           }
           else {
-             throw new Error("Syntax Error or Unsupported Command.");
+             // 先頭の語を見て、綴り違いなら候補を添える。
+             // 表名・列名には 'Did you mean ...' が出るのに、
+             // 文の頭のキーワードだけは何も言わずに落ちていた
+             throw new Error(this._syntaxErrorMessage(sql));
           }
 
         } catch (e) {
           if (!isSubquery) this.cleanupTempTables();
           const msg = this._humanizeError(e.message, strMap);
           if (isTopLevel) { this._deadline = 0; this._recordProfile(rawSql, startTime, -1, msg); }
-          return this._warnings && this._warnings.length > 0
-              ? { error: msg, warnings: this._warnings.slice() }
-              : { error: msg };
+          const out = { error: msg, errorCode: this._errorCodeOf(msg) };
+          if (this._warnings && this._warnings.length > 0) out.warnings = this._warnings.slice();
+          return out;
         }
 
         if (!isSubquery) this.cleanupTempTables();
@@ -1520,8 +2003,13 @@ const __lumina = (() => {
         const out = {
           data: resultSet,
           executionTime: Math.max(0.01, executionTime).toFixed(2),
+          // 名前に反して「走査した行数」ではなく **結果の行数（DML なら変更した行数）** です。
+          // 走査した行数はどこでも数えていません（数えると走査そのものが遅くなるため）。
+          // 索引が効いたかどうかは下の indexUsed で判ります
           scannedRows: affectedRows
         };
+        // 索引が使えた場合だけ 'table(column)' が入る。全表走査なら付かない
+        if (this._lastIndexUsed) out.indexUsed = this._lastIndexUsed;
         if (outColumns && (!resultSet || resultSet.length === 0)) out.columns = outColumns;
         // SHOW WARNINGS 自身の結果には（読み取った）警告を重ねて付けない
         if (!this._isShowWarnings && this._warnings && this._warnings.length > 0) out.warnings = this._warnings.slice();
@@ -1577,7 +2065,17 @@ const __lumina = (() => {
       _recordProfile(sql, startTime, rows, error) {
           const ms = performance.now() - startTime;
           const text = String(sql).replace(/\s+/g, ' ').trim().slice(0, 200);
+          // 「直前のクエリ」を読むための文が、自分自身をその「直前」にしていた。
+          // 実行時間パネルは開くたびに SHOW PROFILE と SHOW SLOW QUERIES を流すので、
+          // 2 回目に開くと直前のクエリが **SHOW SLOW QUERIES** になり、
+          // 見たかった問い合わせが消えていた。読むだけの文は記録しない
+          if (/^\s*show\s+(?:profile|slow\s+queries|warnings|count\s*\(\s*\*\s*\)\s+warnings)\b/i.test(text)) return;
           this.lastProfile = { sql: text, ms: Number(ms.toFixed(3)), rows, error: error || null };
+          // 直近の何本かを持っておく（`SHOW PROFILE 10` が読む）。
+          // 1 本しか無いと「さっき遅かったのはどれか」を追えない
+          if (!this.profileLog) this.profileLog = [];
+          this.profileLog.push(this.lastProfile);
+          if (this.profileLog.length > 100) this.profileLog.shift();
           if (ms >= this.slowLogThresholdMs || error) {
               this.slowLog.push(this.lastProfile);
               if (this.slowLog.length > 100) this.slowLog.shift();
@@ -1586,13 +2084,25 @@ const __lumina = (() => {
     }
 
 
-// ---- js/engine/engine-expression.js ----
+// ---- js/engine/engine-expr-lib.js ----
     // ============================================================================
+    // [DatabaseEngine Expression Library] - 式評価ヘルパーの共有ライブラリ
+    // ============================================================================
+    // engine-expression.js から切り出した前半。両方とも同じスコープ（<script> を
+    // 並べて読む形／ESM の生成物では 1 つの IIFE）に居るので、__EXPR_LIB も
+    // LUMINA_FN_ARITY もそのまま向こうから見える。
+    //
+    // 分けた理由: 1 ファイル 5,666 行は、直す場所を探すのに読み通す必要があり、
+    // 差分も読みにくい。境界は自然にここ——**上は「行を評価するための道具」、
+    // 下は「SQL のテキストを JavaScript へ組み立てる手続き」**で、
+    // 前者は状態を持たず、後者は DatabaseEngine のメソッドとして prototype に載る。
+    // ============================================================================
+// ============================================================================
     // [DatabaseEngine Expression] - SQL式のJS関数へのコンパイル / 文字列リテラル処理
     // ============================================================================
     // ------------------------------------------------------------------------
     // 式評価ヘルパーライブラリ（モジュール読込時に1度だけ生成される共有オブジェクト）。
-    // 以前は compileCondition が生成する関数の本体に全ヘルパーを文字列として埋め込み、
+    // 以前は _compileCondition が生成する関数の本体に全ヘルパーを文字列として埋め込み、
     // 「行評価のたびに」約190個のクロージャを再生成していた（大規模スキャンの主要コスト）。
     // 現在はコンパイル時に一度だけ分割代入で束縛し、行評価は式本体のみを実行する。
     // 注意: ヘルパーは全て状態を持たない（相関サブクエリは ptrs/dbTables/aliases を
@@ -1800,6 +2310,14 @@ const __lumina = (() => {
         'TIME': 'TIME'
     };
 
+    // 0 で割ったときのふるまい。'error' なら例外、既定は NULL。
+    //
+    // **式ライブラリ（__EXPR_LIB）の中には置かない。** ライブラリが返す名前は
+    // 生成コードの先頭の分割代入（__EXPR_PRELUDE）になるので、そこへ足すと
+    // 生成コードの形が変わる。ここはファイルをまたいで共有されるスコープなので、
+    // engine-core.js から直に触れる
+    const LUMINA_DIV_CFG = { error: false };
+
     const __EXPR_LIB = (function () {
 
               // 列名タイプミスの提案（エラー経路のみで実行される）
@@ -1915,19 +2433,40 @@ const __lumina = (() => {
                           for (const x of list) {
                               if (x === null || x === undefined) hasNull = true; else set.add(x);
                           }
-                          ix = { set, hasNull };
+                          const types = new Set();
+                          for (const x of list) { if (x !== null && x !== undefined) types.add(typeof x); }
+                          ix = { set, hasNull, types };
                           LUMINA_IN_SETS.set(list, ix);
                       }
                       // Set は NaN を「同じ」と見るが、元の実装は `x === v` なので
                       // NaN はどの要素にも一致しなかった。そこだけ合わせる
                       if (typeof v === 'number' && Number.isNaN(v)) return ix.hasNull ? null : false;
                       if (ix.set.has(v)) return true;
+                      // 完全一致では外れたが、型が混ざっているなら = と同じ寄せ方で見る。
+                      // 型が 1 種類しか無い（ほとんどのリスト）ならここは走らない
+                      if (ix.types.size > 1 || !ix.types.has(typeof v)) {
+                          for (const x of list) {
+                              if (x === null || x === undefined) continue;
+                              if (typeof x === typeof v) continue;   // 完全一致で見た
+                              const p = __cpair(v, x);
+                              if (p[0] === p[1]) return true;
+                          }
+                      }
                       return ix.hasNull ? null : false;
                   }
                   let sawNull = false;
                   for (const x of list) {
                       if (x === null || x === undefined) { sawNull = true; continue; }
-                      if (x === v) return true;
+                      // `=` と同じ規則で見る。
+                      //
+                      // 以前はここだけ `x === v` の完全一致だった。そのため
+                      //     SELECT 1 = '1'            -> true
+                      //     SELECT 1 IN ('1', '2')    -> false
+                      // という、同じエンジンの中で答えの割れる比較になっていた。
+                      // 混ざった型のデータ（CSV 由来の列は数字も文字列で入る）を
+                      // 相手にすると、= で拾える行が IN では黙って落ちる
+                      const p = __cpair(v, x);
+                      if (p[0] === p[1]) return true;
                   }
                   return sawNull ? null : false;
               };
@@ -1958,9 +2497,24 @@ const __lumina = (() => {
               const __add = (a, b) => { if (__nul(a) || __nul(b)) return null; const x = __num(a), y = __num(b); return __dec_fix(x + y, x, y, false); };
               const __sub = (a, b) => { if (__nul(a) || __nul(b)) return null; const x = __num(a), y = __num(b); return __dec_fix(x - y, x, y, false); };
               const __mul = (a, b) => { if (__nul(a) || __nul(b)) return null; const x = __num(a), y = __num(b); return __dec_fix(x * y, x, y, true); };
-              // 0 除算は MySQL 同様 NULL（例外にすると行評価の catch に飲まれて判らなくなる）
-              const __divf = (a, b) => (__nul(a) || __nul(b) || __num(b) === 0) ? null : __num(a) / __num(b);
-              const __modf = (a, b) => (__nul(a) || __nul(b) || __num(b) === 0) ? null : __num(a) % __num(b);
+              // 0 除算は既定では MySQL / SQLite と同じ NULL。
+              //
+              // 標準は「エラー」で、経理や請求のように「割れないものを黙って空欄に
+              // されると困る」用途はそちらが要る。SET division_by_zero = error で
+              // 切り替えられるようにした（既定は null のまま。既存のクエリは変わらない）。
+              // 例外は __sqlError を立てないと行評価の catch に飲まれて NULL になるので、
+              // 下の __divZero は必ず __raise を通す
+              const __divZero = (op) => {
+                  if (!LUMINA_DIV_CFG.error) return null;
+                  const e = new Error(`Division by zero in ${op}. `
+                      + `(SET division_by_zero = null to get NULL instead, which is the default.)`);
+                  e.__sqlError = true;
+                  throw e;
+              };
+              const __divf = (a, b) => (__nul(a) || __nul(b)) ? null
+                  : (__num(b) === 0 ? __divZero('/') : __num(a) / __num(b));
+              const __modf = (a, b) => (__nul(a) || __nul(b)) ? null
+                  : (__num(b) === 0 ? __divZero('%') : __num(a) % __num(b));
               const __neg = (a) => __nul(a) ? null : -__num(a);
               const __isnull = (v) => v === null || v === undefined;
               const __notnull = (v) => !(v === null || v === undefined);
@@ -1985,6 +2539,21 @@ const __lumina = (() => {
               // `'10' = 10` が偽なのに `'10' >= 10` は真）。MySQL に合わせて数値へ寄せる。
               // 空文字は数値化しない（`'' = 0` は偽のまま）
               const __cpair = (a, b) => {
+                  // 同じ書き方の ISO 日時どうしは、**文字列のまま比べても順序が同じ**。
+                  //
+                  // 従来はここで必ず Date を組み立てていたので、DATE 列に対する
+                  // `d >= '2026-05-01'` が 20 万行で 210ms かかっていた（走査の中で
+                  // いちばん遅く、中間一致の LIKE の 2 倍）。20 万個の Date を作って
+                  // 捨てているだけなので、作らずに済む形を先に見る。
+                  //
+                  // 安全なのは「長さが同じで、10 文字目の区切り（' ' か 'T'）も同じ」場合だけ。
+                  // 長さが違えば 'YYYY-MM-DD' と 'YYYY-MM-DD 00:00:00' の比較になり、
+                  // 区切りが違えば ' '(0x20) と 'T'(0x54) で順序が壊れる
+                  if (typeof a === 'string' && typeof b === 'string'
+                      && a.length === b.length && (a.length === 10 || a.charCodeAt(10) === b.charCodeAt(10))
+                      && __DATEISH.test(a) && __DATEISH.test(b)) {
+                      return [a, b];
+                  }
                   const x = __dnum(a), y = __dnum(b);
                   if (!isNaN(x) && !isNaN(y)) return [x, y];
                   if (typeof a === typeof b) return [a, b];
@@ -2008,23 +2577,38 @@ const __lumina = (() => {
               const __le = (a, b) => { if (__nul(a) || __nul(b)) return null; const p = __cpair(a, b); return p[0] <= p[1]; };
               const __gt = (a, b) => { if (__nul(a) || __nul(b)) return null; const p = __cpair(a, b); return p[0] > p[1]; };
               const __ge = (a, b) => { if (__nul(a) || __nul(b)) return null; const p = __cpair(a, b); return p[0] >= p[1]; };
+              // LIKE / ILIKE のパターンから作る正規表現の使い回し。
+              //
+              // WHERE 句のパターンは行が変わっても同じなのに、行ごとに RegExp を
+              // 組み立て直していた。20 万行なら 20 万回。実測で中間一致の LIKE が
+              // 112ms かかっていて、走査の中でいちばん高い項目だった。
+              // パターンは数種類しか出てこないので、覚えておけば作るのは 1 回で済む
+              const __LIKE_RE = new Map();
+              const __likeRegExp = (p, e) => {
+                  const key = (e === null ? '\u0000' : e) + '\u0001' + p;
+                  let re = __LIKE_RE.get(key);
+                  if (re !== undefined) return re;
+                  const quote = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  let src = '^';
+                  for (let i = 0; i < p.length; i++) {
+                      const c = p[i];
+                      if (e !== null && c === e && i + 1 < p.length) { src += quote(p[++i]); continue; }
+                      if (c === '%') src += '.*';
+                      else if (c === '_') src += '.';
+                      else src += quote(c);
+                  }
+                  re = new RegExp(src + '$', 'i');
+                  // 覚えすぎない。動的に組んだパターンを流し続けても膨らまないように
+                  if (__LIKE_RE.size >= 500) __LIKE_RE.clear();
+                  __LIKE_RE.set(key, re);
+                  return re;
+              };
               const __like = (val, pattern, esc) => {
                  // LIKE パターン照合。esc 指定時（LIKE ... ESCAPE 'c'）はエスケープ文字の
                  // 直後の1文字（% _ エスケープ文字自身など）をリテラルとして扱う
                  // 値かパターンが NULL なら結果は UNKNOWN(null)。WHERE では偽として扱う
                  if (val === null || val === undefined || pattern == null) return null;
-                 const p = String(pattern);
-                 const e = esc != null ? String(esc) : null;
-                 const quote = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                 let re = '^';
-                 for (let i = 0; i < p.length; i++) {
-                     const c = p[i];
-                     if (e !== null && c === e && i + 1 < p.length) { re += quote(p[++i]); continue; }
-                     if (c === '%') re += '.*';
-                     else if (c === '_') re += '.';
-                     else re += quote(c);
-                 }
-                 return new RegExp(re + '$', 'i').test(String(val));
+                 return __likeRegExp(String(pattern), esc != null ? String(esc) : null).test(String(val));
               };
               // ILIKE (PostgreSQL): LIKE の大文字小文字非依存版。__like は元々 'i' フラグで
               // 照合するため実装を共用できるが、将来 LIKE を照合順依存にしても壊れないよう分離する
@@ -2043,19 +2627,9 @@ const __lumina = (() => {
               const __op_niregex = (a, b) => { const r = __op_iregex(a, b); return r === null ? null : !r; };
               const __ilike = (val, pattern, esc) => {
                  // NULL は UNKNOWN(null)。__like と揃える（NOT ILIKE が NULL 行を拾わないように）
+                 // 正規表現の組み立ては __like と同じなので、覚えたものを共用する
                  if (val === null || val === undefined || pattern == null) return null;
-                 const p = String(pattern);
-                 const e = esc != null ? String(esc) : null;
-                 const quote = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                 let re = '^';
-                 for (let i = 0; i < p.length; i++) {
-                     const c = p[i];
-                     if (e !== null && c === e && i + 1 < p.length) { re += quote(p[++i]); continue; }
-                     if (c === '%') re += '.*';
-                     else if (c === '_') re += '.';
-                     else re += quote(c);
-                 }
-                 return new RegExp(re + '$', 'i').test(String(val));
+                 return __likeRegExp(String(pattern), esc != null ? String(esc) : null).test(String(val));
               };
               // SIMILAR TO (SQL標準): LIKE のワイルドカード (% _) と正規表現のメタ文字
               // (| * + ? {} () []) を併用するパターン。全体一致で判定する。
@@ -2089,7 +2663,28 @@ const __lumina = (() => {
               // 含まない文字列（ASCII / 日本語などの BMP）は従来どおり符号単位の
               // 高速経路を通すので、性能は変わらない
               const __HAS_SURROGATE = /[\uD800-\uDBFF]/;
-              const __length = (val) => val != null ? String(val).length : null;
+              // 「1 文字」の数え方を、文字を数える関数すべてで揃えるための土台。
+              //
+              // SUBSTR / LEFT / RIGHT / CHAR_LENGTH はコードポイント単位、
+              // LENGTH / INSTR / LOCATE / CHARINDEX / POSITION は UTF-16 単位、
+              // という不揃いだったため
+              //     SUBSTR(s, INSTR(s, '野'))
+              // が `𠮷野家` や絵文字を含む文字列で 1 文字ずれていた
+              // （`SUBSTR('😀ab', INSTR('😀ab','a'))` が 'ab' ではなく 'b'）。
+              // サロゲートペアが無い文字列では従来どおり素の処理を使う
+              const __cpLen = (s) => __HAS_SURROGATE.test(s) ? Array.from(s).length : s.length;
+              // 1 始まりのコードポイント位置。見つからなければ 0
+              const __cpIndexOf = (str, sub, fromCp) => {
+                  const s = String(str), b = String(sub);
+                  if (!__HAS_SURROGATE.test(s)) return s.indexOf(b, fromCp || 0) + 1;
+                  const cps = Array.from(s);
+                  // 探し始めるコードポイント位置を符号単位の位置へ直す
+                  const from = cps.slice(0, Math.max(0, fromCp || 0)).join('').length;
+                  const at = s.indexOf(b, from);
+                  if (at === -1) return 0;
+                  return Array.from(s.slice(0, at)).length + 1;
+              };
+              const __length = (val) => val != null ? __cpLen(String(val)) : null;
               // CHAR_LENGTH / CHARACTER_LENGTH は「文字数」。符号単位で数えると
               // 絵文字 1 個が 2 と数えられていた（MySQL utf8mb4 は 1 と数える）
               const __char_length = (val) => {
@@ -2147,7 +2742,7 @@ const __lumina = (() => {
               const __locate = (sub, str, pos) => {
                   if (sub == null || str == null) return null;
                   const start = pos != null ? Math.max(0, Math.trunc(Number(pos)) - 1) : 0;
-                  return String(str).indexOf(String(sub), start) + 1;
+                  return __cpIndexOf(str, sub, start);
               };
               const __truncate = (v, digits) => {
                   if (v == null) return null;
@@ -2157,6 +2752,9 @@ const __lumina = (() => {
               };
               const __regexp = (val, pattern) => {
                   if (val === null || val === undefined || pattern == null) return null;
+                  // ここだけ guard を通していなかった。`x REGEXP '(a+)+$'` はいちばん
+                  // 素直な書き方なのに、破滅的なバックトラックへの入口が開いていた
+                  __regexp_guard(pattern);
                   try { return new RegExp(pattern).test(String(val)); } catch(e) { return false; }
               };
               const __replace = (val, search, replace) => val != null ? String(val).split(search).join(replace) : null;
@@ -2168,10 +2766,26 @@ const __lumina = (() => {
               // LPAD / RPAD は「目的の長さちょうど」にする関数なので、元が長ければ切り詰める
               // （MySQL / PostgreSQL / Oracle いずれも切り詰める。padStart/padEnd だけでは
               //   長い文字列がそのまま返り、桁揃えが崩れていた）
+              // 1 つの値として組み立てる文字列の上限。
+              //
+              // 正規表現のパターンには長さの上限があったのに、文字列を **作る**側には
+              // 何も無かった。`REPEAT('a', 10000000)` が 6ms で 10M 文字を返すので、
+              // 行ごとに評価される式に置けば、それだけでメモリを使い切れる。
+              // 16M 文字（UTF-16 で約 32MB）を超えたら、黙って作らずに断る
+              const __MAX_STR = 16 * 1024 * 1024;
+              const __strCap = (n, fn) => {
+                  if (n > __MAX_STR) {
+                      const e = new Error(`${fn}() would build a string of ${Math.round(n).toLocaleString()} characters (limit ${__MAX_STR.toLocaleString()}).`);
+                      e.__fatal = true;
+                      throw e;
+                  }
+                  return n;
+              };
               const __lpad = (str, len, pad) => {
                   if (str == null || len == null) return null;   // 長さが NULL なら NULL（'' ではない）
                   const n = Math.trunc(Number(len));
                   if (!isFinite(n) || n < 0) return null;
+                  __strCap(n, 'LPAD');
                   const s0 = String(str);
                   if (s0.length >= n) return s0.slice(0, n);
                   const p0 = pad != null ? String(pad) : ' ';
@@ -2181,6 +2795,7 @@ const __lumina = (() => {
                   if (str == null || len == null) return null;   // LPAD と同じ
                   const n = Math.trunc(Number(len));
                   if (!isFinite(n) || n < 0) return null;
+                  __strCap(n, 'RPAD');
                   const s0 = String(str);
                   if (s0.length >= n) return s0.slice(0, n);
                   const p0 = pad != null ? String(pad) : ' ';
@@ -2194,8 +2809,30 @@ const __lumina = (() => {
               const __power = (base, exp) => (base != null && exp != null) ? __fin(Math.pow(Number(base), Number(exp))) : null;
               const __sqrt = (val) => val != null ? __fin(Math.sqrt(Number(val))) : null;
 
+              // 日付・時刻の文字列を Date へ。**必ず UTC の壁時計として組む**。
+              //
+              //   読み出し側（__year / __month / __day / __date …）は getUTC* を使う。
+              //   なのに以前は `T` を含む形にだけ 'Z' を付けて UTC を強制し、
+              //   それ以外は new Date(val) に丸投げしていた。JS の解析は書き方で変わる:
+              //     '2026-03-01'  → UTC の真夜中（ISO 日付のみは UTC と決まっている）
+              //     '2026/03/01'  → **ローカル**の真夜中（実装依存の経路）
+              //     '2026-3-1'    → 同上
+              //   後者を getUTCDate() で読むと、UTC より東でも西でも日付がずれる。
+              //   実測: Asia/Tokyo / Europe/Berlin / America/New_York のいずれでも
+              //   DATE('2026/03/01') が 2026-02-28 を返していた（UTC だけ正解）。
+              //   エラーは出ず、もっともらしい前日が返る——CSV や Excel から来る
+              //   `YYYY/MM/DD` は日本のデータでいちばん多い書き方なので、
+              //   取り込んだ日付が全部 1 日ずれる、という形で表に出る。
+              //
+              //   直し方は「JS に日付文字列を解釈させない」こと。数字を自分で取り出し、
+              //   Date.UTC() で組む。タイムゾーンの指定が明示されている文字列
+              //   （末尾 Z / ±HH:MM）だけは、その意味を尊重して JS に任せる。
+              const __TZ_SUFFIX = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+              // YYYY-M-D / YYYY/M/D に、任意で時刻（H:M[:S[.mmm]]）が続く形
+              const __YMD = /^\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?)?\s*$/;
               const __date_parse = (val) => {
                   if (val == null) return null;
+                  if (val instanceof Date) return val;
                   if (typeof val === 'string') {
                       // 時刻だけの値 'HH:MM[:SS[.mmm]]'（TIME 列 / SEC_TO_TIME の出力）。
                       // new Date('12:34:56') は Invalid Date なので、以前は
@@ -2210,10 +2847,34 @@ const __lumina = (() => {
                           d0.__timeOnly = true;
                           return d0;
                       }
-                      let s = val.replace(' ', 'T');
-                      if (s.indexOf('T') !== -1 && !s.endsWith('Z')) s += 'Z';
-                      let d = new Date(s);
-                      if (!isNaN(d.getTime())) return d;
+                      // 日付（+時刻）。区切りが '-' でも '/' でも、桁が揃っていなくても同じ扱い
+                      const ymd = __YMD.exec(val);
+                      if (ymd) {
+                          return new Date(Date.UTC(+ymd[1], +ymd[2] - 1, +ymd[3],
+                              +(ymd[4] || 0), +(ymd[5] || 0), +(ymd[6] || 0),
+                              +((ymd[7] || '0') + '00').slice(0, 3)));
+                      }
+                      // タイムゾーンが明示されている文字列は、その意味のまま解釈する
+                      if (__TZ_SUFFIX.test(val.trim())) {
+                          const dz = new Date(val);
+                          if (!isNaN(dz.getTime())) return dz;
+                      }
+                      // それ以外（'01-03-2026' や 'March 1, 2026' のような書き方）は
+                      // JS の解釈に任せるしかないが、**ローカル時刻として読まれた分を
+                      // UTC の壁時計へ寄せる**。ここを揃えないと、上と同じ 1 日ずれが残る
+                      // 時刻を含む形は UTC として読む
+                      const withT = val.replace(' ', 'T');
+                      if (withT.indexOf('T') !== -1) {
+                          const dt = new Date(withT + 'Z');
+                          if (!isNaN(dt.getTime())) return dt;
+                      }
+                      // 残り（'03/01/2026' や 'March 1, 2026' のような書き方）は
+                      // JS の解釈に任せるしかないが、**ローカル時刻として読まれた分を
+                      // UTC の壁時計へ寄せる**。ここを通さずに返していたころ、
+                      // この経路だけ 1 日ずれが残っていた
+                      const d = new Date(val);
+                      if (!isNaN(d.getTime())) return new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+                      return d;
                   }
                   return new Date(val);
               };
@@ -2446,7 +3107,9 @@ const __lumina = (() => {
               };
 
               // --- 数値の追加 ---
-              const __div = (a, b) => (a == null || b == null) ? null : (Number(b) === 0 ? null : Math.trunc(Number(a) / Number(b)));
+              const __div = (a, b) => (a == null || b == null) ? null
+                  : (Number(b) === 0 ? __divZero('DIV') : Math.trunc(Number(a) / Number(b)));
+              // SAFE_DIVIDE は「0 で割ったら NULL」を明示的に頼む関数なので、設定に従わない
               const __safe_divide = (a, b) => (a == null || b == null || Number(b) === 0) ? null : Number(a) / Number(b);
 
               // --- AT TIME ZONE: UTC 基準の時刻をオフセット付きで読み替える ---
@@ -2548,7 +3211,18 @@ const __lumina = (() => {
                       return s.replace(/\d+/g, (d) => d.padStart(20, '0'));
                   }
                   if (c === 'NOCASE' || c === 'CI' || c === '') return s.toLowerCase();
-                  throw new Error(`Unknown collation '${name}'. Use NOCASE / BINARY / NOACCENT / NUMERIC.`);
+                  if (c === 'KANA') {
+                      // 日本語の名簿でいちばん多い困りごとは「サクラ」「さくら」「ｻｸﾗ」が
+                      // 別物として並ぶこと。NFKC で半角カナと全角英数を揃え、
+                      // カタカナを平仮名へ寄せて、同じものとして扱う。
+                      // 漢字の読み順（ICU の ja 照合）はここでは作れない——
+                      // 読みは字の中に無いので、読み仮名の列を作って並べる
+                      return s.normalize('NFKC').replace(/[\u30a1-\u30f6]/g,
+                          (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60)).toLowerCase();
+                  }
+                  throw new Error(`Unknown collation '${name}'. `
+                      + `Use NOCASE / BINARY / NOACCENT / NUMERIC / KANA. `
+                      + `Locale-aware ordering (ICU) is not available; sort by a reading column instead.`);
               };
               // 全文検索 MATCH(cols) AGAINST(query [IN BOOLEAN MODE])。
               // 語単位（英数字と CJK は文字単位）に分解し、真偽値または簡易スコアを返す。
@@ -2630,11 +3304,16 @@ const __lumina = (() => {
                   if (k === 0) return '';
                   return __HAS_SURROGATE.test(str) ? Array.from(str).slice(-k).join('') : str.slice(-k);
               };
-              const __instr = (s, sub) => (s != null && sub != null) ? String(s).indexOf(String(sub)) + 1 : null;
+              const __instr = (s, sub) => (s != null && sub != null) ? __cpIndexOf(s, sub, 0) : null;
               // split('') は符号単位で割るのでサロゲートペアが壊れる（絵文字が文字化けする）。
               // Array.from はコードポイント単位
               const __reverse = (s) => s != null ? Array.from(String(s)).reverse().join('') : null;
-              const __repeat = (s, n) => (s != null && n != null && Number(n) >= 0) ? String(s).repeat(Math.floor(Number(n))) : null;
+              const __repeat = (s, n) => {
+                  if (s == null || n == null || !(Number(n) >= 0)) return null;
+                  const times = Math.floor(Number(n));
+                  __strCap(String(s).length * times, 'REPEAT');
+                  return String(s).repeat(times);
+              };
               const __greatest = (...args) => args.some(v => v === null || v === undefined) ? null : args.reduce((x, y) => y > x ? y : x);
               const __least = (...args) => args.some(v => v === null || v === undefined) ? null : args.reduce((x, y) => y < x ? y : x);
               const __exp = (v) => v != null ? __fin(Math.exp(Number(v))) : null;
@@ -2703,10 +3382,16 @@ const __lumina = (() => {
                   }
                   if (t === 'BOOLEAN') {
                       if (typeof v === 'boolean') return v;
-                      if (v === 1 || v === 0) return v === 1;
-                      const sv = String(v).toLowerCase();
-                      if (sv === 'true' || sv === '1') return true;
-                      if (sv === 'false' || sv === '0') return false;
+                      // 数値は「0 なら偽、それ以外は真」。以前は 0 と 1 だけを写して
+                      // 2 や -1 を NULL にしていたため、`CAST(COUNT(*) AS BOOLEAN)` が
+                      // 件数 2 以上で黙って NULL に化けていた（0 件と 1 件だけ答えが出る）。
+                      // 非 0 を真と見るのは MySQL / SQLite / Oracle と同じ
+                      if (typeof v === 'number') return isFinite(v) ? v !== 0 : null;
+                      const sv = String(v).trim().toLowerCase();
+                      if (sv === 'true' || sv === 't' || sv === 'yes' || sv === 'y' || sv === 'on') return true;
+                      if (sv === 'false' || sv === 'f' || sv === 'no' || sv === 'n' || sv === 'off') return false;
+                      // 数字の文字列も数値と同じ規則で読む（'2' は真）
+                      if (sv !== '' && !isNaN(Number(sv))) return Number(sv) !== 0;
                       return null;
                   }
                   if (t === 'DATE') {
@@ -2795,7 +3480,12 @@ const __lumina = (() => {
                   if (isNaN(v)) return null;
                   return v.toString(Math.trunc(Number(to))).toUpperCase();
               };
-              const __space = (n) => n != null ? ' '.repeat(Math.max(0, Math.trunc(Number(n)))) : null;
+              const __space = (n) => {
+                  if (n == null) return null;
+                  const times = Math.max(0, Math.trunc(Number(n)));
+                  __strCap(times, 'SPACE');
+                  return ' '.repeat(times);
+              };
               const __strcmp = (a, b) => (a == null || b == null) ? null : (String(a) < String(b) ? -1 : (String(a) > String(b) ? 1 : 0));
               const __elt = (n, ...args) => {
                   if (n == null) return null;
@@ -2955,7 +3645,11 @@ const __lumina = (() => {
                   const p = String(path).trim();
                   if (p[0] !== '$') return null;
                   const parts = [];
-                  const re = /\.([a-zA-Z_][a-zA-Z0-9_]*)|\[(\d+)\]|\."([^"]+)"/g;
+                  // JSON のキーは SQL の識別子ではなく **ただの文字列**なので、
+                  // 英数字に限る理由が無い。`$.名前` が黙って NULL を返していた
+                  // （日本語の JSON を扱う道具として、これは実質「使えない」に等しい）。
+                  // 区切りに使う . [ ] " 以外なら 1 文字以上を鍵として受ける
+                  const re = /\.([^.[\]"]+)|\[(\d+)\]|\."([^"]+)"/g;
                   re.lastIndex = 1;
                   let consumed = 1, mm;
                   while ((mm = re.exec(p))) {
@@ -3217,8 +3911,63 @@ const __lumina = (() => {
               };
 
               // --- v1.2 追加関数群: 正規表現 / 文字列 / ビット / 時刻 ---
+              // 入れ子の量指定子（`(a+)+` / `([a-z]*)*` の形）を断る。
+              //
+              // JS の正規表現は走り出すと途中で止められない。ブラウザで動く道具なので、
+              // 破滅的なバックトラックはそのままタブの停止になる。
+              // 実測: `'aaaa…a!' REGEXP '(a+)+$'` が 4.3 秒（`SET statement_timeout = 200`
+              // を掛けても止まらない。上限は行の切れ目でしか見ないため）。
+              // 長さの上限しか無かったので、短い凶悪パターンは素通しだった
+              // 入れ子の量指定子（(a+)+）を見つける。
+              //
+              // 判定そのものは 1 文字ずつ進む走査で、正規表現は「閉じ括弧の直後が
+              // 量指定子か」を見る 2 本だけ（どちらも先頭固定で上限あり）。
+              // つまり**この検査自体が指数時間になることはない**。
+              // 実測（1,000 文字の上限いっぱいで）: 括弧 499 組で 2.8ms、
+              // 星印つきの量指定子 499 個で 0.8ms、(a+)+ を断るまで 7.7ms。
+              const __regexp_nested_quant = (src) => {
+                  const s = String(src);
+                  let i = 0;
+                  const stack = [];                    // 各グループの「中に量指定子があったか」
+                  let escaped = false, inClass = false;
+                  while (i < s.length) {
+                      const ch = s[i];
+                      if (escaped) { escaped = false; i++; continue; }
+                      if (ch === '\\') { escaped = true; i++; continue; }
+                      if (inClass) { if (ch === ']') inClass = false; i++; continue; }
+                      if (ch === '[') { inClass = true; i++; continue; }
+                      if (ch === '(') { stack.push(false); i++; continue; }
+                      if (ch === ')') {
+                          const hadQuant = stack.pop();
+                          // 閉じたグループの直後が量指定子なら、入れ子の量指定
+                          const next = s.slice(i + 1);
+                          const outer = /^(?:[*+]|\{\s*\d+\s*,\s*\}?)/.test(next);
+                          if (hadQuant && outer) return true;
+                          if (stack.length && (outer || hadQuant)) stack[stack.length - 1] = true;
+                          i++;
+                          continue;
+                      }
+                      // 上限の無い量指定子（* + {n,}）
+                      if (ch === '*' || ch === '+' || (ch === '{' && /^\{\s*\d+\s*,\s*\}/.test(s.slice(i)))) {
+                          if (stack.length) stack[stack.length - 1] = true;
+                      }
+                      i++;
+                  }
+                  return false;
+              };
               const __regexp_guard = (p) => {
-                  if (p != null && String(p).length > 1000) throw new Error("REGEXP pattern too long (max 1000 characters).");
+                  if (p == null) return p;
+                  const src = String(p);
+                  // 行評価の catch に飲まれて NULL に化けると、断ったことが伝わらない。
+                  // __fatal を立てて文のエラーとして上げる（__corr_scalar と同じ扱い）
+                  const fatal = (msg) => { const e = new Error(msg); e.__fatal = true; throw e; };
+                  if (src.length > 1000) fatal("REGEXP pattern too long (max 1000 characters).");
+                  if (__regexp_nested_quant(src)) {
+                      fatal(`REGEXP pattern '${src.slice(0, 60)}' nests one unbounded quantifier inside another (like '(a+)+').`
+                          + ` Such a pattern can take exponential time on a subject that does not match, and a running match cannot be interrupted`
+                          + ` (SET statement_timeout does not stop it), so it is refused.`
+                          + ` Rewrite it without the inner quantifier — '(a)+' or 'a+' usually means the same thing.`);
+                  }
                   return p;
               };
               // match_type（'i' 大小無視 / 'c' 区別 / 'm' 複数行 / 'n' ドットが改行に一致）を
@@ -3832,38 +4581,87 @@ const __lumina = (() => {
                   }
                   return res;
               };
-              // 相関 EXISTS のうち「内側が 1 表の等価 1 本だけ」という形は、
-              // 値ごとに問い合わせを回さずに済む。
+              // 相関 EXISTS を、値ごとの問い合わせではなく「集合への所属」で答える。
               //
               // __corr_run は相異なる相関値ごとに結果を覚えるが、覚えるだけで
               // 1 回目は内側を実行する。内側の列に索引が無いとそれが毎回の全表走査になり、
               // 相異なり 400 通り × 20 万行で 4.8 秒かかっていた（索引があれば 21ms）。
               //
-              // 形が合えば、その列の値の集合を文の中で 1 度だけ作って所属を見る。
-              // 集合は「その列に現れる値」そのものなので、EXISTS の答えと一致する
+              // 以前はここが「内側の WHERE が等価ちょうど 1 本」の形にしか当たらず、
+              //     EXISTS (SELECT 1 FROM t y WHERE y.g = x.g AND y.v > 900)
+              // のように条件が 1 つ増えただけで丸ごと外れていた（20 万行で 15.4 秒）。
+              // 実際の相関 EXISTS は「関連する行のうち、こういうものがあるか」と
+              // 書くほうが普通なので、外れる側が多数派だった。
+              //
+              // 等価 1 本と、それ以外の連言（内側だけを見る条件）に分けて、
+              // 残りを内側の問い合わせ 1 回で解いてから集合を作る。
+              // 集合は「その条件を満たす行に現れる相関列の値」なので、
+              // EXISTS の答えと一致する
               const __corr_exists_set = (spec, eng, dbTables) => {
                   if (spec.existsSet !== undefined) return spec.existsSet;
                   spec.existsSet = null;                       // 既定は「使えない」
                   if (!spec.refs || spec.refs.length !== 1) return null;
-                  // SELECT ... FROM <表> [AS <別名>] WHERE <表|別名>.<列> = __OREF_0__
+                  // SELECT ... FROM <表> [AS <別名>] WHERE <条件>
                   const m = String(spec.sql).match(
-                      /^\s*select\s+[\s\S]+?\s+from\s+([a-zA-Z0-9_]+)(?:\s+(?:as\s+)?([a-zA-Z0-9_]+))?\s+where\s+(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z0-9_]+)\s*=\s*__OREF_0__\s*$/i);
+                      /^\s*select\s+[\s\S]+?\s+from\s+([a-zA-Z0-9_]+)(?:\s+(?:as\s+)?([a-zA-Z0-9_]+))?\s+where\s+([\s\S]+)$/i);
                   if (!m) return null;
                   const tbl = m[1].toLowerCase(), alias = (m[2] || m[1]).toLowerCase();
-                  const qual = m[3] ? m[3].toLowerCase() : null;
-                  const col = m[4].toLowerCase();
-                  if (qual && qual !== alias && qual !== tbl) return null;
+                  const whereAll = m[3];
+                  // WHERE の後ろに別の句が続く形は、この単純化では扱えない
+                  if (/\b(group\s+by|having|order\s+by|limit|offset|union|intersect|except|window)\b/i.test(whereAll)) return null;
+                  const conj = eng._splitTopLevelAnd ? eng._splitTopLevelAnd(whereAll) : [];
+                  if (conj.length === 0) return null;          // 深さ 0 に OR があると分けられない
+
+                  // 相関の等価をちょうど 1 本だけ取り出す
+                  let col = null, rest = [];
+                  for (const c of conj) {
+                      const em = c.match(/^\s*(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z0-9_]+)\s*=\s*__OREF_0__\s*$/i);
+                      if (em) {
+                          if (col !== null) return null;       // 2 本以上は対象外
+                          const qual = em[1] ? em[1].toLowerCase() : null;
+                          if (qual && qual !== alias && qual !== tbl) return null;
+                          col = em[2].toLowerCase();
+                          continue;
+                      }
+                      // 残りは内側だけで判定できること。外側の値や別の相関が
+                      // 混ざっていたら、集合を 1 つに決められない
+                      if (/__OREF_\d+__/.test(c) || /__CORR(?:EX|SC|IN)_\d+__/.test(c)) return null;
+                      rest.push(c);
+                  }
+                  if (col === null) return null;
+
                   const t = dbTables[tbl];
                   if (!t || !t.cols || !t.cols[col]) return null;
                   // 照合順序付きの列は生値の集合では判定できない
                   if (t.collations && t.collations[col]) return null;
+
                   const set = new Set();
-                  if (t.indices && t.indices[col]) {
-                      for (const key of t.indices[col].keys()) { if (key !== null && key !== undefined) set.add(key); }
+                  if (rest.length === 0) {
+                      // 条件が相関の等価だけ。列に現れる値がそのまま答えになる
+                      if (t.indices && t.indices[col]) {
+                          for (const key of t.indices[col].keys()) { if (key !== null && key !== undefined) set.add(key); }
+                      } else {
+                          for (let i = 0; i < t.rowCount; i++) {
+                              const v = t.getValue(col, i);
+                              if (v !== null && v !== undefined) set.add(v);
+                          }
+                      }
                   } else {
-                      for (let i = 0; i < t.rowCount; i++) {
-                          const v = t.getValue(col, i);
-                          if (v !== null && v !== undefined) set.add(v);
+                      // 残りの条件で内側を 1 回だけ引き、通った行の相関列を集める。
+                      // 文字列は __STR_n__ のまま入っているので、同じ strMap を渡す
+                      const probe = `SELECT ${alias}.${col} FROM ${tbl}`
+                          + (alias !== tbl ? ` AS ${alias}` : '')
+                          + ` WHERE ${rest.join(' AND ')}`;
+                      let r;
+                      try { r = eng.executeQuery(probe, true, spec.strMap); }
+                      catch (e) { return null; }               // 解けなければ従来の経路へ落とす
+                      if (!r || r.error || !Array.isArray(r.data)) return null;
+                      const firstKey = r.data.length > 0 ? Object.keys(r.data[0])[0] : null;
+                      if (firstKey !== null) {
+                          for (const row of r.data) {
+                              const v = row[firstKey];
+                              if (v !== null && v !== undefined) set.add(v);
+                          }
                       }
                   }
                   spec.existsSet = set;
@@ -3885,9 +4683,66 @@ const __lumina = (() => {
                   }
                   return __corr_run(k, ptrs, dbTables, aliases).n > 0;
               };
+              // 相関スカラーサブクエリを 1 回の走査へ畳む。
+              //
+              // EXISTS は前に脱相関したが、`(SELECT name FROM u WHERE u.id = t.id)` の形は
+              // 外側 1 行ごとに副問い合わせを実行したままだった（2 万行で 349ms。
+              // 同義の NOT EXISTS は 5.2ms）。相関が「内側の列 = 外側の値」1 本だけなら、
+              // 内側を 1 度読んで キー -> 値 の対応表にできる。
+              // 同じキーに 2 行以上あるとスカラーとして成立しないので、その時は従来の経路へ戻す
+              const __corr_scalar_map = (spec, eng, dbTables) => {
+                  if (spec.scalarMap !== undefined) return spec.scalarMap;
+                  spec.scalarMap = null;
+                  if (!spec.refs || spec.refs.length !== 1) return null;
+                  // SELECT <1 列> FROM <表> [AS <別名>] WHERE <相関の等価>
+                  const m = String(spec.sql).match(
+                      /^\s*select\s+([\s\S]+?)\s+from\s+([a-zA-Z0-9_]+)(?:\s+(?:as\s+)?([a-zA-Z0-9_]+))?\s+where\s+([\s\S]+)$/i);
+                  if (!m) return null;
+                  const selExpr = m[1].trim();
+                  const tbl = m[2].toLowerCase(), alias = (m[3] || m[2]).toLowerCase();
+                  const whereAll = m[4];
+                  if (/\b(group\s+by|having|order\s+by|limit|offset|union|intersect|except|window)\b/i.test(whereAll)) return null;
+                  // 選ぶのは素の列 1 本だけ（式・集計・DISTINCT は対象外）
+                  const sm = /^(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z_][a-zA-Z0-9_]*)$/.exec(selExpr);
+                  if (!sm) return null;
+                  if (sm[1] && sm[1].toLowerCase() !== alias && sm[1].toLowerCase() !== tbl) return null;
+                  const valCol = sm[2].toLowerCase();
+                  const conj = eng._splitTopLevelAnd ? eng._splitTopLevelAnd(whereAll) : [];
+                  if (conj.length !== 1) return null;          // 相関の等価 1 本だけを扱う
+                  const em = conj[0].match(/^\s*(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z0-9_]+)\s*=\s*__OREF_0__\s*$/i);
+                  if (!em) return null;
+                  if (em[1] && em[1].toLowerCase() !== alias && em[1].toLowerCase() !== tbl) return null;
+                  const keyCol = em[2].toLowerCase();
+                  const t = dbTables[tbl];
+                  if (!t || !t.cols || !t.cols[keyCol] || !t.cols[valCol]) return null;
+                  if (t.collations && (t.collations[keyCol] || t.collations[valCol])) return null;
+                  const map = new Map();
+                  for (let i = 0; i < t.rowCount; i++) {
+                      const key = t.getValue(keyCol, i);
+                      if (key === null || key === undefined) continue;
+                      if (map.has(key)) { spec.scalarMap = null; return null; }   // 1 キー 2 行 = スカラーでない
+                      map.set(key, t.getValue(valCol, i));
+                  }
+                  spec.scalarMap = map;
+                  return map;
+              };
+
               // 相関スカラーサブクエリ。2 行以上返したらエラー（非相関側と同じ規則）。
               // 行評価の catch に飲まれて NULL に化けないよう __fatal を立てて上位へ伝播させる
               const __corr_scalar = (k, ptrs, dbTables, aliases) => {
+                  const eng0 = dbTables.__engine__;
+                  const spec0 = (eng0 && eng0._corrSubs) ? eng0._corrSubs[k] : null;
+                  if (spec0) {
+                      const map = __corr_scalar_map(spec0, eng0, dbTables);
+                      if (map) {
+                          const v = __resolve(spec0.refs[0], ptrs, dbTables, aliases);
+                          if (v === null || v === undefined) return null;
+                          if (map.has(v)) return map.get(v);
+                          // 比較側は型を寄せるので、寄せた候補も引く（__corr_exists と同じ）
+                          for (const cand of __eq_probe_values(v)) { if (map.has(cand)) return map.get(cand); }
+                          return null;
+                      }
+                  }
                   const r = __corr_run(k, ptrs, dbTables, aliases);
                   if (r.n > 1) {
                       const e = new Error(`Subquery returned more than 1 row (${r.n} rows). A scalar subquery must return at most one row — add a WHERE, LIMIT 1, or an aggregate.`);
@@ -3900,6 +4755,15 @@ const __lumina = (() => {
               // includes は SameValueZero なので NULL 同士が一致し、左辺 NULL で false を返すと
               // `NOT IN` が NULL 行を拾ってしまう
               const __corr_in = (k, lhs, ptrs, dbTables, aliases) => __in(lhs, __corr_run(k, ptrs, dbTables, aliases).first);
+              // 副問い合わせから畳んだ長い IN のリストを、番号で引く。
+              // 配列そのものは _inLists にあるので、__in の Set キャッシュ
+              // （配列の同一性で引く）もそのまま効く
+              const __inreg = (k, lhs, dbTables) => {
+                  const eng = dbTables && dbTables.__engine__;
+                  const list = (eng && eng._inLists) ? eng._inLists[k] : null;
+                  if (!list) throw new Error("Internal: IN list registry entry is missing.");
+                  return __in(lhs, list);
+              };
 
               // --- v1.1 追加関数群: メタ情報 ---
               const __uuid = () => (typeof crypto !== 'undefined' && crypto.randomUUID)
@@ -3931,9 +4795,9 @@ const __lumina = (() => {
                   // SQL Server CHARINDEX(substr, str [, start])。1始まり、無ければ0
                   if (sub == null || s == null) return null;
                   const from = start != null ? Math.max(0, Math.trunc(Number(start)) - 1) : 0;
-                  return String(s).indexOf(String(sub), from) + 1;
+                  return __cpIndexOf(s, sub, from);
               };
-              const __len = (s) => s != null ? String(s).replace(/ +$/, '').length : null; // SQL Server: 末尾空白は数えない
+              const __len = (s) => s != null ? __cpLen(String(s).replace(/ +$/, '')) : null; // SQL Server: 末尾空白は数えない
               const __stuff = (s, start, len, ins) => {
                   // SQL Server STUFF: start(1始まり)からlen文字を削除しinsを挿入
                   if (s == null || start == null || len == null) return null;
@@ -4494,11 +5358,19 @@ const __lumina = (() => {
                  __div, __safe_divide, __at_time_zone,
                  __dateadd, __datepart, __datename, __next_day, __nanvl, __remainder, __shiftleft, __shiftright, __to_hex, __parsename, __quote_ident, __quote_literal, __overlay, __sys_user, __current_schema, __newid, __sys_guid, __to_char, __to_char_number, __to_char_date, __normDatePart, __DATEPART_UNITS,
                  __quotename, __patindex, __bitand, __bitor, __bitxor, __bitnot, __isnumeric, __eomonth, __make_date, __make_timestamp, __to_number, __to_date, __to_timestamp,
-                 __decode, __nvl2, __zeroifnull, __nullifzero, __choose, __starts_with, __ends_with, __charindex, __len, __stuff, __regexp_instr, __square, __gcd, __lcm, __factorial, __width_bucket, __add_months, __months_between, __date_part, __sha1, __sha2, __sha256, __sha224, __octet_length, __bit_length, __char_length, __unhex, __date_trunc, __typeof, __regexp_count, __nextval, __currval, __setval, __colSuggest, __resolve, __like, __upper, __lower, __length, __round, __coalesce, __substring, __concat, __concat_ws, __substring_index, __locate, __truncate, __regexp, __replace, __trim, __abs, __ceil, __floor, __now, __lpad, __rpad, __power, __sqrt, __date_parse, __year, __month, __day, __hour, __minute, __second, __datediff, __interval, __add_interval, __date_add, __date_sub, __curdate, __dayofweek, __dayofyear, __quarter, __last_day, __ltrim, __rtrim, __ascii, __char, __sin, __cos, __tan, __sinh, __asin, __acos, __atan, __atan2, __degrees, __radians, __ln, __cbrt, __ifnull, __nullif, __is_distinct, __if, __left, __right, __instr, __reverse, __repeat, __greatest, __least, __exp, __log, __log10, __pi, __cast, __mod, __sign, __rand, __date, __log2, __cot, __format, __hex, __bin, __oct, __conv, __space, __strcmp, __elt, __field, __initcap, __MONTH_NAMES, __DAY_NAMES, __monthname, __dayname, __weekday, __week, __weekofyear, __unix_timestamp, __from_unixtime, __date_format, __extract, __timestampdiff, __json_parse, __json_path, __json_get, __json_extract, __json_array, __json_object, __json_length, __json_keys, __json_valid, __json_type, __json_contains_deep, __json_contains, __json_set, __json_remove, __regexp_guard, __regexp_replace, __regexp_substr, __regexp_like, __split_part, __quote, __bit_count, __sec_to_time, __time_to_sec, __makedate, __str_to_date, __time, __trim_dir, __utf8_bytes, __md5, __crc32, __B64_ALPHA, __to_base64, __from_base64, __inet_aton, __inet_ntoa, __soundex, __translate, __str_insert, __cosh, __tanh, __to_days, __from_days, __maketime, __curtime, __format_bytes, __timestampadd, __json_pretty, __json_quote, __json_unquote, __json_depth, __json_array_append, __json_merge_patch, __corr_run, __corr_exists, __corr_scalar, __corr_in, __uuid, __version, __database };
+                 __decode, __nvl2, __zeroifnull, __nullifzero, __choose, __starts_with, __ends_with, __charindex, __len, __stuff, __regexp_instr, __square, __gcd, __lcm, __factorial, __width_bucket, __add_months, __months_between, __date_part, __sha1, __sha2, __sha256, __sha224, __octet_length, __bit_length, __char_length, __unhex, __date_trunc, __typeof, __regexp_count, __nextval, __currval, __setval, __colSuggest, __resolve, __like, __upper, __lower, __length, __round, __coalesce, __substring, __concat, __concat_ws, __substring_index, __locate, __truncate, __regexp, __replace, __trim, __abs, __ceil, __floor, __now, __lpad, __rpad, __power, __sqrt, __date_parse, __year, __month, __day, __hour, __minute, __second, __datediff, __interval, __add_interval, __date_add, __date_sub, __curdate, __dayofweek, __dayofyear, __quarter, __last_day, __ltrim, __rtrim, __ascii, __char, __sin, __cos, __tan, __sinh, __asin, __acos, __atan, __atan2, __degrees, __radians, __ln, __cbrt, __ifnull, __nullif, __is_distinct, __if, __left, __right, __instr, __reverse, __repeat, __greatest, __least, __exp, __log, __log10, __pi, __cast, __mod, __sign, __rand, __date, __log2, __cot, __format, __hex, __bin, __oct, __conv, __space, __strcmp, __elt, __field, __initcap, __MONTH_NAMES, __DAY_NAMES, __monthname, __dayname, __weekday, __week, __weekofyear, __unix_timestamp, __from_unixtime, __date_format, __extract, __timestampdiff, __json_parse, __json_path, __json_get, __json_extract, __json_array, __json_object, __json_length, __json_keys, __json_valid, __json_type, __json_contains_deep, __json_contains, __json_set, __json_remove, __regexp_guard, __regexp_replace, __regexp_substr, __regexp_like, __split_part, __quote, __bit_count, __sec_to_time, __time_to_sec, __makedate, __str_to_date, __time, __trim_dir, __utf8_bytes, __md5, __crc32, __B64_ALPHA, __to_base64, __from_base64, __inet_aton, __inet_ntoa, __soundex, __translate, __str_insert, __cosh, __tanh, __to_days, __from_days, __maketime, __curtime, __format_bytes, __timestampadd, __json_pretty, __json_quote, __json_unquote, __json_depth, __json_array_append, __json_merge_patch, __corr_run, __corr_exists, __corr_scalar, __corr_in, __inreg, __uuid, __version, __database };
     })();
     // コンパイル済み関数の先頭でヘルパーを一括束縛する分割代入文
     const __EXPR_PRELUDE = 'const { ' + Object.keys(__EXPR_LIB).join(', ') + ' } = __L;';
 
+
+// ---- js/engine/engine-expression.js ----
+    // ============================================================================
+    // [DatabaseEngine Expression] - SQL 式を JavaScript の関数へ組み立てる
+    // ============================================================================
+    // 式評価ヘルパー（__EXPR_LIB / LUMINA_FN_ARITY など）は
+    // js/engine/engine-expr-lib.js にある。読み込み順もその順。
+    // ============================================================================
     // コンパイル済み式の LRU キャッシュ（全エンジンインスタンスで共有。
     // 生成コードはテーブル辞書を引数で受け取るだけなので、インスタンスに依存しない）
     DatabaseEngine._exprCache = new Map();
@@ -4545,6 +5417,221 @@ const __lumina = (() => {
       },
 
       // __STR_N__ トークンを元の文字列リテラルへ復元
+      // ------------------------------------------------------------------
+      // `__in(x, [ ...リテラル... ])` のリストを、行ごとの関数の**外**へ出す。
+      //
+      // __in は 32 要素以上のリストを Set に起こして使い回す仕組みを持っている
+      // （LUMINA_IN_SETS は配列そのものを鍵にした WeakMap）。ところが
+      // コンパイル結果の中では `[1, 2, ..., 999]` という**配列リテラル**なので、
+      // 1 行評価するたびに新しい配列が出来る。鍵が毎回変わるので WeakMap は
+      // 一度も当たらず、行ごとに Set を作り直していた。
+      //
+      // 20 万行 × 1,000 要素で 4.2 秒。IN のリストが副問い合わせから展開された
+      // ものでも同じ形になるので、`WHERE g IN (SELECT ...)` も丸ごと巻き込まれる。
+      //
+      // リテラルだけで出来ているリストは行に依存しないので、関数の外で 1 度だけ
+      // 作れば済む。外に出しさえすれば、既にある Set の仕組みがそのまま効く。
+      //
+      // 動かすのは「中身が数値・文字列・真偽・NULL のリテラルだけ」のときに限る。
+      // 列参照や関数呼び出しが混じるリストは行ごとに値が変わりうるので触らない
+      // （そこは元から線形のままでよい。長さも普通は短い）。
+      // ------------------------------------------------------------------
+      _hoistInListLiterals(s) {
+          if (s.indexOf('__in(') === -1) return { src: s, decls: '' };
+          // リテラルだけか。文字列は復元済みなので引用符ごと数える。
+          // 引用符の中は素通しし、外に識別子らしきものがあれば諦める
+          const isLiteralList = (body) => {
+              let i = 0, count = 0;
+              while (i < body.length) {
+                  const ch = body[i];
+                  if (ch === "'" || ch === '"') {
+                      const q = ch; i++;
+                      while (i < body.length) {
+                          if (body[i] === '\\') { i += 2; continue; }
+                          if (body[i] === q) { i++; break; }
+                          i++;
+                      }
+                      continue;
+                  }
+                  if (/[A-Za-z_$]/.test(ch)) {
+                      // null / true / false 以外の語が出たら行に依存しうる
+                      const w = body.slice(i).match(/^[A-Za-z_$][\w$]*/)[0];
+                      if (!/^(null|true|false|undefined|NaN|Infinity|e|E)$/.test(w)) return false;
+                      i += w.length;
+                      continue;
+                  }
+                  if (ch === '[' || ch === '(' || ch === '{') return false;   // 入れ子は対象外
+                  if (ch === ',') count++;
+                  i++;
+              }
+              return count >= 24;   // 短いリストは外に出すほどでもない（__in も線形のまま）
+          };
+
+          const decls = [];
+          let out = '', at = 0;
+          for (;;) {
+              const start = s.indexOf('__in(', at);
+              if (start === -1) { out += s.slice(at); break; }
+              // 第 2 引数の '[' を、深さを数えながら探す
+              let i = start + '__in('.length, depth = 0, listAt = -1;
+              while (i < s.length) {
+                  const ch = s[i];
+                  if (ch === "'" || ch === '"') {
+                      const q = ch; i++;
+                      while (i < s.length) {
+                          if (s[i] === '\\') { i += 2; continue; }
+                          if (s[i] === q) { i++; break; }
+                          i++;
+                      }
+                      continue;
+                  }
+                  if (ch === '(' || ch === '[') { if (depth === 0 && ch === '[') { listAt = i; break; } depth++; }
+                  else if (ch === ')' || ch === ']') { if (depth === 0) break; depth--; }
+                  i++;
+              }
+              if (listAt === -1) { out += s.slice(at, start + 5); at = start + 5; continue; }
+              // '[' に対応する ']' を探す
+              let j = listAt + 1, d = 1;
+              while (j < s.length && d > 0) {
+                  const ch = s[j];
+                  if (ch === "'" || ch === '"') {
+                      const q = ch; j++;
+                      while (j < s.length) {
+                          if (s[j] === '\\') { j += 2; continue; }
+                          if (s[j] === q) { j++; break; }
+                          j++;
+                      }
+                      continue;
+                  }
+                  if (ch === '[') d++;
+                  else if (ch === ']') d--;
+                  j++;
+              }
+              if (d !== 0) { out += s.slice(at, start + 5); at = start + 5; continue; }
+              const body = s.slice(listAt + 1, j - 1);
+              if (!isLiteralList(body)) { out += s.slice(at, start + 5); at = start + 5; continue; }
+              const name = `__INLIST_${decls.length}`;
+              decls.push(`var ${name} = [${body}];`);
+              out += s.slice(at, listAt) + name;
+              at = j;
+          }
+          return { src: out, decls: decls.length ? '\n' + decls.join('\n') : '' };
+      },
+
+      // ------------------------------------------------------------------
+      // SQL 標準の「キーワード引数」を、ふつうの関数呼び出しへ正規化する。
+      //
+      //   EXTRACT(YEAR FROM d)      -> __extract('YEAR', d)
+      //   TRIM(LEADING 'x' FROM s)  -> __trim_dir('L', 'x', s)
+      //   SUBSTRING(s FROM 2 FOR 3) -> SUBSTRING(s, 2, 3)
+      //   DATE '2026-01-01'         -> __cast(..., 'DATEONLY')
+      //
+      // 後段（比較・論理・関数名の解決）は「関数呼び出しの形」だけを相手にすれば
+      // よくなる。_compileConditionUncached から切り出したのは、
+      // あの 1 メソッドが 858 行あって、どこからどこまでが 1 つの工程なのかを
+      // 読み取るのにファイル全体を追う必要があったため。
+      // 入出力は文字列 1 本（strMap は INTERVAL のリテラルを足すために渡す）
+      // ------------------------------------------------------------------
+      _rewriteStandardSyntax(s, strMap) {
+          // 特殊構文の前処理（キーワード引数を文字列リテラル化して通常の関数呼び出しへ正規化する）
+          // POSITION(sub IN str) は IN リスト置換より先に処理する必要がある
+          s = s.replace(/\bPOSITION\s*\(([^()]+?)\s+IN\s+/gi, (m, sub) => `__locate(${sub}, `);
+          s = s.replace(/\bEXTRACT\s*\(\s*(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND|EPOCH|DOW|DOY)\s*(?:FROM\b|,)/gi, (m, unit) => `__extract('${unit.toUpperCase()}', `);
+          s = s.replace(/\bTIMESTAMPDIFF\s*\(\s*(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND)\s*,/gi, (m, unit) => `__timestampdiff('${unit.toUpperCase()}',`);
+          s = s.replace(/\bTIMESTAMPADD\s*\(\s*(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND)\s*,/gi, (m, unit) => `__timestampadd('${unit.toUpperCase()}',`);
+          // INTERVAL '1 day' / INTERVAL '2 hours'（PostgreSQL の文字列形式）を数値形式へ正規化する
+          s = s.replace(/\bINTERVAL\s+__STR_(\d+)__/gi, (m, idx) => {
+              const lit = this._unquoteLiteral(strMap[Number(idx)]).trim();
+              const im = lit.match(/^(-?\d+)\s*(year|quarter|month|week|day|hour|minute|second)s?$/i);
+              if (!im) throw new Error(`Invalid interval literal '${lit}'. Use INTERVAL '<n> <unit>' (year/quarter/month/week/day/hour/minute/second).`);
+              return `INTERVAL ${im[1]} ${im[2].toUpperCase()}`;
+          });
+          s = s.replace(/\bINTERVAL\s+(.+?)\s+(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND)S?\b/gi, (m, n, unit) => `__interval((${n}), '${unit.toUpperCase()}')`);
+          // SQL Server 系 DATEADD / DATEPART / DATENAME / 3引数 DATEDIFF: 先頭の datepart
+          // キーワード（バREワード）を文字列リテラル化し、__resolve による列誤認を防ぐ。
+          // 長い綴りを先に並べ、末尾を \s*, で固定して関数呼び出し先頭のみ一致させる。
+          const __DP = 'DAYOFYEAR|WEEKDAY|QUARTER|MINUTE|SECOND|MONTH|YEAR|WEEK|HOUR|DAY|YYYY|DOY|WOY|QQ|MM|WK|WW|HH|MI|SS|DW|DY|DD|YY|Q|M|W|D|N|Y|S';
+          s = s.replace(new RegExp('\\bDATEADD\\s*\\(\\s*(' + __DP + ')\\s*,', 'gi'), (m, u) => `__dateadd('${u.toUpperCase()}',`);
+          s = s.replace(new RegExp('\\bDATEPART\\s*\\(\\s*(' + __DP + ')\\s*,', 'gi'), (m, u) => `__datepart('${u.toUpperCase()}',`);
+          s = s.replace(new RegExp('\\bDATENAME\\s*\\(\\s*(' + __DP + ')\\s*,', 'gi'), (m, u) => `__datename('${u.toUpperCase()}',`);
+          s = s.replace(new RegExp('\\bDATEDIFF\\s*\\(\\s*(' + __DP + ')\\s*,', 'gi'), (m, u) => `__datediff('${u.toUpperCase()}',`);
+          // 単位キーワードが綴り違いだと上の置換が働かず、素の関数呼び出しとして残る。
+          // すると「関数 DATEPART は存在しません。DATEPART の間違いでは？」という
+          // 自分自身を候補に挙げる意味不明なエラーになっていた。ここで単位名を名指しして知らせる
+          {
+              const leftover = s.match(/\b(DATEADD|DATEPART|DATENAME|TIMESTAMPADD|TIMESTAMPDIFF)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,/i);
+              if (leftover) {
+                  throw new Error(`Unsupported date unit '${leftover[2]}' in ${leftover[1].toUpperCase()}. `
+                      + `Supported: year, quarter, month, week, day, dayofyear, weekday, hour, minute, second `
+                      + `(and the usual abbreviations yy, qq, mm, dd, wk, hh, mi, ss).`);
+              }
+          }
+          // TRIM([LEADING|TRAILING|BOTH] [chars] FROM str) — SQL標準構文（_parseSelect 側でも
+          // FROM 句誤認防止のためカンマ形式へ正規化されるので、FROM とカンマの両形式を受理する）
+          // 方向コード: LEADING→L / TRAILING→R / BOTH→B
+          const _trimDir = (dir) => /^t/i.test(dir) ? 'R' : dir[0].toUpperCase();
+          s = s.replace(/\bTRIM\s*\(\s*(LEADING|TRAILING|BOTH)\s*(?:FROM\b|,)\s*/gi, (m, dir) => `__trim_dir('${_trimDir(dir)}', null, `);
+          s = s.replace(/\bTRIM\s*\(\s*(LEADING|TRAILING|BOTH)\s+((?:[^()]|\([^()]*\))+?)\s*(?:FROM\b|,)\s*/gi, (m, dir, ch) => `__trim_dir('${_trimDir(dir)}', ${ch}, `);
+          s = s.replace(/\bTRIM\s*\(\s*(__STR_\d+__)\s*(?:\s+FROM\s+|,\s*)/gi, (m, ch) => `__trim_dir('B', ${ch}, `);
+          // SUBSTRING(str FROM pos [FOR len]) — SQL標準構文をカンマ形式へ
+          s = s.replace(/\bSUBSTRING\s*\(((?:[^()]|\([^()]*\))+?)\s+FROM\s+/gi, (m, pre) => `SUBSTRING(${pre}, `);
+          s = s.replace(/\bSUBSTRING\s*\(((?:[^()]|\([^()]*\))+?)\s+FOR\s+/gi, (m, pre) => `SUBSTRING(${pre}, `);
+          // DATE '2026-01-01' / TIMESTAMP '...' 日付リテラル（格納形式の文字列へ正規化して比較可能に）
+          // 型付きリテラル: DATE '...' は日付だけ、TIMESTAMP '...' は日付＋時刻
+          // TIME '10:00:00' も同じ綴りの型付きリテラル。DATE / TIMESTAMP だけを
+          // 受けていたため、`TIME '10:00:00'` は "Malformed expression" で落ちていた
+          // （3 つ揃って初めて「標準の型付きリテラルが書ける」と言える）
+          s = s.replace(/\b(DATE|TIMESTAMP|TIME)\s+(__STR_\d+__)/gi,
+              (m, kw, tok) => {
+                  if (/^time$/i.test(kw)) return `__time(${tok})`;
+                  return `__cast(${tok}, '${/^date$/i.test(kw) ? 'DATEONLY' : 'DATE'}')`;
+              });
+          // LAST_INSERT_ID() はクエリ実行時点の値へ定数畳み込みする
+          // （コンパイル済み関数からはエンジンインスタンスへ到達できないため）
+          s = s.replace(/\bLAST_INSERT_ID\s*\(\s*\)/gi, () => `(${Number(this.lastInsertId) || 0})`);
+          return s;
+      },
+
+      // ------------------------------------------------------------------
+      // 変数をコンパイル時の値へ畳み込む。
+      //
+      //   @@version / @@rowcount …  システム変数
+      //   @name                     ユーザー変数（未定義は NULL）
+      //
+      // 実行時ではなくコンパイル時に潰すのは、出来上がった関数から
+      // エンジンのインスタンスへ到達できないため。
+      // '@@x' が '@' + '@x' に割れないよう、システム変数を先に消費する
+      // ------------------------------------------------------------------
+      _foldVariables(s, strMap) {
+          // システム変数 @@name（MySQL / SQL Server 形式）をコンパイル時に畳み込む。
+          // ユーザー変数 @name の処理より前に消費する必要がある（'@@x' が '@' + '@x' に割れるため）
+          s = s.replace(/@@([a-zA-Z_][a-zA-Z0-9_]*)/g, (m, nm) => {
+              const key = nm.toLowerCase();
+              if (key === 'version' || key === 'lumina_version') {
+                  strMap.push(this._quoteLiteral(typeof LUMINA_VERSION !== 'undefined' ? LUMINA_VERSION : '0'));
+                  return `__STR_${strMap.length - 1}__`;
+              }
+              if (key === 'identity' || key === 'last_insert_id') return `(${Number(this.lastInsertId) || 0})`;
+              if (key === 'rowcount') return `(${Number(this._lastRowCount) || 0})`;
+              const sv = this.sessionSettings ? this.sessionSettings[key] : undefined;
+              if (sv === undefined) throw new Error(`Unknown system variable '@@${nm}'.`);
+              if (!isNaN(sv) && String(sv).trim() !== '') return `(${Number(sv)})`;
+              strMap.push(this._quoteLiteral(String(sv)));
+              return `__STR_${strMap.length - 1}__`;
+          });
+
+          // ユーザー変数 @name をコンパイル時に現在値のリテラルへ畳み込む（未定義は NULL）。
+          // 文字列リテラル内の '@' はマスク済みのため影響しない
+          s = s.replace(/@([a-zA-Z_][a-zA-Z0-9_]*)/g, (m, nm) => {
+              const v = this.userVars ? this.userVars[nm.toLowerCase()] : undefined;
+              if (v === undefined || v === null) return 'null';
+              if (typeof v === 'number') return isFinite(v) ? `(${v})` : 'null';
+              if (typeof v === 'boolean') return v ? 'true' : 'false';
+              strMap.push(this._quoteLiteral(String(v)));
+              return `__STR_${strMap.length - 1}__`;
+          });
+          return s;
+      },
       _restoreStrings(sql, strMap) {
           if (!strMap) return sql;
           return sql.replace(/__STR_(\d+)__/g, (m, i) => strMap[Number(i)] !== undefined ? strMap[Number(i)] : m);
@@ -4559,6 +5646,21 @@ const __lumina = (() => {
           const names = Object.keys(fns);
           if (names.length === 0 || !/[a-zA-Z_]/.test(s)) return s;
           if ((depth || 0) > 8) throw new Error('User-defined function nesting depth limit (8) exceeded.');
+          // 自分を呼ぶ関数は、展開では畳めない。
+          //
+          // 深度で打ち切ると `f(x)` が名前解決の前に残り、
+          //   Function 'f' does not exist. Did you mean 'IF'?
+          // という「在るのに無い」と言うエラーになっていた。作った時点で判ることなので、
+          // ここで名指しして断る（本当に無い名前と区別できるように）
+          for (const n of names) {
+              const body = fns[n] && fns[n].body;
+              if (body && new RegExp('\\b' + n + '\\s*\\(', 'i').test(String(body))) {
+                  const used = new RegExp('\\b' + n + '\\s*\\(', 'i').test(s);
+                  if (used) {
+                      throw new Error(`Function '${n}' calls itself. LuminaDB expands user-defined functions into the expression, so recursion is not supported — rewrite it so it does not call itself (a recursive CTE can do the looping).`);
+                  }
+              }
+          }
           const re = new RegExp('\\b(' + names.map(n => n.replace(/[^a-zA-Z0-9_]/g, '')).join('|') + ')\\s*\\(', 'gi');
           let out = '', last = 0, m, found = false;
           re.lastIndex = 0;
@@ -4573,7 +5675,7 @@ const __lumina = (() => {
               const close = this._scanBalanced(s, open);
               if (close === -1) throw new Error(`Syntax Error in call to function '${name}'.`);
               const argStr = s.slice(open + 1, close).trim();
-              const args = argStr === '' ? [] : this.splitSelectClause(argStr);
+              const args = argStr === '' ? [] : this._splitSelectClause(argStr);
               if (args.length !== fn.params.length) {
                   throw new Error(`Function '${name}' expects ${fn.params.length} argument(s), got ${args.length}.`);
               }
@@ -4761,7 +5863,7 @@ const __lumina = (() => {
           return s;
       },
 
-      _COLLATIONS: new Set(['NOCASE', 'CI', 'BINARY', 'CS', 'NOACCENT', 'AI', 'NUMERIC', 'NATURAL']),
+      _COLLATIONS: new Set(['NOCASE', 'CI', 'BINARY', 'CS', 'NOACCENT', 'AI', 'NUMERIC', 'NATURAL', 'KANA']),
 
       // 照合順序を適用した比較用の値を返す（コンパイル済み式の外——並べ替え・
       // グループ化・DISTINCT・一意性検査——から使う。中身は __collate と同じ規則）
@@ -4773,7 +5875,13 @@ const __lumina = (() => {
           if (c === 'NOACCENT' || c === 'AI') return s.normalize('NFD').replace(/[̀-゙ͯ-゜]/g, '');
           if (c === 'NUMERIC' || c === 'NATURAL') return s.replace(/\d+/g, (d) => d.padStart(20, '0'));
           if (c === 'NOCASE' || c === 'CI') return s.toLowerCase();
-          throw new Error(`Unknown collation '${name}'. Use NOCASE / BINARY / NOACCENT / NUMERIC.`);
+          if (c === 'KANA') {
+              return s.normalize('NFKC').replace(/[\u30a1-\u30f6]/g,
+                  (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60)).toLowerCase();
+          }
+          throw new Error(`Unknown collation '${name}'. `
+              + `Use NOCASE / BINARY / NOACCENT / NUMERIC / KANA. `
+              + `Locale-aware ordering (ICU) is not available; sort by a reading column instead.`);
       },
 
       // 式テキストが「照合順序付きの実列そのもの」を指していれば照合名を返す。
@@ -4973,7 +6081,9 @@ const __lumina = (() => {
               const at = from + rel.index;
               const coll = rel[1].toUpperCase();
               if (!this._COLLATIONS.has(coll)) {
-                  throw new Error(`Unknown collation '${rel[1]}'. Use NOCASE / BINARY / NOACCENT / NUMERIC.`);
+                  throw new Error(`Unknown collation '${rel[1]}'. `
+                      + `Use NOCASE / BINARY / NOACCENT / NUMERIC / KANA. `
+                      + `Locale-aware ordering (ICU) is not available; sort by a reading column instead.`);
               }
               const { start, end } = this._operandStartBefore(s, at, 'COLLATE');
               const left = `__collate(${s.slice(start, end + 1)}, '${coll}')`;
@@ -4992,7 +6102,7 @@ const __lumina = (() => {
                   const inM = tail.match(/^(\s*(?:not\s+)?in\s*)\(([^()]*)\)/i);
                   const btM = inM ? null : tail.match(/^(\s*(?:not\s+)?between\s+)(__STR_\d+__|-?[a-zA-Z0-9_.]+)(\s+and\s+)(__STR_\d+__|-?[a-zA-Z0-9_.]+)/i);
                   if (inM) {
-                      const items = this.splitSelectClause(inM[2]).map(x => `__collate(${x.trim()}, '${coll}')`);
+                      const items = this._splitSelectClause(inM[2]).map(x => `__collate(${x.trim()}, '${coll}')`);
                       tail = inM[1] + '(' + items.join(', ') + ')' + tail.slice(inM[0].length);
                   } else if (btM) {
                       tail = btM[1] + `__collate(${btM[2]}, '${coll}')` + btM[3]
@@ -5141,8 +6251,29 @@ const __lumina = (() => {
           if (dateCols.size === 0) return text;
           const sm = [];
           let s = this._maskStrings(text, sm);
+          // 別名の位置に来た名前は包まない。
+          //
+          // `SELECT i + 1 AS d FROM t`（d は DATE 列）が
+          // `i + 1 AS __datecol(d)` に書き換わって "Malformed expression" で
+          // 落ちていた。`SELECT DATE_TRUNC('month', date) AS date` のように
+          // 元の名前へ戻す書き方は普通なので、実害のある取り違えだった。
+          //
+          // 別名かどうかは「直前のトークン」で見る。式の途中（演算子・開き括弧・
+          // THEN のような語のあと）なら列参照、値やカッ閉じの直後なら別名。
+          // 直後に来ても列参照であり得る語はここに並べて除く
+          const OPERAND_KEYWORDS = /^(?:then|else|when|case|and|or|not|by|select|where|on|using|in|like|ilike|between|distinct|all|interval|returning|set|values|having|from|join|as|is|null|asc|desc|over|partition|order|group|limit|offset|cast|end)$/i;
           s = s.replace(/\b([a-zA-Z_][a-zA-Z0-9_]*\s*\.\s*)?([a-zA-Z_][a-zA-Z0-9_]*)\b(\s*\()?/g,
-              (m, qual, name, call) => (call || !dateCols.has(name.toLowerCase())) ? m : `__datecol(${m})`);
+              (m, qual, name, call, offset) => {
+                  if (call || !dateCols.has(name.toLowerCase())) return m;
+                  if (qual) return `__datecol(${m})`;          // t.d は必ず列参照
+                  const before = s.slice(0, offset).replace(/\s+$/, '');
+                  if (before === '') return `__datecol(${m})`;  // 先頭なら列参照
+                  if (/\bas$/i.test(before)) return m;          // `AS d` は別名
+                  const prev = /([a-zA-Z_][a-zA-Z0-9_]*|[)\]]|[0-9.]+)$/.exec(before);
+                  // 直前が値・閉じ括弧・（キーワードでない）名前なら、ここは別名の位置
+                  if (prev && !OPERAND_KEYWORDS.test(prev[1])) return m;
+                  return `__datecol(${m})`;
+              });
           // MAX/MIN は引数の型をそのまま返すので、日付列に対する結果も日付として扱う
           s = s.replace(/\b(?:MAX|MIN)\s*\(\s*__datecol\(\s*[a-zA-Z0-9_.]+\s*\)\s*\)/gi, (m) => `__datecol(${m})`);
           return this._restoreStrings(s, sm);
@@ -5169,7 +6300,7 @@ const __lumina = (() => {
                   if (wm && !this._ROW_CTX_KEYWORDS.has(wm[1].toLowerCase())) continue;
                   const close = this._scanBalanced(s, i);
                   if (close === -1) continue;
-                  const lhsItems = this.splitSelectClause(s.slice(i + 1, close));
+                  const lhsItems = this._splitSelectClause(s.slice(i + 1, close));
                   if (lhsItems.length < 2) continue;
                   const tail = s.slice(close + 1);
                   const opM = tail.match(/^\s*(=|<>|!=)\s*\(/);
@@ -5182,20 +6313,20 @@ const __lumina = (() => {
                   const inner2 = s.slice(open2 + 1, close2);
                   let repl;
                   if (opM) {
-                      const rhsItems = this.splitSelectClause(inner2);
+                      const rhsItems = this._splitSelectClause(inner2);
                       if (rhsItems.length !== lhsItems.length) {
                           throw new Error(`Row constructor comparison requires equal arity (${lhsItems.length} vs ${rhsItems.length}).`);
                       }
                       const eq = '(' + lhsItems.map((l, k) => `(${l}) = (${rhsItems[k]})`).join(' AND ') + ')';
                       repl = opM[1] === '=' ? eq : `NOT ${eq}`;
                   } else {
-                      const groups = this.splitSelectClause(inner2).map(g => g.trim()).filter(g => g !== '');
+                      const groups = this._splitSelectClause(inner2).map(g => g.trim()).filter(g => g !== '');
                       if (groups.length === 0) { repl = inM[1] ? 'TRUE' : 'FALSE'; }
                       else {
                           const ors = groups.map(g => {
                               const gm = g.match(/^\(([\s\S]*)\)$/);
                               if (!gm) throw new Error('Row constructor IN requires parenthesized value groups.');
-                              const vals = this.splitSelectClause(gm[1]);
+                              const vals = this._splitSelectClause(gm[1]);
                               if (vals.length !== lhsItems.length) {
                                   throw new Error(`Row constructor IN requires equal arity (${lhsItems.length} vs ${vals.length}).`);
                               }
@@ -5265,7 +6396,7 @@ const __lumina = (() => {
               }
               if (depth !== 0) continue;   // 括弧が閉じていない形には触れない
               const body = s.slice(start, i - 1);
-              out.push(body.trim() === '' ? [] : this.splitSelectClause(body).map(x => x.trim()));
+              out.push(body.trim() === '' ? [] : this._splitSelectClause(body).map(x => x.trim()));
           }
           return out;
       },
@@ -5713,7 +6844,7 @@ const __lumina = (() => {
                       const close = this._scanBalanced(str, i);
                       if (close === -1) { out += str.slice(i); return foldTop(out); }
                       const inner = str.slice(i + 1, close);
-                      out += '(' + this.splitSelectClause(inner).map(scan).join(', ') + ')';
+                      out += '(' + this._splitSelectClause(inner).map(scan).join(', ') + ')';
                       i = close + 1;
                       continue;
                   }
@@ -5727,7 +6858,7 @@ const __lumina = (() => {
       // ------------------------------------------------------------------
       // コンパイル済み式のキャッシュ
       //
-      // compileCondition は正規表現を数百本かけてから new Function する。1 行の
+      // _compileCondition は正規表現を数百本かけてから new Function する。1 行の
       // 評価は速くても「小さいクエリを何百回も投げる」アプリ側の使い方では
       // コンパイルが支配的になる。式テキスト（文字列リテラル復元後）をキーに
       // LRU で持ち回すことで、同じ形のクエリの 2 回目以降を丸ごと省ける。
@@ -5759,7 +6890,7 @@ const __lumina = (() => {
         return true;
       },
 
-      compileCondition(expr, strMap) {
+      _compileCondition(expr, strMap) {
           // 文字列リテラルを戻したテキストをキーにする（__STR_n__ の採番は文ごとに変わるため）
           let cacheKey = null;
           if (typeof expr === 'string' && expr.length <= 4000 && this._isCacheableExpr(expr)) {
@@ -5802,7 +6933,7 @@ const __lumina = (() => {
               const inner = expr.slice(open + 1, close);
               // キーワード区切りの綴りが混ざっていたら数え方が変わるので見送る
               if (/(^|\s)(from|for|as|in|using|placing|both|leading|trailing|order\s+by|separator)(\s|$)/i.test(inner)) continue;
-              const args = inner.trim() === '' ? [] : this.splitSelectClause(inner);
+              const args = inner.trim() === '' ? [] : this._splitSelectClause(inner);
               const n = args.length;
               if (n < spec[0] || (spec[1] !== null && n > spec[1])) {
                   const want = spec[1] === null
@@ -5887,84 +7018,9 @@ const __lumina = (() => {
               s = s.replace(cm[0], resStr);
           }
 
-          // 特殊構文の前処理（キーワード引数を文字列リテラル化して通常の関数呼び出しへ正規化する）
-          // POSITION(sub IN str) は IN リスト置換より先に処理する必要がある
-          s = s.replace(/\bPOSITION\s*\(([^()]+?)\s+IN\s+/gi, (m, sub) => `__locate(${sub}, `);
-          s = s.replace(/\bEXTRACT\s*\(\s*(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND|EPOCH|DOW|DOY)\s*(?:FROM\b|,)/gi, (m, unit) => `__extract('${unit.toUpperCase()}', `);
-          s = s.replace(/\bTIMESTAMPDIFF\s*\(\s*(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND)\s*,/gi, (m, unit) => `__timestampdiff('${unit.toUpperCase()}',`);
-          s = s.replace(/\bTIMESTAMPADD\s*\(\s*(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND)\s*,/gi, (m, unit) => `__timestampadd('${unit.toUpperCase()}',`);
-          // INTERVAL '1 day' / INTERVAL '2 hours'（PostgreSQL の文字列形式）を数値形式へ正規化する
-          s = s.replace(/\bINTERVAL\s+__STR_(\d+)__/gi, (m, idx) => {
-              const lit = this._unquoteLiteral(strMap[Number(idx)]).trim();
-              const im = lit.match(/^(-?\d+)\s*(year|quarter|month|week|day|hour|minute|second)s?$/i);
-              if (!im) throw new Error(`Invalid interval literal '${lit}'. Use INTERVAL '<n> <unit>' (year/quarter/month/week/day/hour/minute/second).`);
-              return `INTERVAL ${im[1]} ${im[2].toUpperCase()}`;
-          });
-          s = s.replace(/\bINTERVAL\s+(.+?)\s+(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND)S?\b/gi, (m, n, unit) => `__interval((${n}), '${unit.toUpperCase()}')`);
-          // SQL Server 系 DATEADD / DATEPART / DATENAME / 3引数 DATEDIFF: 先頭の datepart
-          // キーワード（バREワード）を文字列リテラル化し、__resolve による列誤認を防ぐ。
-          // 長い綴りを先に並べ、末尾を \s*, で固定して関数呼び出し先頭のみ一致させる。
-          const __DP = 'DAYOFYEAR|WEEKDAY|QUARTER|MINUTE|SECOND|MONTH|YEAR|WEEK|HOUR|DAY|YYYY|DOY|WOY|QQ|MM|WK|WW|HH|MI|SS|DW|DY|DD|YY|Q|M|W|D|N|Y|S';
-          s = s.replace(new RegExp('\\bDATEADD\\s*\\(\\s*(' + __DP + ')\\s*,', 'gi'), (m, u) => `__dateadd('${u.toUpperCase()}',`);
-          s = s.replace(new RegExp('\\bDATEPART\\s*\\(\\s*(' + __DP + ')\\s*,', 'gi'), (m, u) => `__datepart('${u.toUpperCase()}',`);
-          s = s.replace(new RegExp('\\bDATENAME\\s*\\(\\s*(' + __DP + ')\\s*,', 'gi'), (m, u) => `__datename('${u.toUpperCase()}',`);
-          s = s.replace(new RegExp('\\bDATEDIFF\\s*\\(\\s*(' + __DP + ')\\s*,', 'gi'), (m, u) => `__datediff('${u.toUpperCase()}',`);
-          // 単位キーワードが綴り違いだと上の置換が働かず、素の関数呼び出しとして残る。
-          // すると「関数 DATEPART は存在しません。DATEPART の間違いでは？」という
-          // 自分自身を候補に挙げる意味不明なエラーになっていた。ここで単位名を名指しして知らせる
-          {
-              const leftover = s.match(/\b(DATEADD|DATEPART|DATENAME|TIMESTAMPADD|TIMESTAMPDIFF)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,/i);
-              if (leftover) {
-                  throw new Error(`Unsupported date unit '${leftover[2]}' in ${leftover[1].toUpperCase()}. `
-                      + `Supported: year, quarter, month, week, day, dayofyear, weekday, hour, minute, second `
-                      + `(and the usual abbreviations yy, qq, mm, dd, wk, hh, mi, ss).`);
-              }
-          }
-          // TRIM([LEADING|TRAILING|BOTH] [chars] FROM str) — SQL標準構文（_parseSelect 側でも
-          // FROM 句誤認防止のためカンマ形式へ正規化されるので、FROM とカンマの両形式を受理する）
-          // 方向コード: LEADING→L / TRAILING→R / BOTH→B
-          const _trimDir = (dir) => /^t/i.test(dir) ? 'R' : dir[0].toUpperCase();
-          s = s.replace(/\bTRIM\s*\(\s*(LEADING|TRAILING|BOTH)\s*(?:FROM\b|,)\s*/gi, (m, dir) => `__trim_dir('${_trimDir(dir)}', null, `);
-          s = s.replace(/\bTRIM\s*\(\s*(LEADING|TRAILING|BOTH)\s+((?:[^()]|\([^()]*\))+?)\s*(?:FROM\b|,)\s*/gi, (m, dir, ch) => `__trim_dir('${_trimDir(dir)}', ${ch}, `);
-          s = s.replace(/\bTRIM\s*\(\s*(__STR_\d+__)\s*(?:\s+FROM\s+|,\s*)/gi, (m, ch) => `__trim_dir('B', ${ch}, `);
-          // SUBSTRING(str FROM pos [FOR len]) — SQL標準構文をカンマ形式へ
-          s = s.replace(/\bSUBSTRING\s*\(((?:[^()]|\([^()]*\))+?)\s+FROM\s+/gi, (m, pre) => `SUBSTRING(${pre}, `);
-          s = s.replace(/\bSUBSTRING\s*\(((?:[^()]|\([^()]*\))+?)\s+FOR\s+/gi, (m, pre) => `SUBSTRING(${pre}, `);
-          // DATE '2026-01-01' / TIMESTAMP '...' 日付リテラル（格納形式の文字列へ正規化して比較可能に）
-          // 型付きリテラル: DATE '...' は日付だけ、TIMESTAMP '...' は日付＋時刻
-          s = s.replace(/\b(DATE|TIMESTAMP)\s+(__STR_\d+__)/gi,
-              (m, kw, tok) => `__cast(${tok}, '${/^date$/i.test(kw) ? 'DATEONLY' : 'DATE'}')`);
-          // LAST_INSERT_ID() はクエリ実行時点の値へ定数畳み込みする
-          // （コンパイル済み関数からはエンジンインスタンスへ到達できないため）
-          s = s.replace(/\bLAST_INSERT_ID\s*\(\s*\)/gi, () => `(${Number(this.lastInsertId) || 0})`);
+          s = this._rewriteStandardSyntax(s, strMap);
 
-          // システム変数 @@name（MySQL / SQL Server 形式）をコンパイル時に畳み込む。
-          // ユーザー変数 @name の処理より前に消費する必要がある（'@@x' が '@' + '@x' に割れるため）
-          s = s.replace(/@@([a-zA-Z_][a-zA-Z0-9_]*)/g, (m, nm) => {
-              const key = nm.toLowerCase();
-              if (key === 'version' || key === 'lumina_version') {
-                  strMap.push(this._quoteLiteral(typeof LUMINA_VERSION !== 'undefined' ? LUMINA_VERSION : '0'));
-                  return `__STR_${strMap.length - 1}__`;
-              }
-              if (key === 'identity' || key === 'last_insert_id') return `(${Number(this.lastInsertId) || 0})`;
-              if (key === 'rowcount') return `(${Number(this._lastRowCount) || 0})`;
-              const sv = this.sessionSettings ? this.sessionSettings[key] : undefined;
-              if (sv === undefined) throw new Error(`Unknown system variable '@@${nm}'.`);
-              if (!isNaN(sv) && String(sv).trim() !== '') return `(${Number(sv)})`;
-              strMap.push(this._quoteLiteral(String(sv)));
-              return `__STR_${strMap.length - 1}__`;
-          });
-
-          // ユーザー変数 @name をコンパイル時に現在値のリテラルへ畳み込む（未定義は NULL）。
-          // 文字列リテラル内の '@' はマスク済みのため影響しない
-          s = s.replace(/@([a-zA-Z_][a-zA-Z0-9_]*)/g, (m, nm) => {
-              const v = this.userVars ? this.userVars[nm.toLowerCase()] : undefined;
-              if (v === undefined || v === null) return 'null';
-              if (typeof v === 'number') return isFinite(v) ? `(${v})` : 'null';
-              if (typeof v === 'boolean') return v ? 'true' : 'false';
-              strMap.push(this._quoteLiteral(String(v)));
-              return `__STR_${strMap.length - 1}__`;
-          });
+          s = this._foldVariables(s, strMap);
 
           // JSON アクセス演算子（-> ->> #> #>> @> <@）。
           // ユーザー変数の畳み込みより後に置くこと（`a < @lim` が '<@' に見えてしまうため）。
@@ -6008,7 +7064,7 @@ const __lumina = (() => {
           // 対象列を空白連結した1本のテキストに対して語照合する。真偽値としても
           // スコア（一致語数）としても使える。IN の書き換えより前に消すこと
           s = s.replace(/\bMATCH\s*\(([^()]*)\)\s+AGAINST\s*\(\s*((?:[^()]|\([^()]*\))*?)\s*\)/gi, (m, cols, arg) => {
-              const parts = this.splitSelectClause(cols).map(c => c.trim()).filter(c => c !== '');
+              const parts = this._splitSelectClause(cols).map(c => c.trim()).filter(c => c !== '');
               if (parts.length === 0) throw new Error("MATCH requires at least one column.");
               const mm = arg.match(/^([\s\S]+?)\s+IN\s+(BOOLEAN|NATURAL\s+LANGUAGE)\s+MODE\s*$/i);
               const q = (mm ? mm[1] : arg).trim();
@@ -6043,7 +7099,7 @@ const __lumina = (() => {
 
           // (s1, e1) OVERLAPS (s2, e2): 期間の重なり。行コンストラクタの書き換えより前に消す
           s = s.replace(/\(((?:[^()]|\([^()]*\))*)\)\s*OVERLAPS\s*\(((?:[^()]|\([^()]*\))*)\)/gi, (m, a, b) => {
-              const l = this.splitSelectClause(a), r = this.splitSelectClause(b);
+              const l = this._splitSelectClause(a), r = this._splitSelectClause(b);
               if (l.length !== 2 || r.length !== 2) throw new Error("OVERLAPS requires two (start, end) pairs.");
               return `__overlaps(${l[0]}, ${l[1]}, ${r[0]}, ${r[1]})`;
           });
@@ -6093,11 +7149,11 @@ const __lumina = (() => {
           s = this._rewriteConcatOp(s);
 
           // 量化比較: <expr> <op> ANY|SOME|ALL (v1, v2, ...) を OR / AND へ分配する。
-          // サブクエリは expandSubqueries が既に値リストへ畳み込んでいる。
+          // サブクエリは _expandSubqueries が既に値リストへ畳み込んでいる。
           // 空リストは ANY→FALSE（どれとも一致しない）/ ALL→TRUE（反例なし）が SQL 標準。
           s = s.replace(new RegExp(LHS + '\\s*(=|<>|!=|>=|<=|>|<)\\s*(ANY|SOME|ALL)\\s*\\(((?:[^()]|\\([^()]*\\))*)\\)', 'gi'),
               (m, col, op, quant, listStr) => {
-                  const items = this.splitSelectClause(listStr).map(x => x.trim()).filter(x => x !== '');
+                  const items = this._splitSelectClause(listStr).map(x => x.trim()).filter(x => x !== '');
                   const isAll = quant.toUpperCase() === 'ALL';
                   if (items.length === 0) return isAll ? 'TRUE' : 'FALSE';
                   const joiner = isAll ? ' AND ' : ' OR ';
@@ -6153,7 +7209,7 @@ const __lumina = (() => {
           s = s.replace(new RegExp(LHS + '\\s+(NOT\\s+)?(?:LIKE|ILIKE)\\s+(ANY|SOME|ALL)\\s*\\(((?:[^()]|\\([^()]*\\))*)\\)', 'gi'),
               (m, col, not, quant, listStr) => {
                   const ci = /ilike/i.test(m);
-                  const items = this.splitSelectClause(listStr).map(x => x.trim()).filter(x => x !== '');
+                  const items = this._splitSelectClause(listStr).map(x => x.trim()).filter(x => x !== '');
                   const isAll = quant.toUpperCase() === 'ALL';
                   if (items.length === 0) return isAll ? 'TRUE' : 'FALSE';
                   const body = '(' + items.map(v => `${ci ? '__ilike' : '__like'}(${_lhs(col)}, ${v})`).join(isAll ? ' && ' : ' || ') + ')';
@@ -6201,11 +7257,19 @@ const __lumina = (() => {
           });
 
           // Execute IN / NOT IN replacements before standalone NOT replacements
+          // レジストリへ預けた長いリスト（`(__INREG_3__)`）は、値を展開せず番号で引く。
+          // 一般形より先に捌く（後だと `[__INREG_3__]` という壊れた配列になる）。
+          // 名前は __INLIST_ と紛れないこと（あちらは _hoistInListLiterals が
+          // 生成する定数名。同じ綴りにして実際にぶつけた）
+          s = s.replace(new RegExp(ALHS + '\\s+NOT\\s+IN\\s*\\(\\s*__INREG_(\\d+)__\\s*\\)', 'gi'),
+              (m, col, k) => `__not3(__inreg(${k}, ${_alhs(col)}, dbTables))`);
+          s = s.replace(new RegExp(ALHS + '\\s+IN\\s*\\(\\s*__INREG_(\\d+)__\\s*\\)', 'gi'),
+              (m, col, k) => `__inreg(${k}, ${_alhs(col)}, dbTables)`);
           // リストは1段の括弧ネストまで対応（IN (ROUND(1.4), 2) 等の関数呼び出しを許容）
           s = s.replace(new RegExp(ALHS + '\\s+NOT\\s+IN\\s*\\(((?:[^()]|\\([^()]*\\))*)\\)', 'gi'), (m, col, vals) => `__not3(__in(${_alhs(col)}, [${vals}]))`);
           s = s.replace(new RegExp(ALHS + '\\s+IN\\s*\\(((?:[^()]|\\([^()]*\\))*)\\)', 'gi'), (m, col, vals) => `__in(${_alhs(col)}, [${vals}])`);
 
-          // 相関サブクエリのトークン（expandSubqueries が登録）を実行時評価の呼び出しへ変換する
+          // 相関サブクエリのトークン（_expandSubqueries が登録）を実行時評価の呼び出しへ変換する
           // 3 値論理の否定。素の `!` だと UNKNOWN(null) が true に化けて、
           // NOT IN が NULL を含むリストの行まで拾う（v1.24 で素の IN 側だけ直っていた）
           s = s.replace(new RegExp(LHS + '\\s+NOT\\s+IN\\s+__CORRIN_(\\d+)__', 'gi'), (m, col, k) => `__not3(__corr_in(${k}, ${_lhs(col)}, ptrs, dbTables, aliases))`);
@@ -6603,7 +7667,7 @@ const __lumina = (() => {
           // ここに残る '||' は論理和だけ
           s = this._rewriteLogicOps(s);
 
-          const protectedKeywords = ['&&', '||', '!', 'true', 'false', 'null', 'undefined', '__cast', '__like', '__regexp', '__upper', '__lower', '__length', '__round', '__coalesce', '__substring', '__substring_index', '__concat', '__concat_ws', '__locate', '__truncate', '__replace', '__trim', '__abs', '__ceil', '__floor', '__now', '__lpad', '__rpad', '__power', '__sqrt', '__year', '__month', '__day', '__mod', '__sign', '__rand', '__date', '__datediff', '__ifnull', '__nullif', '__is_distinct', '__if', '__left', '__right', '__instr', '__reverse', '__repeat', '__greatest', '__least', '__exp', '__log', '__log10', '__pi', '__hour', '__minute', '__second', '__ltrim', '__rtrim', '__ascii', '__char', '__sin', '__cos', '__tan', '__sinh', '__asin', '__acos', '__atan', '__atan2', '__degrees', '__radians', '__ln', '__cbrt', '__datecol', '__date_add', '__date_sub', '__dayofweek', '__dayofyear', '__quarter', '__last_day', '__curdate', '__log2', '__cot', '__format', '__hex', '__bin', '__oct', '__conv', '__space', '__strcmp', '__elt', '__field', '__initcap', '__monthname', '__dayname', '__week', '__weekday', '__weekofyear', '__unix_timestamp', '__from_unixtime', '__date_format', '__extract', '__timestampdiff', '__interval', '__json_extract', '__json_array', '__json_object', '__json_length', '__json_keys', '__json_valid', '__json_type', '__json_contains', '__json_set', '__json_remove', '__uuid', '__version', '__database', '__regexp_replace', '__regexp_substr', '__regexp_like', '__split_part', '__quote', '__bit_count', '__sec_to_time', '__time_to_sec', '__makedate', '__str_to_date', '__trim_dir', '__corr_exists', '__corr_scalar', '__corr_in', '__time', '__md5', '__crc32', '__to_base64', '__from_base64', '__inet_aton', '__inet_ntoa', '__soundex', '__translate', '__str_insert', '__cosh', '__tanh', '__to_days', '__from_days', '__maketime', '__curtime', '__format_bytes', '__timestampadd', '__json_pretty', '__json_quote', '__json_unquote', '__json_array_append', '__json_merge_patch', '__json_depth', '__sha1', '__sha2', '__sha256', '__sha224', '__octet_length', '__bit_length', '__char_length', '__unhex', '__date_trunc', '__typeof', '__regexp_count', '__nextval', '__currval', '__setval', '__decode', '__nvl2', '__zeroifnull', '__nullifzero', '__choose', '__starts_with', '__ends_with', '__charindex', '__len', '__stuff', '__regexp_instr', '__square', '__gcd', '__lcm', '__factorial', '__width_bucket', '__add_months', '__months_between', '__date_part', '__quotename', '__patindex', '__bitand', '__bitor', '__bitxor', '__bitnot', '__isnumeric', '__eomonth', '__make_date', '__make_timestamp', '__to_number', '__to_date', '__to_timestamp', '__dateadd', '__datepart', '__datename', '__next_day', '__nanvl', '__remainder', '__shiftleft', '__shiftright', '__to_hex', '__parsename', '__quote_ident', '__quote_literal', '__overlay', '__sys_user', '__current_schema', '__newid', '__sys_guid', '__to_char', '__op_like', '__op_nlike', '__op_ilike', '__op_nilike', '__op_regex', '__op_iregex', '__op_nregex', '__op_niregex', '__ilike', '__similar', '__concat_op', '__setseed', '__collate', '__match_against', '__ft_tokens', '__overlaps', '__date_bin', '__age', '__is_json', '__json_exists', '__json_query', '__array', '__subscript', '__array_slice', '__toArray', '__array_length', '__array_position', '__array_contains', '__array_append', '__array_prepend', '__array_remove', '__array_to_string', '__string_to_array', '__array_agg_sort', '__levenshtein', '__similarity', '__difference', '__regexp_matches', '__regexp_split_to_array', '__div', '__safe_divide', '__at_time_zone', '__tz_minutes', '__convert_tz', '__btrim', '__encode', '__ord', '__unistr', '__contains', '__timediff', '__yearweek', '__period_add', '__period_diff', '__julian_day', '__json_search', '__json_merge_preserve', '__array_distinct', '__array_cat', '__array_reverse', '__json_insert', '__json_replace', '__json_array_insert', '__json_arrow', '__json_arrow_text', '__json_hash_arrow', '__json_hash_arrow_text', '__json_has_key', '__json_contains_path', '__is_bool', '__not3', '__and3', '__or3', '__b3', '__nul', '__in', '__DATEISH', '__dnum', '__cpair', '__num', '__add', '__sub', '__mul', '__divf', '__modf', '__neg', '__isnull', '__notnull', '__eq', '__ne', '__lt', '__le', '__gt', '__ge', '__resolve', 'ptrs', 'dbTables', 'aliases', 'includes', 'Math', 'Date'];
+          const protectedKeywords = ['&&', '||', '!', 'true', 'false', 'null', 'undefined', '__cast', '__like', '__regexp', '__upper', '__lower', '__length', '__round', '__coalesce', '__substring', '__substring_index', '__concat', '__concat_ws', '__locate', '__truncate', '__replace', '__trim', '__abs', '__ceil', '__floor', '__now', '__lpad', '__rpad', '__power', '__sqrt', '__year', '__month', '__day', '__mod', '__sign', '__rand', '__date', '__datediff', '__ifnull', '__nullif', '__is_distinct', '__if', '__left', '__right', '__instr', '__reverse', '__repeat', '__greatest', '__least', '__exp', '__log', '__log10', '__pi', '__hour', '__minute', '__second', '__ltrim', '__rtrim', '__ascii', '__char', '__sin', '__cos', '__tan', '__sinh', '__asin', '__acos', '__atan', '__atan2', '__degrees', '__radians', '__ln', '__cbrt', '__datecol', '__date_add', '__date_sub', '__dayofweek', '__dayofyear', '__quarter', '__last_day', '__curdate', '__log2', '__cot', '__format', '__hex', '__bin', '__oct', '__conv', '__space', '__strcmp', '__elt', '__field', '__initcap', '__monthname', '__dayname', '__week', '__weekday', '__weekofyear', '__unix_timestamp', '__from_unixtime', '__date_format', '__extract', '__timestampdiff', '__interval', '__json_extract', '__json_array', '__json_object', '__json_length', '__json_keys', '__json_valid', '__json_type', '__json_contains', '__json_set', '__json_remove', '__uuid', '__version', '__database', '__regexp_replace', '__regexp_substr', '__regexp_like', '__split_part', '__quote', '__bit_count', '__sec_to_time', '__time_to_sec', '__makedate', '__str_to_date', '__trim_dir', '__corr_exists', '__corr_scalar', '__corr_in', '__inreg', '__time', '__md5', '__crc32', '__to_base64', '__from_base64', '__inet_aton', '__inet_ntoa', '__soundex', '__translate', '__str_insert', '__cosh', '__tanh', '__to_days', '__from_days', '__maketime', '__curtime', '__format_bytes', '__timestampadd', '__json_pretty', '__json_quote', '__json_unquote', '__json_array_append', '__json_merge_patch', '__json_depth', '__sha1', '__sha2', '__sha256', '__sha224', '__octet_length', '__bit_length', '__char_length', '__unhex', '__date_trunc', '__typeof', '__regexp_count', '__nextval', '__currval', '__setval', '__decode', '__nvl2', '__zeroifnull', '__nullifzero', '__choose', '__starts_with', '__ends_with', '__charindex', '__len', '__stuff', '__regexp_instr', '__square', '__gcd', '__lcm', '__factorial', '__width_bucket', '__add_months', '__months_between', '__date_part', '__quotename', '__patindex', '__bitand', '__bitor', '__bitxor', '__bitnot', '__isnumeric', '__eomonth', '__make_date', '__make_timestamp', '__to_number', '__to_date', '__to_timestamp', '__dateadd', '__datepart', '__datename', '__next_day', '__nanvl', '__remainder', '__shiftleft', '__shiftright', '__to_hex', '__parsename', '__quote_ident', '__quote_literal', '__overlay', '__sys_user', '__current_schema', '__newid', '__sys_guid', '__to_char', '__op_like', '__op_nlike', '__op_ilike', '__op_nilike', '__op_regex', '__op_iregex', '__op_nregex', '__op_niregex', '__ilike', '__similar', '__concat_op', '__setseed', '__collate', '__match_against', '__ft_tokens', '__overlaps', '__date_bin', '__age', '__is_json', '__json_exists', '__json_query', '__array', '__subscript', '__array_slice', '__toArray', '__array_length', '__array_position', '__array_contains', '__array_append', '__array_prepend', '__array_remove', '__array_to_string', '__string_to_array', '__array_agg_sort', '__levenshtein', '__similarity', '__difference', '__regexp_matches', '__regexp_split_to_array', '__div', '__safe_divide', '__at_time_zone', '__tz_minutes', '__convert_tz', '__btrim', '__encode', '__ord', '__unistr', '__contains', '__timediff', '__yearweek', '__period_add', '__period_diff', '__julian_day', '__json_search', '__json_merge_preserve', '__array_distinct', '__array_cat', '__array_reverse', '__json_insert', '__json_replace', '__json_array_insert', '__json_arrow', '__json_arrow_text', '__json_hash_arrow', '__json_hash_arrow_text', '__json_has_key', '__json_contains_path', '__is_bool', '__not3', '__and3', '__or3', '__b3', '__nul', '__in', '__DATEISH', '__dnum', '__cpair', '__num', '__add', '__sub', '__mul', '__divf', '__modf', '__neg', '__isnull', '__notnull', '__eq', '__ne', '__lt', '__le', '__gt', '__ge', '__resolve', 'ptrs', 'dbTables', 'aliases', 'includes', 'Math', 'Date'];
           s = s.replace(/('([^'\\]|\\.)*'|"([^"\\]|\\.)*")|\b([a-zA-Z_][a-zA-Z0-9_.]*)\b/g, (m, stringLit, _1, _2, word, offset, whole) => {
               if (stringLit) return m;
               if (!word) return m;
@@ -6645,11 +7709,17 @@ const __lumina = (() => {
               s = s.replace(new RegExp(`__STR_${i}__`, 'g'), () => safe);
           });
 
+          // IN のリテラルリストは行ごとに作り直さない。
+          // 宣言は返す関数の**外**（プレリュードの直後）へ置くので 1 度だけ評価され、
+          // __in が持っている Set 化（LUMINA_IN_SETS）がそのまま効くようになる
+          const __hoisted = this._hoistInListLiterals(s);
+          s = __hoisted.src;
+
           // new Function は JS としての構文エラーを投げる。そのまま外へ出すと
           // "Unexpected token ';'. Expected ')' ..." のような JS の言い回しが
           // ユーザーへ届いてしまうので、SQL 側の言葉へ言い換える
           try {
-          return new Function('__L', __EXPR_PRELUDE +
+          return new Function('__L', __EXPR_PRELUDE + __hoisted.decls +
               '\nreturn function(ptrs, dbTables, aliases) {' +
               '\n    try {' +
               // 個別の関数で拾いきれなかった NaN / Infinity もここで NULL へ揃える
@@ -6660,13 +7730,33 @@ const __lumina = (() => {
               // __fatal: 文の実行時間上限。どちらも NULL へ丸めてはならない
               '\n        if (e && (e.__sqlError || e.__fatal)) throw e;' +
               "\n        if (e.message && e.message.includes('not found')) throw e;" +
+              // ここまで来た例外は「行の評価が転んだ」もの。SQL としては NULL へ丸めるが、
+              // **黙って消さない**。飲み込んだことを警告として残し、
+              // SHOW WARNINGS と画面のコンソールに出す。
+              //
+              // 組み込み関数を足した人が __sqlError を立て忘れると、その関数の誤りが
+              // 「結果が NULL」としてしか現れず、原因に辿り着けなかった。
+              // _warn は同じ文の中で重複を畳み、64 件で打ち切るので行数ぶん増えることはない
+              '\n        try {' +
+              '\n            var __eng = dbTables && dbTables.__engine__;' +
+              "\n            if (__eng && __eng._warn) __eng._warn('EXPR_EVAL_FAILED'," +
+              "\n                'An expression failed to evaluate and became NULL: ' + ((e && e.message) || e));" +
+              '\n        } catch (__ignored) { /* 警告が出せなくても評価は続ける */ }' +
               '\n        return null;' +
               '\n    }' +
               '\n};')(__EXPR_LIB);
           } catch (e) {
               if (e instanceof SyntaxError) {
                   const src = (strMap && this._restoreStrings) ? this._restoreStrings(expr, strMap) : expr;
-                  throw new Error(`Malformed expression: ${String(src).trim().slice(0, 120)} — check for unbalanced parentheses, an unclosed quote, or a missing operand.`);
+                  const shown = String(src).trim();
+                  // 「文がもう 1 つ続いている」のがいちばん多い壊れ方。
+                  // `SELECT 1 a; SELECT 2 b` を渡すと式の壊れ方としてしか説明されず、
+                  // 複文が渡せないことに辿り着けなかった
+                  const semi = shown.replace(/'(?:[^']|'')*'/g, '').replace(/--[^\n]*/g, '').replace(/;\s*$/, '');
+                  const tail = semi.indexOf(';') !== -1
+                      ? ` It looks like more than one statement was passed — executeQuery() runs a single statement; use LuminaDB.exec(script) for several.`
+                      : '';
+                  throw new Error(`Malformed expression: ${shown.slice(0, 120)} — check for unbalanced parentheses, an unclosed quote, or a missing operand.${tail}`);
               }
               throw e;
           }
@@ -6675,7 +7765,7 @@ const __lumina = (() => {
       // 句をトップレベルのカンマで分割する。括弧に加えて角括弧も数える
       // （`ARRAY[1, 2]` の内側のカンマで割れてしまわないように。文字列リテラルは
       //   呼び出し前に __STR_n__ へ退避済みなので引用符は考慮しなくてよい）
-      splitSelectClause(clause) {
+      _splitSelectClause(clause) {
           let parts = [], current = "", depth = 0;
           for (let i = 0; i < clause.length; i++) {
               let c = clause[i];
@@ -6726,7 +7816,7 @@ const __lumina = (() => {
 
     Object.assign(DatabaseEngine.prototype, {
 
-      findInnerSubquery(sql) {
+      _findInnerSubquery(sql) {
           let depth = 0, maxDepth = 0, startIdx = -1, endIdx = -1;
           for (let i = 0; i < sql.length; i++) {
               if (sql[i] === '(') {
@@ -6793,7 +7883,7 @@ const __lumina = (() => {
           return { refs: [...refs] };
       },
 
-      // 相関サブクエリを実行時評価用トークンへ置き換える（expandSubqueries から呼ばれる）。
+      // 相関サブクエリを実行時評価用トークンへ置き換える（_expandSubqueries から呼ばれる）。
       // 外側参照 (alias.col) を __OREF_i__ マーカーへ差し替えた SQL をレジストリへ登録し、
       // 文脈（EXISTS / IN / スカラ）に応じたトークン文字列を返す。FROM/JOIN 直後は非対応。
       _registerCorrelatedSub(subSql, refs, strMap, beforeStr) {
@@ -6814,6 +7904,14 @@ const __lumina = (() => {
           if (/\bEXISTS\s*$/i.test(trimmed)) return { token: `__CORREX_${k}__`, consumeExists: true };
           if (/\bIN\s*$/i.test(trimmed)) return { token: `__CORRIN_${k}__`, consumeExists: false };
           return { token: `__CORRSC_${k}__`, consumeExists: false };
+      },
+
+      // 副問い合わせから畳んだ IN の値リストを文単位のレジストリへ預け、番号を返す。
+      // 条件式には `(__INREG_k__)` という短い印だけを残し、値そのものは
+      // SQL 文へ書き戻さない（テキスト書き換えのコンパイルに 10 万文字を通さない）
+      _registerInList(values) {
+          if (!this._inLists) this._inLists = [];
+          return this._inLists.push(values) - 1;
       },
 
       // FROM / JOIN の直後の括弧の中が「枝を括弧で包んだ集合演算」
@@ -6846,11 +7944,11 @@ const __lumina = (() => {
           return out;
       },
 
-      expandSubqueries(sql, strMap) {
+      _expandSubqueries(sql, strMap) {
           let expandedSql = this._flattenDerivedSetOps(sql);
           let expansions = 0;
           while(true) {
-              let match = this.findInnerSubquery(expandedSql);
+              let match = this._findInnerSubquery(expandedSql);
               if (!match) break;
 
               // DoSガード: 1文あたりのサブクエリ展開回数を制限する
@@ -6872,9 +7970,9 @@ const __lumina = (() => {
               }
 
               // サブクエリ本文の表関数（SELECT 句の集合返し関数を含む）を先に展開する。
-              // executeQuery は isSubquery のとき expandTableFunctions を通さないため、
+              // executeQuery は isSubquery のとき _expandTableFunctions を通さないため、
               // ここで通さないと派生表の中の UNNEST(...) が解決できない
-              let subResult = this.executeQuery(this.expandTableFunctions(match.query, strMap), true, strMap);
+              let subResult = this.executeQuery(this._expandTableFunctions(match.query, strMap), true, strMap);
               if(subResult.error) throw new Error(subResult.error);
 
               const beforeStr = expandedSql.slice(0, match.start);
@@ -6886,7 +7984,7 @@ const __lumina = (() => {
               } else if (/\bNOT\s+IN\s*$/i.test(beforeStr.trim()) || /\bIN\s*$/i.test(beforeStr.trim())
                          || /\b(?:ANY|SOME|ALL)\s*$/i.test(beforeStr.trim())) {
                   // IN / NOT IN / 量化比較 (= ANY, > ALL, ...): 結果1列目を値リストへ畳み込む。
-                  // 量化比較の展開（OR/AND への分配）は compileCondition が担う。
+                  // 量化比較の展開（OR/AND への分配）は _compileCondition が担う。
                   // 文字列値はエスケープした上で strMap へ退避する
                   // （生のまま埋め込むとデータ中の引用符がJSソースを汚染し得るため）
                   const lit = (v) => {
@@ -6903,7 +8001,7 @@ const __lumina = (() => {
                       return v;
                   };
                   // 左辺が行コンストラクタ `(a, b) IN (SELECT a, b FROM ...)` の場合は
-                  // 全列を括弧付きの値グループへ畳む（compileCondition の
+                  // 全列を括弧付きの値グループへ畳む（_compileCondition の
                   // _rewriteRowConstructors が「括弧付きグループ」を要求するため）
                   const arity = this._rowCtorArityBefore(beforeStr);
                   let valsStr;
@@ -6936,7 +8034,22 @@ const __lumina = (() => {
                       if (ncols !== 1) {
                           throw new Error(`Operand should contain 1 column(s), but the subquery returns ${ncols}.`);
                       }
-                      valsStr = dedup(subResult.data.map(r => lit(Object.values(r)[0]))).join(', ');
+                      const vals = dedup(subResult.data.map(r => Object.values(r)[0]));
+                      // 値が多いときは SQL 文へ書き戻さず、レジストリへ預けて番号で指す。
+                      //
+                      // 2 万件返す `id NOT IN (SELECT id FROM u)` は、畳んだ結果
+                      // 129KB の条件式になっていた。式のコンパイルはテキスト書き換えなので
+                      // その 129KB に数十本の正規表現が掛かり、**しかもキャッシュに載らない**。
+                      // 実測 730ms（同義の NOT EXISTS は 5.6ms）。番号で指せば条件式は
+                      // 短いままなので、コンパイルも 1 度きりで済む。
+                      // `IN` の側は索引走査へ回るので従来どおりで速い
+                      const isPlainIn = /\b(?:NOT\s+)?IN\s*$/i.test(beforeStr.trim());
+                      if (isPlainIn && vals.length > 64) {
+                          const k = this._registerInList(vals);
+                          expandedSql = expandedSql.slice(0, match.start) + `(__INREG_${k}__)` + expandedSql.slice(match.end + 1);
+                          continue;
+                      }
+                      valsStr = vals.map(lit).join(', ');
                   }
                   expandedSql = expandedSql.slice(0, match.start) + `(${valsStr})` + expandedSql.slice(match.end + 1);
               } else if (/\bFROM\s*$/i.test(beforeStr.trim()) || /\bJOIN\s*$/i.test(beforeStr.trim())) {
@@ -6992,7 +8105,7 @@ const __lumina = (() => {
           }
           if (j < 0) return 1;
           if (j > 0 && /[a-zA-Z0-9_.\]]/.test(head[j - 1])) return 1;
-          const items = this.splitSelectClause(head.slice(j + 1, head.length - 1));
+          const items = this._splitSelectClause(head.slice(j + 1, head.length - 1));
           return items.length >= 2 ? items.length : 1;
       },
 
@@ -7020,11 +8133,11 @@ const __lumina = (() => {
 
       // テーブル関数 GENERATE_SERIES(start, stop [, step]) を一時テーブルへ実体化して
       // FROM/JOIN 句のテーブル名に置換する。列名は 'value'（AS t(n) の列リストで変更可）。
-      // expandSubqueries より前に呼ぶ（サブクエリ引数は非対応、定数式のみ）
+      // _expandSubqueries より前に呼ぶ（サブクエリ引数は非対応、定数式のみ）
       // FROM (VALUES (...), (...)) [AS] alias [(c1, c2, ...)] — 表値コンストラクタを
       // 派生表として使う形（SQL標準 / PostgreSQL / SQL Server）。
-      // findInnerSubquery は '(SELECT' しか拾わないため、専用の前処理として実体化する。
-      expandValuesTables(sql, strMap) {
+      // _findInnerSubquery は '(SELECT' しか拾わないため、専用の前処理として実体化する。
+      _expandValuesTables(sql, strMap) {
           if (!/\(\s*values\b/i.test(sql)) return sql;
           for (let guard = 0; guard < 32; guard++) {
               const m = sql.match(/\b(FROM|JOIN)\s+\(\s*VALUES\b/i);
@@ -7062,12 +8175,12 @@ const __lumina = (() => {
               const inner = sql.slice(open + 1, close);
               const colsAt = inner.search(/\bCOLUMNS\s*\(/i);
               if (colsAt === -1) throw new Error("Syntax Error in JSON_TABLE. Use JSON_TABLE(json, '$[*]' COLUMNS (col TYPE PATH '$.x', ...)).");
-              const head = this.splitSelectClause(inner.slice(0, colsAt)).map(x => x.trim()).filter(x => x !== '');
+              const head = this._splitSelectClause(inner.slice(0, colsAt)).map(x => x.trim()).filter(x => x !== '');
               if (head.length !== 2) throw new Error("JSON_TABLE requires a JSON document and a row path.");
               const colOpen = inner.indexOf('(', colsAt);
               const colClose = this._scanBalanced(inner, colOpen);
               if (colClose === -1) throw new Error("Syntax Error in JSON_TABLE COLUMNS list.");
-              const specs = this.splitSelectClause(inner.slice(colOpen + 1, colClose)).map(part => {
+              const specs = this._splitSelectClause(inner.slice(colOpen + 1, colClose)).map(part => {
                   const cm = part.trim().match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s+([a-zA-Z][a-zA-Z0-9_]*(?:\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?)?\s*(?:PATH\s+(__STR_\d+__|'[^']*'))?$/i);
                   if (!cm) throw new Error(`Invalid JSON_TABLE column definition '${part.trim()}'.`);
                   const pathTok = cm[3];
@@ -7075,8 +8188,8 @@ const __lumina = (() => {
                   return { name: cm[1].toLowerCase(), type: (cm[2] || 'TEXT').toUpperCase().replace(/\s*\(.*$/, ''), path };
               });
               if (specs.length === 0) throw new Error("JSON_TABLE requires at least one column.");
-              const jsonVal = this.compileCondition(head[0], strMap)({}, this.tables, {});
-              const rowPath = (this.compileCondition(head[1], strMap)({}, this.tables, {}) || '$');
+              const jsonVal = this._compileCondition(head[0], strMap)({}, this.tables, {});
+              const rowPath = (this._compileCondition(head[1], strMap)({}, this.tables, {}) || '$');
               let doc;
               try { doc = jsonVal == null ? null : (typeof jsonVal === 'string' ? JSON.parse(jsonVal) : jsonVal); }
               catch (e) { throw new Error("JSON_TABLE: the first argument is not valid JSON."); }
@@ -7185,7 +8298,7 @@ const __lumina = (() => {
           if (fromAt !== -1) {
               throw new Error("Set-returning functions in the SELECT list are only supported without a FROM clause. Use `FROM UNNEST(...) AS t(v)` instead.");
           }
-          const items = this.splitSelectClause(head.replace(/^\s*select\s+/i, ''));
+          const items = this._splitSelectClause(head.replace(/^\s*select\s+/i, ''));
           if (items.length !== 1) {
               throw new Error("A set-returning function in the SELECT list must be the only select item. Use `FROM UNNEST(...) AS t(v)` instead.");
           }
@@ -7275,7 +8388,7 @@ const __lumina = (() => {
           };
           const rowPred = (text) => {
               if (!text) return null;
-              const fn = this.compileCondition(unqualify(text).replace(/\bprior\s+/gi, ''), strMap);
+              const fn = this._compileCondition(unqualify(text).replace(/\bprior\s+/gi, ''), strMap);
               const dummyCols = {};
               cols.forEach(c => dummyCols[c] = true);
               return (row) => {
@@ -7301,7 +8414,7 @@ const __lumina = (() => {
           });
 
           // 兄弟の並び順（ORDER SIBLINGS BY col [ASC|DESC], ...）
-          const sibKeys = siblingsBy ? this.splitSelectClause(siblingsBy).map(x => {
+          const sibKeys = siblingsBy ? this._splitSelectClause(siblingsBy).map(x => {
               const d = x.trim().match(/^([a-zA-Z_][a-zA-Z0-9_.]*)(?:\s+(asc|desc))?$/i);
               if (!d) throw new Error("ORDER SIBLINGS BY accepts plain column names only.");
               return { col: d[1].replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase(), desc: /^desc$/i.test(d[2] || '') };
@@ -7329,7 +8442,7 @@ const __lumina = (() => {
           });
           const pathSpecs = [];
           selectClause.replace(/\bsys_connect_by_path\s*\(([^()]*)\)/gi, (mm, args) => {
-              const a = this.splitSelectClause(args).map(x => x.trim());
+              const a = this._splitSelectClause(args).map(x => x.trim());
               pathSpecs.push({ text: mm, col: (a[0] || '').replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase(), sep: a[1] || "'/'" });
               return mm;
           });
@@ -7439,7 +8552,7 @@ const __lumina = (() => {
           return out;
       },
 
-      expandTableFunctions(sql, strMap) {
+      _expandTableFunctions(sql, strMap) {
           // システムバージョン管理表（時制テーブル）は未実装。FROM 句の構文エラーとして
           // 出るより「対応していない」と言われたほうが判るので明示的に弾く
           if (/\bfor\s+system_time\b/i.test(sql)) {
@@ -7448,7 +8561,7 @@ const __lumina = (() => {
           sql = this._expandRownum(sql);
           sql = this._expandConnectBy(sql, strMap);
           sql = this._expandSelectListSRF(sql, strMap);
-          sql = this.expandValuesTables(sql, strMap);
+          sql = this._expandValuesTables(sql, strMap);
           sql = this._expandJsonTable(sql, strMap);
           sql = this._expandTableSample(sql, strMap);
           sql = this._expandSplitFunctions(sql, strMap);
@@ -7462,9 +8575,9 @@ const __lumina = (() => {
               const cols = colList ? colList.split(',').map(c => c.trim().toLowerCase()) : null;
               const col = (cols && cols[0]) ? cols[0] : 'value';
               const ordCol = (cols && cols[1]) ? cols[1] : 'ordinality';
-              const argTexts = this.splitSelectClause(args).map(a => a.trim());
+              const argTexts = this._splitSelectClause(args).map(a => a.trim());
               if (argTexts.length < 2 || argTexts.length > 3) throw new Error("GENERATE_SERIES requires 2 or 3 arguments (start, stop [, step]).");
-              const vals = argTexts.map(a => this.compileCondition(a, strMap)({}, this.tables, {}));
+              const vals = argTexts.map(a => this._compileCondition(a, strMap)({}, this.tables, {}));
               const GUARD = 1000000;
               const rows = [];
               const isTimeSeries = argTexts.length === 3 && /\bINTERVAL\b/i.test(argTexts[2]);
@@ -7524,7 +8637,7 @@ const __lumina = (() => {
           if (!/\b(string_split|unnest)\s*\(/i.test(sql)) return sql;
           const re = /\b(FROM|JOIN)\s+(STRING_SPLIT|UNNEST)\s*\(((?:[^()]|\([^()]*\))*)\)(?:\s+WITH\s+ORDINALITY)?(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)(?:\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)(?:\s*,\s*([a-zA-Z_][a-zA-Z0-9_]*))?\s*\))?)?/gi;
           return sql.replace(re, (m, kw, fn, args, aliasName, colName, ordName) => {
-              const parts = this.splitSelectClause(args).map(a => this.compileCondition(a.trim(), strMap)({}, this.tables, {}));
+              const parts = this._splitSelectClause(args).map(a => this._compileCondition(a.trim(), strMap)({}, this.tables, {}));
               const col = colName ? colName.toLowerCase() : 'value';
               let rows;
               if (fn.toUpperCase() === 'STRING_SPLIT') {
@@ -7557,9 +8670,9 @@ const __lumina = (() => {
       },
 
       // PIVOT / UNPIVOT / CROSS APPLY / OUTER APPLY / LATERAL を一時テーブルへ実体化して
-      // FROM 句のテーブル名に置換する（expandSubqueries より前・expandViews より後に呼ぶ）。
+      // FROM 句のテーブル名に置換する（_expandSubqueries より前・_expandViews より後に呼ぶ）。
       // いずれも「等価な通常クエリへ書き換えて実行し、その結果を実体化する」方式。
-      expandRelationalOps(sql, strMap) {
+      _expandRelationalOps(sql, strMap) {
           if (!/\b(pivot|unpivot|apply|lateral)\b/i.test(sql)) return sql;
           let out = sql;
           for (let guard = 0; guard < 20; guard++) {
@@ -7698,7 +8811,7 @@ const __lumina = (() => {
           if (!forSplit) throw new Error(`Syntax Error in ${isUnpivot ? 'UNPIVOT' : 'PIVOT'}. Use ( <spec> FOR <column> IN (...) ).`);
           const head = forSplit[1].trim();
           const forCol = forSplit[2].toLowerCase();
-          const inItems = this.splitSelectClause(forSplit[3]).map(s => s.trim()).filter(Boolean);
+          const inItems = this._splitSelectClause(forSplit[3]).map(s => s.trim()).filter(Boolean);
           if (inItems.length === 0) throw new Error("PIVOT/UNPIVOT requires at least one item in the IN list.");
 
           const tmpName = '__tmp_pivot_' + (this._tmpCounter = (this._tmpCounter || 0) + 1);
@@ -7749,7 +8862,14 @@ const __lumina = (() => {
                       outName = String(lit).replace(/^['"]|['"]$/g, '').toLowerCase();
                   }
                   names.push(outName);
-                  sels.push(`${aggFn}(CASE WHEN ${forCol} = ${valTxt} THEN ${aggArg} END) AS __pv_${i}`);
+                  // 交差セルに該当行が無いとき、集約の答えは NULL になる（標準どおり）。
+                  // ただし PIVOT の表としては 0 で埋まっていたほうが読める（集計表なので、
+                  // 「その四半期の売上は無かった」は 0 が自然）。ここだけ COALESCE で埋める。
+                  // 埋めるのは足し合わせ系（SUM）だけにする——AVG や MIN の空セルを 0 と
+                  // 書くと「平均 0 円」「最小 0 円」という別の意味になってしまう
+                  const cell = `${aggFn}(CASE WHEN ${forCol} = ${valTxt} THEN ${aggArg} END)`;
+                  const filled = /^SUM$/i.test(aggFn) ? `COALESCE(${cell}, 0)` : cell;
+                  sels.push(`${filled} AS __pv_${i}`);
               });
               outCols = [...groupCols, ...names];
               const selectList = [...groupCols, ...sels].join(', ');
@@ -7888,8 +9008,19 @@ const __lumina = (() => {
               if (rres.data.length > 0 && !rightCols) {
                   rightCols = Object.keys(rres.data[0]);
                   rightMap = new Map();
-                  rightCols.forEach(c => rightMap.set(c,
-                      leftColSet.has(c.toLowerCase()) ? `${rightAlias || 'apply'}_${c}` : c));
+                  // 左と同じ名前の列は付け替える（そのままだと左の値を黙って上書きする）。
+                  // 付け方は結果セットの重複解決と揃える（`v` / `v_1`）。
+                  // ここだけ `x_v` という別の綴りを使っていたので、
+                  // 同じ「名前がぶつかった」状況に 2 通りの答えがあった
+                  const usedNames = new Set([...leftColSet]);
+                  rightCols.forEach(c => {
+                      const lc = c.toLowerCase();
+                      if (!usedNames.has(lc)) { usedNames.add(lc); rightMap.set(c, c); return; }
+                      let n = 1;
+                      while (usedNames.has(`${lc}_${n}`)) n++;
+                      usedNames.add(`${lc}_${n}`);
+                      rightMap.set(c, `${c}_${n}`);
+                  });
               }
               if (rres.data.length === 0) {
                   if (kind === 'OUTER') outRows.push({ ...lrow, __apply_null: 1 });
@@ -7971,7 +9102,7 @@ const __lumina = (() => {
               return `${kw} ${workName} ${cteName}${aliasPart || ''}`;
           });
           const runSeg = (segSql) => {
-              const expanded = this.expandSubqueries(this.expandRelationalOps(this.expandTableFunctions(this.expandViews(this.expandInfoSchema(segSql), strMap), strMap), strMap), strMap);
+              const expanded = this._expandSubqueries(this._expandRelationalOps(this._expandTableFunctions(this._expandViews(this._expandInfoSchema(segSql), strMap), strMap), strMap), strMap);
               const r = this.executeQuery(expanded, true, strMap);
               if (r.error) throw new Error(`Recursive CTE '${cteName}': ${r.error}`);
               return r.data;
@@ -8186,7 +9317,7 @@ const __lumina = (() => {
                   // 自己参照あり → 再帰CTE（サブクエリ展開は各セグメントの実行時に行う）
                   this._materializeRecursiveCTE(name, body, tmpName, strMap, colNames, searchSpec, cycleSpec);
               } else {
-                  body = this.expandSubqueries(this.expandRelationalOps(this.expandTableFunctions(this.expandViews(this.expandInfoSchema(body), strMap), strMap), strMap), strMap);
+                  body = this._expandSubqueries(this._expandRelationalOps(this._expandTableFunctions(this._expandViews(this._expandInfoSchema(body), strMap), strMap), strMap), strMap);
                   const res = this.executeQuery(body, true, strMap);
                   if (res.error) throw new Error(`CTE '${name}': ${res.error}`);
                   // 0 件の CTE でも列は残す（`WITH e AS (SELECT v ... WHERE 偽) SELECT SUM(v) FROM e`）
@@ -8203,8 +9334,20 @@ const __lumina = (() => {
           return replaceRefs(rest);
       },
 
+      // 展開したビューの後ろに別名が書かれているか。
+      // 書かれていなければビュー名をそのまま別名にする（`vw.id` と書けるように）
+      _hasExplicitAlias(rest) {
+          const s = String(rest || '').replace(/^\s+/, '');
+          if (s === '') return false;
+          if (/^(?:as\s+)/i.test(s)) return true;
+          const m = /^([a-zA-Z_][a-zA-Z0-9_]*)/.exec(s);
+          if (!m) return false;
+          // 別名の位置に来られる語ではないキーワードなら「別名なし」
+          return !/^(on|using|where|group|order|having|limit|offset|join|inner|left|right|full|cross|natural|union|intersect|except|minus|window|fetch|for|into|set|values|returning|and|or|not)$/i.test(m[1]);
+      },
+
       // FROM / JOIN に現れるビュー名をサブクエリへインライン展開する
-      expandViews(sql, strMap) {
+      _expandViews(sql, strMap) {
           if (Object.keys(this.views).length === 0) return sql;
           let guard = 0;
           let changed = true;
@@ -8216,8 +9359,25 @@ const __lumina = (() => {
                   // DELETE の対象テーブルにビューは指定不可（展開せずテーブル未存在エラーに委ねる）
                   if (/^\s*delete\s*$/i.test(sql.slice(0, offset))) return m;
                   changed = true;
-                  return `${kw} (${this._maskStrings(viewSql, strMap)})`;
+                  // 展開すると名前が消えるので、別名が書かれていなければビュー名を当てる。
+                  //
+                  // これが無かったため `SELECT vw.id FROM vw` も `JOIN vw ON vw.id = t.id` も
+                  // `Column 'vw.id' not found` で落ちていた（`FROM vw a` と別名を付けた
+                  // ときだけ通る、という一貫しない状態だった）。ビューを結合するときは
+                  // 名前で修飾するのがふつうなので、実質「ビューは結合できない」に近かった
+                  const rest = sql.slice(offset + m.length);
+                  const alias = this._hasExplicitAlias(rest) ? '' : ` ${name}`;
+                  return `${kw} (${this._maskStrings(viewSql, strMap)})${alias}`;
               });
+          }
+          // 上限まで回っても展開しきれない＝ビューが互いを参照している。
+          // 黙って止めると `Table 'c2' not found. Did you mean 'c2'?` という
+          // 意味の通らない案内になるので、原因を名指しする
+          if (changed) {
+              const stuck = (sql.match(/\b(?:FROM|JOIN)\s+([a-zA-Z0-9_]+)/gi) || [])
+                  .map(s => s.replace(/^\S+\s+/, '').toLowerCase())
+                  .filter(n => this.views[n]);
+              throw new Error(`View expansion did not terminate${stuck.length ? ` (involving ${[...new Set(stuck)].join(', ')})` : ''}: the views reference each other in a cycle.`);
           }
           return sql;
       },
@@ -8393,7 +9553,7 @@ const __lumina = (() => {
 
           if (orderByStr && combined.length > 0) {
               // 括弧内カンマ（関数呼び出し等）を保護して分割する
-              const orderCols = this.splitSelectClause(orderByStr).map(s => {
+              const orderCols = this._splitSelectClause(orderByStr).map(s => {
                   let e = s.trim();
                   // NULLS FIRST / LAST（SELECT 本体の ORDER BY と同じ扱い）
                   let nulls = null;
@@ -8626,7 +9786,7 @@ const __lumina = (() => {
           // EVERY は BOOL_AND の別名（SQL標準 / PostgreSQL）
           if (func === 'EVERY') func = 'BOOL_AND';
           // FILTER (WHERE cond): 集計対象をこの条件が真の行に限定する（SQL標準）
-          const filterFunc = filterExpr ? this.compileCondition(filterExpr, strMap) : null;
+          const filterFunc = filterExpr ? this._compileCondition(filterExpr, strMap) : null;
           // GROUPING(col): ROLLUP の小計行で 1、通常行で 0 を返す。引数は GROUP BY 項目との
           // テキスト照合に使うため、コンパイルせず原文のまま保持する
           if (func === 'GROUPING') {
@@ -8634,7 +9794,7 @@ const __lumina = (() => {
           }
           // GROUPING_ID(a, b, ...): 各引数の GROUPING() をビットに詰めた整数（左端が最上位ビット）
           if (func === 'GROUPING_ID') {
-              const exprs = this.splitSelectClause(argExpr).map(x => x.trim()).filter(x => x !== '');
+              const exprs = this._splitSelectClause(argExpr).map(x => x.trim()).filter(x => x !== '');
               if (exprs.length === 0) throw new Error("GROUPING_ID requires at least one grouping expression.");
               if (exprs.length > 30) throw new Error("GROUPING_ID supports up to 30 grouping expressions.");
               return { type: 'agg', func, argFunc: null, groupingExprs: exprs, alias };
@@ -8669,12 +9829,12 @@ const __lumina = (() => {
                   // 'ORDER BY' の語間は空白でも改行でもよいので、実際の長さで切る
                   const ordText = argExpr.slice(obAt + this._keywordLenAt(argExpr, obAt, 'order by')).trim();
                   argExpr = argExpr.slice(0, obAt).trim();
-                  orderSpecs = this.splitSelectClause(ordText).map(s => {
+                  orderSpecs = this._splitSelectClause(ordText).map(s => {
                       let e = s.trim();
                       let desc = false;
                       const dm = e.match(/\s+(asc|desc)$/i);
                       if (dm) { desc = dm[1].toLowerCase() === 'desc'; e = e.slice(0, dm.index).trim(); }
-                      return { fn: this.compileCondition(e, strMap), desc };
+                      return { fn: this._compileCondition(e, strMap), desc };
                   });
               }
           }
@@ -8682,50 +9842,50 @@ const __lumina = (() => {
           if (argExpr && argExpr !== '*') {
               if (func === 'LISTAGG') {
                   // Oracle LISTAGG(expr [, 'sep']): GROUP_CONCAT の別名（WITHIN GROUP は非対応、既定はカンマ）
-                  const pp = this.splitSelectClause(argExpr);
+                  const pp = this._splitSelectClause(argExpr);
                   if (pp.length < 1 || pp.length > 2) throw new Error("LISTAGG requires 1 or 2 arguments (expr [, separator]).");
-                  argFunc = this.compileCondition(pp[0], strMap);
+                  argFunc = this._compileCondition(pp[0], strMap);
                   if (pp.length === 2) {
                       const sepTok = pp[1].trim().match(/^__STR_(\d+)__$/);
                       separator = sepTok
                           ? this._unquoteLiteral(strMap[Number(sepTok[1])])
-                          : String(this.compileCondition(pp[1], strMap)({}, {}, {}));
+                          : String(this._compileCondition(pp[1], strMap)({}, {}, {}));
                   }
                   func = 'GROUP_CONCAT';
               } else if (func === 'GROUP_CONCAT') {
                   // GROUP_CONCAT(expr [, 'sep']): SQLite 形の第2引数も区切り文字として受ける
                   // （MySQL の SEPARATOR 構文は上で切り出し済み）。素通しすると
                   // 「a, '|'」がカンマ式として評価され、区切り文字そのものが連結されてしまう
-                  const pp = this.splitSelectClause(argExpr);
+                  const pp = this._splitSelectClause(argExpr);
                   if (pp.length > 2) throw new Error("GROUP_CONCAT takes 1 or 2 arguments (expr [, separator]).");
-                  argFunc = this.compileCondition(pp[0], strMap);
+                  argFunc = this._compileCondition(pp[0], strMap);
                   if (pp.length === 2) {
                       const sepTok = pp[1].trim().match(/^__STR_(\d+)__$/);
                       separator = sepTok
                           ? this._unquoteLiteral(strMap[Number(sepTok[1])])
-                          : String(this.compileCondition(pp[1], strMap)({}, {}, {}));
+                          : String(this._compileCondition(pp[1], strMap)({}, {}, {}));
                   }
               } else if (func === 'STRING_AGG') {
                   // STRING_AGG(expr, 'sep'): 区切り文字を第2引数で受ける GROUP_CONCAT の別名
-                  const pp = this.splitSelectClause(argExpr);
+                  const pp = this._splitSelectClause(argExpr);
                   if (pp.length !== 2) throw new Error("STRING_AGG requires exactly 2 arguments (expr, separator).");
-                  argFunc = this.compileCondition(pp[0], strMap);
+                  argFunc = this._compileCondition(pp[0], strMap);
                   const sepTok = pp[1].trim().match(/^__STR_(\d+)__$/);
                   separator = sepTok
                       ? this._unquoteLiteral(strMap[Number(sepTok[1])])
-                      : String(this.compileCondition(pp[1], strMap)({}, {}, {}));
+                      : String(this._compileCondition(pp[1], strMap)({}, {}, {}));
                   func = 'GROUP_CONCAT';
               } else if (func === 'JSON_OBJECTAGG' || func === 'MIN_BY' || func === 'MAX_BY' || func === 'PERCENTILE_CONT' || func === 'PERCENTILE_DISC'
                          || func === 'CORR' || func === 'COVAR_POP' || func === 'COVAR_SAMP' || func.indexOf('REGR_') === 0) {
                   // 2引数集計: JSON_OBJECTAGG(key, value) / MIN_BY・MAX_BY(戻り値, 比較キー) /
                   //            PERCENTILE_CONT・DISC(値, 分位 0〜1) / CORR・COVAR_*(x, y)
-                  const pp = this.splitSelectClause(argExpr);
+                  const pp = this._splitSelectClause(argExpr);
                   if (pp.length !== 2) throw new Error(`${func} requires exactly 2 arguments.`);
-                  argFunc = this.compileCondition(pp[0], strMap);
-                  argFunc2 = this.compileCondition(pp[1], strMap);
+                  argFunc = this._compileCondition(pp[0], strMap);
+                  argFunc2 = this._compileCondition(pp[1], strMap);
               } else if (func === 'COUNT' && isDistinctAgg) {
                   // COUNT(DISTINCT a, b): 複数列の組で重複判定
-                  argFuncs = this.splitSelectClause(argExpr).map(p => this.compileCondition(p, strMap));
+                  argFuncs = this._splitSelectClause(argExpr).map(p => this._compileCondition(p, strMap));
                   argFunc = argFuncs[0];
               } else {
                   // 1 引数しか取らない集計に余分な引数を渡したら止める。
@@ -8733,12 +9893,12 @@ const __lumina = (() => {
                   // COUNT は DISTINCT 付きのときだけ複数列を取れる。DISTINCT 無しの
                   // COUNT(a, b) は余分な引数が黙って捨てられていた
                   if (LUMINA_ONE_ARG_AGGS.has(func) || func === 'COUNT') {
-                      const pp = this.splitSelectClause(argExpr);
+                      const pp = this._splitSelectClause(argExpr);
                       if (pp.length > 1) {
                           throw new Error(`${func} takes exactly 1 argument but ${pp.length} were given.`);
                       }
                   }
-                  argFunc = this.compileCondition(argExpr, strMap);
+                  argFunc = this._compileCondition(argExpr, strMap);
               }
           }
           return { type: 'agg', func, argFunc, argFunc2, argFuncs, distinct: isDistinctAgg, separator, orderSpecs, alias, filterFunc, keep: keepSpec || null };
@@ -8939,10 +10099,10 @@ const __lumina = (() => {
           };
 
           specs.forEach(w => {
-            const argFn = w.argExpr ? this.compileCondition(w.argExpr, strMap) : null;
-            const defFn = w.argDefaultExpr ? this.compileCondition(w.argDefaultExpr, strMap) : null;
-            const partFns = w.partExprs.map(e => this.compileCondition(e, strMap));
-            const ordFns = w.orderSpecs.map(o => ({ fn: this.compileCondition(o.expr, strMap), desc: o.desc }));
+            const argFn = w.argExpr ? this._compileCondition(w.argExpr, strMap) : null;
+            const defFn = w.argDefaultExpr ? this._compileCondition(w.argDefaultExpr, strMap) : null;
+            const partFns = w.partExprs.map(e => this._compileCondition(e, strMap));
+            const ordFns = w.orderSpecs.map(o => ({ fn: this._compileCondition(o.expr, strMap), desc: o.desc }));
 
             // パーティションへ分ける（行の元順序は保つ）
             const parts = new Map();
@@ -9115,7 +10275,7 @@ const __lumina = (() => {
                       const isDesc = !!(dm && dm[1].toLowerCase() === 'desc');
                       const ordExpr = (dm ? ord.slice(0, dm.index) : ord).trim();
                       if (F === 'LISTAGG') {
-                          const parts = this.splitSelectClause(args);
+                          const parts = this._splitSelectClause(args);
                           const expr = (parts[0] || '').trim();
                           const sep = parts.length > 1 ? parts[1].trim() : null;
                           return `GROUP_CONCAT(${expr} ORDER BY ${ordExpr}${isDesc ? ' DESC' : ''}${sep ? ' SEPARATOR ' + sep : ''})`;
@@ -9226,7 +10386,7 @@ const __lumina = (() => {
 
           // EXTRACT(unit FROM expr) / TRIM(... FROM s) / SUBSTRING(s FROM n) の FROM が
           // FROM 句と誤認されるため、カンマ形式へ正規化する
-          // （compileCondition は FROM / カンマの両形式を受理する）
+          // （_compileCondition は FROM / カンマの両形式を受理する）
           tempSql = tempSql.replace(/\bEXTRACT\s*\(\s*(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND|EPOCH|DOW|DOY)\s+FROM\b/gi, 'EXTRACT($1,');
           tempSql = tempSql.replace(/\b(TRIM|SUBSTRING)\s*\(((?:[^()]|\([^()]*\))*?)\s+FROM\s+/gi, (m, fn, pre) => `${fn}(${pre}, `);
           // OVERLAY(s PLACING r FROM n [FOR len]) の FROM/FOR が FROM 句と誤認されるためカンマ形式へ正規化
@@ -9253,6 +10413,14 @@ const __lumina = (() => {
                   limitVal = limitCommaMatch[2];
                   tempSql = tempSql.replace(limitCommaMatch[0], '');
               } else {
+                  // 負の LIMIT は受け付けない（MySQL / PostgreSQL と同じ。SQLite だけが
+                  // 「上限なし」と読む）。ただし従来は数値として認識すらしていなかったので、
+                  // `Syntax error in FROM clause near '-1'` という無関係なエラーが出ていた。
+                  // 弾くのは同じでも、何が悪いかは名指しする
+                  const negLimit = tempSql.match(/\s+limit\s+(-\d+(?:\.\d+)?)/i);
+                  if (negLimit) {
+                      throw new Error(`LIMIT must not be negative (got ${negLimit[1]}). Use LIMIT ALL, or omit LIMIT, to return every row.`);
+                  }
                   const limitMatch = tempSql.match(/\s+limit\s+(\d+(?:\.\d+)?|all)/i);
                   if(limitMatch) { limitVal = limitMatch[1]; tempSql = tempSql.replace(limitMatch[0], ''); }
               }
@@ -9346,7 +10514,7 @@ const __lumina = (() => {
                   const open = dm[0].length - 1;
                   const close = this._scanBalanced(tempSql, open);
                   if (close === -1) throw new Error("Syntax Error in DISTINCT ON: unbalanced parentheses.");
-                  distinctOn = this.splitSelectClause(tempSql.slice(open + 1, close)).map(x => x.trim()).filter(x => x !== '');
+                  distinctOn = this._splitSelectClause(tempSql.slice(open + 1, close)).map(x => x.trim()).filter(x => x !== '');
                   if (distinctOn.length === 0) throw new Error("DISTINCT ON requires at least one expression.");
                   tempSql = dm[1] + tempSql.slice(close + 1).replace(/^\s*/, '');
               }
@@ -9419,7 +10587,7 @@ const __lumina = (() => {
               // （FILTER (WHERE ...) や IGNORE NULLS の修飾を含んだ形も単独項目とみなす）
               const SOLE_WINDOW = /^[A-Za-z_][A-Za-z0-9_]*\s*\((?:[^()]|\([^()]*\))*\)(?:\s+FILTER\s*\(\s*WHERE\s+(?:[^()]|\([^()]*\))*\))?(?:\s+(?:IGNORE|RESPECT)\s+NULLS)?\s*__OVER_\d+__$/i;
               const AGGCALL = new RegExp('\\b(?:' + LUMINA_AGG_NAMES + ')\\s*\\(', 'i');
-              const items = this.splitSelectClause(selectClause);
+              const items = this._splitSelectClause(selectClause);
               let wi = 0;
               const extra = [];
               const rebuilt = items.map(raw => {
@@ -9476,7 +10644,7 @@ const __lumina = (() => {
               if (suffix !== '' && !/^(asc|desc)?(\s+nulls\s+(first|last))?$/i.test(suffix)) {
                   throw new Error(`Syntax error near 'ORDER BY ALL ${suffix}'. Only ASC / DESC / NULLS FIRST / NULLS LAST may follow ALL.`);
               }
-              const n = this.splitSelectClause(selectClause).filter(p => p.trim() !== '').length;
+              const n = this._splitSelectClause(selectClause).filter(p => p.trim() !== '').length;
               if (selectClause.trim() === '*' || /(^|,)\s*[a-zA-Z0-9_]*\s*\*\s*(,|$)/.test(selectClause)) {
                   throw new Error("ORDER BY ALL requires an explicit select list (not '*').");
               }
@@ -9495,7 +10663,7 @@ const __lumina = (() => {
       // GROUP BY ALL / ORDER BY ALL の展開元: SELECT 句から非集計・非ウィンドウの項目を集める
       _groupByAllItems(selectClause) {
           const aggRe = new RegExp('\\b(?:' + LUMINA_AGG_NAMES + ')\\s*\\(', 'i');
-          const items = this.splitSelectClause(selectClause).map(p => {
+          const items = this._splitSelectClause(selectClause).map(p => {
               const am = p.match(/^([\s\S]+?)\s+AS\s+[a-zA-Z0-9_]+$/i);
               return (am ? am[1] : p).trim();
           }).filter(e => e !== '' && e !== '*' && !aggRe.test(e) && !/\bOVER\s*\(/i.test(e));
@@ -9504,7 +10672,73 @@ const __lumina = (() => {
       },
 
       _optimizeSelect(parsed, isExplain, strMap) {
-          const { fromTable, baseAlias, joins, whereStr, groupByStr, havingStr, orderByStr, limitVal } = parsed;
+          let { fromTable, baseAlias, joins, whereStr, groupByStr, havingStr, orderByStr, limitVal } = parsed;
+
+          // ------------------------------------------------------------------
+          // INNER JOIN の ON に混ざった「その表を参照しない条件」を WHERE へ移す。
+          //
+          //   SELECT COUNT(*) FROM t a JOIN t b ON a.g = b.g AND a.id < 200
+          //
+          // これが 20 万行で 8,550ms かかっていた。同じ意味を WHERE で書けば 37ms
+          // なので、書き方だけで 230 倍違っていた。EXPLAIN も
+          // 「probe with a.g = b.g, then verify a.id < 200」と、
+          // 結合してから 20 万行を検算していることを白状していた。
+          // 押し下げ（_splitPushdownWhere）も索引選択も WHERE しか見ないので、
+          // ON に書いた人だけが両方の恩恵から外れる形になっていた。
+          //
+          // INNER JOIN の ON と WHERE は同じ意味なので、ここで一度 WHERE へ寄せる。
+          // **索引を選ぶより前**にやること。後ろでやると全走査してから絞る形にしか
+          // ならず、40ms で済むものが 177ms のままになる。
+          //
+          // 移してよい条件:
+          //   ・その結合が INNER であること。LEFT の ON は「行を消す」のではなく
+          //     「一致させない」なので、WHERE へ移すと保存されるはずの左行が消える
+          //   ・問い合わせ全体に RIGHT / FULL が無いこと。未マッチ行が NULL 補完で
+          //     残る形では、消す順番で結果が変わる
+          //   ・USING / NATURAL ではないこと（ON はこの後で合成されるので、まだ無い）
+          //   ・深さ 0 に OR が無いこと（_splitTopLevelAnd が [] を返す）
+          // ------------------------------------------------------------------
+          if (joins.length > 0 && !joins.some(j => j.type === 'RIGHT' || j.type === 'FULL')) {
+              // parsed をそのまま書き換えない（呼び出し側が同じ木を見ている）
+              joins = joins.map(j => ({ ...j }));
+              const movedFromOn = [];
+              for (const join of joins) {
+                  if (join.type !== 'INNER' || join.usingCols || join.natural || !join.onCond) continue;
+                  const conj = this._splitTopLevelAnd(join.onCond);
+                  if (conj.length < 2) continue;
+                  const own = new Set([String(join.alias || '').toLowerCase(), String(join.table || '').toLowerCase()]);
+                  const ownTbl = this.tables[join.table];
+                  const keep = [], moved = [];
+                  for (const c of conj) {
+                      // 相関サブクエリのトークンは外側の行に依存するので動かさない
+                      if (/__CORR(?:EX|SC|IN)_\d+__/.test(c)) { keep.push(c); continue; }
+                      let touchesOwn = false, mm;
+                      const qre = /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\./g;
+                      while ((mm = qre.exec(c))) { if (own.has(mm[1].toLowerCase())) { touchesOwn = true; break; } }
+                      if (!touchesOwn && ownTbl && ownTbl.cols) {
+                          // 修飾なしの列名がこの表のものなら、やはりこの表を参照している
+                          const ure = /(^|[^a-zA-Z0-9_.])([a-zA-Z_][a-zA-Z0-9_]*)\b(\s*\()?/g;
+                          while ((mm = ure.exec(c))) {
+                              if (mm[3]) continue;                      // 関数呼び出し
+                              const nm = mm[2].toLowerCase();
+                              if (nm.startsWith('__')) continue;        // 内部トークン
+                              if (ownTbl.cols[nm]) { touchesOwn = true; break; }
+                          }
+                      }
+                      if (touchesOwn) keep.push(c); else moved.push(c);
+                  }
+                  // 全部が移ると ON が空になる。等値が 1 つも無い ON なので、
+                  // 直積 + WHERE と同じ意味になる（USING の共通列ゼロと同じ扱い）
+                  if (moved.length > 0) {
+                      join.onCond = keep.length > 0 ? keep.join(' AND ') : '1 = 1';
+                      movedFromOn.push(...moved);
+                  }
+              }
+              if (movedFromOn.length > 0) {
+                  whereStr = whereStr ? `${whereStr} AND ${movedFromOn.join(' AND ')}` : movedFromOn.join(' AND ');
+              }
+          }
+
           // FROM 句なし SELECT 用の 1 行ダミーテーブル（クエリ終了時に __tmp_ 掃除で消える）
           if (fromTable === '__tmp_dual' && !this.tables['__tmp_dual']) {
               const dual = new Table(1);
@@ -9518,6 +10752,10 @@ const __lumina = (() => {
           const baseTbl = this.tables[fromTable];
           let isIndexScan = false;
           let indexScanCol = null;
+          // 索引が効いたかどうかは EXPLAIN を書き直さないと判らなかった。
+          // 「遅いのは索引が無いからか、それとも行が多いからか」は
+          // 結果を見た時点で知りたいことなので、実行した文の結果へ載せる
+          this._lastIndexUsed = null;
           let indexValStr = null;
           let indexValList = null;   // col IN (...) を索引で引くときの値リスト
           // 範囲検索を索引で引くときの両端: { lowV, lowInc, highV, highInc }
@@ -9555,7 +10793,7 @@ const __lumina = (() => {
                   if (inM) {
                       const inCol = inM[2].toLowerCase();
                       const inAlias = inM[1] ? inM[1].toLowerCase() : null;
-                      const items = this.splitSelectClause(inM[3]).map(x => x.trim()).filter(x => x !== '');
+                      const items = this._splitSelectClause(inM[3]).map(x => x.trim()).filter(x => x !== '');
                       const allLiteral = items.length > 0 && items.every(x =>
                           /^(?:__STR_\d+__|null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/i.test(x));
                       if (!collated(inCol) && (!inAlias || inAlias === baseAlias || inAlias === fromTable) && baseTbl.indices[inCol] && allLiteral) {
@@ -9744,7 +10982,28 @@ const __lumina = (() => {
           let explainPlan = [];
           // EXPLAIN の Details には内部トークンや内部表名が漏れていたので、
           // 文字列リテラルを書き戻し、一時表は由来の判る名前に言い換える
-          const exDet = (s) => this._restoreStrings(String(s), strMap);
+          // EXPLAIN の Details。長さに上限を置く。
+          //
+          // 非相関の IN サブクエリはリテラルの並びへ展開されるので、ここに
+          // 1,000 個の値がそのまま入っていた（1 セルに 6,000 文字）。
+          // 画面のグリッドでもレポートでも読めないうえ、計画を読む目的にも
+          // 何も足さない。頭だけ見せて、残りは件数で伝える
+          const EX_DETAIL_MAX = 240;
+          const exDet = (s) => {
+              const full = this._restoreStrings(String(s), strMap);
+              if (full.length <= EX_DETAIL_MAX) return full;
+              // 値の並びなら「先頭いくつ … ほか N 件」に畳む。
+              // 途中で切るだけだと括弧が閉じず、SQL として読めない形が残る
+              const listM = full.match(/^([\s\S]*?\()([^()]{200,})(\)[\s\S]*)$/);
+              if (listM) {
+                  const items = listM[2].split(',');
+                  if (items.length > 8) {
+                      const head = items.slice(0, 8).join(',').trim();
+                      return `${listM[1]}${head}, … ほか ${items.length - 8} 件${listM[3]}`;
+                  }
+              }
+              return full.slice(0, EX_DETAIL_MAX - 1) + '…';
+          };
           const exName = (t) => {
               const n = String(t);
               let m2 = n.match(/^__tmp_cte_(.+)$/);
@@ -9829,6 +11088,11 @@ const __lumina = (() => {
                   // NATURAL JOIN で共通列が無い場合は直積（MySQL互換）
                   join.onCond = cols.length === 0 ? '1 = 1'
                       : cols.map(c => `${findLeftAlias(c)}.${c} = ${join.alias}.${c}`).join(' AND ');
+                  // USING / NATURAL の結合列は「1 本」になるのが標準。
+                  // 右側の同名列を `*` の展開から外す。外していなかったので
+                  // `SELECT * FROM a JOIN b USING (id)` が id と id_1 を返し、
+                  // 「共通列で結ぶと列が 1 本になる」という USING の意味が失われていた
+                  join.usingHidden = new Set(cols.map(c => String(c).toLowerCase()));
               }
               priorOrder.push(join.alias);
 
@@ -10016,8 +11280,40 @@ const __lumina = (() => {
                   }
               }
               if (groupByStr) {
-                  // グループ数は判らないので「半分に減る」程度の目安に留める
-                  exPush('GROUP BY', `Group by ${groupByStr}`, Math.max(1, exRows / 2));
+                  // グループ数 = まとめる列の相異なり値の数。
+                  //
+                  // 従来は「半分に減る」という当てずっぽうだった。1,000 行を 10 群へ
+                  // まとめるクエリで 500 行と出るので、50 倍ずれた数字を読まされていた。
+                  // 索引があればそのキー数がそのまま相異なり数なので、まずそれを使う。
+                  // 無ければ先頭 1,000 行を見て相異なり数を数え、割合で伸ばす
+                  // （全走査しないのは、EXPLAIN が重くなっては本末転倒なため）。
+                  // 複数列なら積を取り、行数で頭打ちにする
+                  const exDistinct = (colTxt) => {
+                      const col = String(colTxt).trim().replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase();
+                      if (!baseTbl || !baseTbl.cols || !baseTbl.cols[col]) return null;
+                      const idx = baseTbl.indices[col];
+                      if (idx && idx.size > 0) return idx.size;
+                      const n = baseTbl.rowCount;
+                      if (n === 0) return 1;
+                      const look = Math.min(n, 1000);
+                      const seen = new Set();
+                      for (let i = 0; i < look; i++) seen.add(baseTbl.getValue(col, i));
+                      // 見た範囲の相異なり率を全体へ伸ばす（頭打ちは行数）
+                      return Math.min(n, Math.max(1, Math.round(seen.size * (n / look))));
+                  };
+                  let groups = null;
+                  const gCols = this._splitSelectClause(groupByStr).map(s => s.trim()).filter(Boolean);
+                  if (gCols.length > 0) {
+                      let acc = 1, ok = true;
+                      for (const c of gCols) {
+                          const d = exDistinct(c);
+                          if (d === null) { ok = false; break; }
+                          acc *= d;
+                      }
+                      if (ok) groups = Math.min(exRows, Math.max(1, Math.round(acc)));
+                  }
+                  // 数えられない形（式でまとめる等）は従来どおりの目安に落とす
+                  exPush('GROUP BY', `Group by ${groupByStr}`, groups !== null ? groups : Math.max(1, exRows / 2));
               } else if (parsed.selectClause && AGG_ANYWHERE.test(parsed.selectClause)) {
                   // GROUP BY の無い集計は必ず 1 行になる（従来この段は計画に出ていなかった）
                   exPush('AGGREGATE', 'Aggregate over the whole result (no GROUP BY)', 1);
@@ -10105,12 +11401,71 @@ const __lumina = (() => {
           return { pushed: push.join(' AND '), residual: keep.length > 0 ? keep.join(' AND ') : null };
       },
 
+      // ------------------------------------------------------------------
+      // 並べ替えの後に効く 3 つの変換。
+      //
+      // _executeSelectPlan は 2,192 行ある。全部を割るには内部の状態が絡み合い
+      // すぎているが、この 3 つは「行の配列と、その並び順の情報」しか見ていない
+      // ので、名前の付く単位として外に出せる。読む側は、末尾で何が起きるかを
+      // 本体を追わずに把握できる
+      // ------------------------------------------------------------------
+
+      // DISTINCT ON (expr, ...) — PostgreSQL。並べ替え後の順序で、各キーの最初の 1 行だけ残す
+      _applyDistinctOn(rows, distinctOn) {
+          if (!distinctOn || rows.length === 0) return rows;
+          const keyOf = (row, expr) => {
+              const nm = expr.replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase();
+              const k = Object.keys(row).find(x => x.toLowerCase() === nm);
+              if (k === undefined) throw new Error(`DISTINCT ON expression '${expr}' must appear in the SELECT list.`);
+              return row[k];
+          };
+          const seen = new Set();
+          return rows.filter(row => {
+              const sig = JSON.stringify(distinctOn.map(e => keyOf(row, e)));
+              if (seen.has(sig)) return false;
+              seen.add(sig);
+              return true;
+          });
+      },
+
+      // WITH TIES — 打ち切り位置の行と ORDER BY キーが等しい行を、その後ろに何行含めるか
+      _countTieExtra(rows, sortCols, limitVal, offsetVal) {
+          if (limitVal === null || rows.length === 0) return 0;
+          if (!sortCols || sortCols.length === 0) throw new Error("WITH TIES requires an ORDER BY clause.");
+          const off = offsetVal !== null ? Math.max(0, parseInt(offsetVal, 10)) : 0;
+          const lim = /%$/.test(String(limitVal))
+              ? Math.max(1, Math.ceil(rows.length * parseFloat(limitVal) / 100))
+              : parseInt(limitVal, 10);
+          const lastIdx = off + lim - 1;
+          if (lastIdx < 0 || lastIdx >= rows.length - 1) return 0;
+          const same = (a, b) => sortCols.every(oc => a[oc.col] === b[oc.col]);
+          let j = lastIdx + 1;
+          while (j < rows.length && same(rows[lastIdx], rows[j])) j++;
+          return j - (lastIdx + 1);
+      },
+
+      // 並べ替え・HAVING のために足した隠し列（__ob_ / __oba_ / __obv_ / __hv_）を出力から外す
+      _stripHiddenSortKeys(rows) {
+          if (rows.length === 0) return;
+          const hasHidden = Object.keys(rows[0]).some(k => /^__(ob|oba|obv|hv)_/.test(k));
+          if (!hasHidden) return;
+          rows.forEach(row => {
+              for (const k in row) if (/^__(ob|oba|obv|hv)_/.test(k)) delete row[k];
+          });
+      },
+
       _executeSelectPlan(plan, strMap) {
           if (plan.isExplain) {
               return { data: plan.explainPlan, affectedRows: plan.explainPlan.length };
           }
 
           const { parsed, isIndexScan, indexScanCol, indexValStr, indexValList, indexRange, ftRows, residualWhere, aliases, joinPlans } = plan;
+          // 別名 -> `*` の展開から外す列。
+          // USING / NATURAL で結んだ列は標準では 1 本になるので、右側を隠す
+          const usingHiddenByAlias = Object.create(null);
+          (joinPlans || []).forEach(j => {
+              if (j.usingHidden && j.usingHidden.size) usingHiddenByAlias[String(j.alias).toLowerCase()] = j.usingHidden;
+          });
           const { isDistinct, distinctOn, withTies, selectClause, fromTable, baseAlias, groupByStr, havingStr, qualifyStr, orderByStr, limitVal, offsetVal } = parsed;
 
           let rowPtrs = [];
@@ -10236,7 +11591,7 @@ const __lumina = (() => {
           const residualAfterJoin = split.residual;
           if (pushedWhere) {
               const baseAliases = { [baseAlias]: fromTable, [fromTable]: fromTable };
-              const pf = this.compileCondition(
+              const pf = this._compileCondition(
                   this._applyDateColumns(this._applyColumnCollations(pushedWhere, baseAliases), baseAliases), strMap);
               const tickP = this._mkTick();
               rowPtrs = rowPtrs.filter(ptr => { tickP(); return pf(ptr, this.tables, baseAliases); });
@@ -10257,10 +11612,12 @@ const __lumina = (() => {
                   // 完全に再現するのは難しいので、_joinKeysOf は寄せの候補を多めに
                   // 出しておき（取り落としが無い側に倒す）、拾った候補は ON 式そのもので
                   // 検算する。入れ子ループと同じ onFunc を使うので答えは一致する
-                  const onFunc = this.compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(join.onCond, aliases), aliases), aliases), strMap);
+                  const onFunc = this._compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(join.onCond, aliases), aliases), aliases), strMap);
                   const keySpecs = join.hashKeys;
                   const rightMap = new Map();
+                  const tickBC = this._mkTick();
                   for (let j = 0; j < jTbl.rowCount; j++) {
+                      tickBC();
                       const perCol = [];
                       let hasNull = false;
                       for (const k of keySpecs) {
@@ -10277,6 +11634,7 @@ const __lumina = (() => {
                   }
                   const tickH = this._mkTick();
                   rowPtrs.forEach(ptr => {
+                      tickH();
                       const perCol = [];
                       let hasNull = false;
                       for (const k of keySpecs) {
@@ -10316,11 +11674,20 @@ const __lumina = (() => {
                       }
                   });
               } else if (join.isHashJoin) {
+                  // ここだけ期限を見ていなかった。
+                  //
+                  // 入れ子ループと CROSS JOIN は上限どおり止まるのに、ハッシュ結合は
+                  // 走り出すと最後まで行く。実測: `SET statement_timeout = 500` を
+                  // 掛けたうえで 6 万行の自己結合が **23.1 秒**（4 万行で 1,991ms）。
+                  // 速くするために足した経路が、唯一止められない経路になっていた。
+                  // 組み立てと突き合わせの両方で刻む（片側だけでは 1 表が巨大な場合に効かない）
+                  const tickB = this._mkTick();
                   let rightMap = new Map();
                   if (jTbl.indices[join.rightColMatch]) {
                       rightMap = jTbl.indices[join.rightColMatch];
                   } else {
                       for(let j=0; j<jTbl.rowCount; j++) {
+                          tickB();
                           let v = jTbl.getValue(join.rightColMatch, j);
                           if(v !== null && v !== undefined) {
                               let arr = rightMap.get(v);
@@ -10330,13 +11697,18 @@ const __lumina = (() => {
                       }
                   }
 
+                  const tickHJ = this._mkTick();
                   rowPtrs.forEach(ptr => {
+                      tickHJ();
                       let leftActualTbl = aliases[join.leftAliasMatch];
                       let leftVal = this.tables[leftActualTbl].getValue(join.leftColMatch, ptr[join.leftAliasMatch]);
 
                       let matchedIndices = (leftVal !== null && leftVal !== undefined) ? rightMap.get(leftVal) : null;
                       if (matchedIndices) {
                           for(let j of matchedIndices) {
+                              // 出力が増える側でも刻む。同じ値が偏っている列で結ぶと
+                              // 1 行の左に対して右が数万件返り、ここだけで時間が溶ける
+                              tickHJ();
                               newPtrs.push({ ...ptr, [join.table]: j, [join.alias]: j });
                               if (matchedRight) matchedRight.add(j);
                           }
@@ -10345,7 +11717,7 @@ const __lumina = (() => {
                       }
                   });
               } else {
-                  let onFunc = this.compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(join.onCond, aliases), aliases), aliases), strMap);
+                  let onFunc = this._compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(join.onCond, aliases), aliases), aliases), strMap);
                   // 入れ子ループ結合は最も暴走しやすいので、内側ループで期限を見る
                   const tickJ = this._mkTick();
                   rowPtrs.forEach(ptr => {
@@ -10382,7 +11754,7 @@ const __lumina = (() => {
 
           // 押し下げた分は既に適用済みなので、残りだけを結合後に評価する
           if (residualAfterJoin) {
-              let whereFunc = this.compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(residualAfterJoin, aliases), aliases), aliases), strMap);
+              let whereFunc = this._compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(residualAfterJoin, aliases), aliases), aliases), strMap);
               const tickW = this._mkTick();
               rowPtrs = rowPtrs.filter(ptr => { tickW(); return whereFunc(ptr, this.tables, aliases); });
           }
@@ -10392,7 +11764,7 @@ const __lumina = (() => {
           //   SELECT a.id AS id FROM a JOIN b ... ORDER BY id
           // のように、結合先と同名の別名を付けただけで「曖昧」と言われていた
           const selOutNames = new Set();
-          const selExprsOnly = this.splitSelectClause(selectClause).map(p => {
+          const selExprsOnly = this._splitSelectClause(selectClause).map(p => {
               const item = p.trim();
               const am = item.match(/^([\s\S]+?)\s+AS\s+([a-zA-Z0-9_]+|__STR_\d+__)$/i);
               if (am) { selOutNames.add(am[2].toLowerCase()); return am[1]; }
@@ -10410,7 +11782,7 @@ const __lumina = (() => {
 
           this._assertNoAmbiguousColumns(selExprsOnly.join(', '), aliases);
           // SELECT 句の日付列にも目印を付ける（`hire + 30` を日数加算として畳むため）
-          let selectParts = this.splitSelectClause(this._applyDateColumns(selectClause, aliases));
+          let selectParts = this._splitSelectClause(this._applyDateColumns(selectClause, aliases));
           let windowFuncs = [];
 
           const compileSelectPart = (part, partIdx) => {
@@ -10460,13 +11832,13 @@ const __lumina = (() => {
               const starM = expr.match(/^\*\s*(EXCLUDE|REPLACE)\s*\(([\s\S]*)\)$/i);
               if (starM) {
                   const kind = starM[1].toUpperCase();
-                  const inner = this.splitSelectClause(starM[2]).map(x => x.trim()).filter(x => x !== '');
+                  const inner = this._splitSelectClause(starM[2]).map(x => x.trim()).filter(x => x !== '');
                   if (inner.length === 0) throw new Error(`SELECT * ${kind} requires at least one item.`);
                   if (kind === 'REPLACE') {
                       const repl = inner.map(it => {
                           const rm = it.match(/^([\s\S]+?)\s+AS\s+([a-zA-Z0-9_]+)$/i);
                           if (!rm) throw new Error("SELECT * REPLACE requires '<expression> AS column'.");
-                          return { col: rm[2].toLowerCase(), evalFunc: this.compileCondition(rm[1].trim(), strMap) };
+                          return { col: rm[2].toLowerCase(), evalFunc: this._compileCondition(rm[1].trim(), strMap) };
                       });
                       return { type: 'star', replace: repl };
                   }
@@ -10505,7 +11877,7 @@ const __lumina = (() => {
                   keepSpec = {
                       last: keepM[1].toUpperCase() === 'LAST',
                       desc: !!(dm && dm[1].toLowerCase() === 'desc'),
-                      fn: this.compileCondition(dm ? ordTxt.slice(0, dm.index).trim() : ordTxt, strMap)
+                      fn: this._compileCondition(dm ? ordTxt.slice(0, dm.index).trim() : ordTxt, strMap)
                   };
                   expr = expr.slice(0, keepM.index).trim();
               }
@@ -10565,7 +11937,7 @@ const __lumina = (() => {
                       throw new Error(`DISTINCT is not supported inside a window function (${funcName}(DISTINCT ...) OVER ()). Aggregate in a subquery first, then apply the window function.`);
                   }
                   // LAG(expr, offset) / LEAD(expr, offset) のようにカンマ区切り引数を許容
-                  let argParts = argStr ? this.splitSelectClause(argStr) : [];
+                  let argParts = argStr ? this._splitSelectClause(argStr) : [];
                   // 引数が要るウィンドウ関数の引数落ちを弾く。NTILE() は黙って
                   // 「全行が第1バケット」という誤りになり、NTH_VALUE(x) は NULL になっていた
                   const WIN_ARITY = { NTILE: [1, 1], NTH_VALUE: [2, 2], LAG: [1, 3], LEAD: [1, 3],
@@ -10583,14 +11955,14 @@ const __lumina = (() => {
                   // ここでコンパイルしてはいけない（`COUNT(*)` が JS の構文エラーになる）。
                   // 実体は _applyPostAggWindows が srcArg から作り直す
                   const argHasAgg = firstArg && new RegExp('\\b(?:' + LUMINA_AGG_NAMES + ')\\s*\\(', 'i').test(firstArg);
-                  let argFunc = (firstArg && !argHasAgg) ? this.compileCondition(firstArg, strMap) : null;
+                  let argFunc = (firstArg && !argHasAgg) ? this._compileCondition(firstArg, strMap) : null;
                   let argOffset = argParts.length > 1 ? parseInt(argParts[1], 10) : 1;
                   if (isNaN(argOffset)) argOffset = 1;
                   // LAG/LEAD の第3引数は「行が無かったときに返す既定値」。式として評価する
                   // （書かれていなければ NULL）。無視すると範囲外の行が黙って NULL になる
                   const argDefaultExpr = (funcName === 'LAG' || funcName === 'LEAD') && argParts.length > 2
                       ? argParts[2].trim() : null;
-                  const argDefaultFunc = argDefaultExpr ? this.compileCondition(argDefaultExpr, strMap) : null;
+                  const argDefaultFunc = argDefaultExpr ? this._compileCondition(argDefaultExpr, strMap) : null;
                   // PERCENTILE_CONT(e, p) / PERCENTILE_DISC(e, p) は WITHIN GROUP の正規化後の形。
                   // 第2引数が分位点なので、行オフセットではなくそちらとして読む
                   let percentileP = 0.5;
@@ -10599,7 +11971,7 @@ const __lumina = (() => {
                           if (argParts.length !== 2) {
                               throw new Error(`${funcName} OVER () requires WITHIN GROUP (ORDER BY expr) with a fraction argument.`);
                           }
-                          const pv = this.compileCondition(argParts[1].trim(), strMap)({}, this.tables, {});
+                          const pv = this._compileCondition(argParts[1].trim(), strMap)({}, this.tables, {});
                           percentileP = Number(pv);
                           if (!isFinite(percentileP) || percentileP < 0 || percentileP > 1) {
                               throw new Error(`${funcName} requires a fraction between 0 and 1.`);
@@ -10648,16 +12020,16 @@ const __lumina = (() => {
                   let partitionCols = [], orderCols = [];
                   // 分割は括弧内カンマを保護する（PARTITION BY CONCAT(a, b) 等）
                   if (pMatch) {
-                      partitionCols = this.splitSelectClause(pMatch[1]).map(s=>s.trim());
-                      if (pMatch[2]) orderCols = this.splitSelectClause(pMatch[2]).map(s=>s.trim());
+                      partitionCols = this._splitSelectClause(pMatch[1]).map(s=>s.trim());
+                      if (pMatch[2]) orderCols = this._splitSelectClause(pMatch[2]).map(s=>s.trim());
                   } else {
                       let oMatch = overStr.match(/ORDER\s+BY\s+([\s\S]+)$/i);
-                      if (oMatch) orderCols = this.splitSelectClause(oMatch[1]).map(s=>s.trim());
+                      if (oMatch) orderCols = this._splitSelectClause(oMatch[1]).map(s=>s.trim());
                   }
 
                   // PARTITION BY / ORDER BY にも集計呼び出しが来得るので、同じ理由で先送りする
                   const hasAggIn = (t) => new RegExp('\\b(?:' + LUMINA_AGG_NAMES + ')\\s*\\(', 'i').test(t);
-                  let pFuncs = partitionCols.map(c => hasAggIn(c) ? null : this.compileCondition(c, strMap));
+                  let pFuncs = partitionCols.map(c => hasAggIn(c) ? null : this._compileCondition(c, strMap));
                   // OVER (ORDER BY ...) の各項目は「式 [ASC|DESC] [NULLS FIRST|LAST]」。
                   // 空白で切って先頭語を式と見なしていたため、空白を含む式
                   // （CAST(x AS TEXT) / CASE ... END / a + b）が途中で切れて
@@ -10667,7 +12039,7 @@ const __lumina = (() => {
                           /^([\s\S]+?)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?$/i);
                       const body = (m ? m[1] : String(s)).trim();
                       const desc = !!(m && m[2] && m[2].toUpperCase() === 'DESC');
-                      return { eval: hasAggIn(body) ? null : this.compileCondition(body, strMap), desc };
+                      return { eval: hasAggIn(body) ? null : this._compileCondition(body, strMap), desc };
                   });
 
                   // RANGE / GROUPS はピア判定に ORDER BY を要する。数値オフセット指定は
@@ -10702,7 +12074,7 @@ const __lumina = (() => {
                       if (!['SUM', 'AVG', 'MIN', 'MAX', 'COUNT'].includes(funcName)) {
                           throw new Error(`FILTER (WHERE ...) is not supported for ${funcName}() OVER (). Use it with SUM / AVG / MIN / MAX / COUNT.`);
                       }
-                      const cond = this.compileCondition(wfFilterExpr, strMap);
+                      const cond = this._compileCondition(wfFilterExpr, strMap);
                       const inner = argFunc;
                       argFunc = (ptr, tabs, als) => (cond(ptr, tabs, als) ? (inner ? inner(ptr, tabs, als) : 1) : null);
                   }
@@ -10756,7 +12128,7 @@ const __lumina = (() => {
               if (AGG_ANYWHERE.test(expr)) {
                   return { type: 'aggexpr', alias, rawExpr: expr };
               }
-              let evalFunc = this.compileCondition(expr, strMap);
+              let evalFunc = this._compileCondition(expr, strMap);
               return { type: 'expr', evalFunc, alias, rawExpr: expr };
           };
           let compiledSelects = selectParts.map(compileSelectPart);
@@ -10788,7 +12160,7 @@ const __lumina = (() => {
                       outer = outer.split(`__WCALL_${i}__`).join(compiled.wfId);
                   });
                   sel.evalStr = outer;
-                  sel.evalFunc = this.compileCondition(outer, strMap);
+                  sel.evalFunc = this._compileCondition(outer, strMap);
               });
           }
 
@@ -10796,7 +12168,7 @@ const __lumina = (() => {
           // 集計後の行（__se_N を列として持つ）に対して評価する文字列として保持する
           compiledSelects.filter(s => s.type === 'aggexpr').forEach(sel => {
               sel.evalStr = this._rewriteAggCalls(sel.rawExpr, compiledSelects, strMap, '__se_');
-              sel.evalFunc = this.compileCondition(sel.evalStr, strMap);
+              sel.evalFunc = this._compileCondition(sel.evalStr, strMap);
           });
 
           // HAVING 句に直接書かれた集計呼び出し（HAVING COUNT(*) > 1 等）を
@@ -10879,7 +12251,7 @@ const __lumina = (() => {
           // ORDER BY の前処理: 括弧内カンマを保護して分割し、方向指定を切り出す
           let orderItems = null;
           if (orderByStr) {
-              orderItems = this.splitSelectClause(orderByStr).map(s => {
+              orderItems = this._splitSelectClause(orderByStr).map(s => {
                   let e = s.trim();
                   // NULLS FIRST / LAST（方向指定の後ろに書く: col DESC NULLS LAST）
                   let nulls = null;
@@ -11340,7 +12712,7 @@ const __lumina = (() => {
                       rollupMode = true;
                       groupByEff = cbM[1];
                       // CUBE: 全部分集合。項目数 n の 2^n 通り（全項目有効 → ... → 総計）
-                      const items = this.splitSelectClause(cbM[1]).map(s => s.trim());
+                      const items = this._splitSelectClause(cbM[1]).map(s => s.trim());
                       if (items.length > 12) throw new Error("CUBE supports up to 12 grouping items.");
                       groupingSetsSpec = [];
                       for (let mask = (1 << items.length) - 1; mask >= 0; mask--) {
@@ -11368,13 +12740,13 @@ const __lumina = (() => {
                           if (nest) {
                               const kind = nest[1].toUpperCase().replace(/\s+/g, ' ');
                               if (kind === 'GROUPING SETS') {
-                                  this.splitSelectClause(nest[2]).forEach(x => expandItem(x.trim(), out));
+                                  this._splitSelectClause(nest[2]).forEach(x => expandItem(x.trim(), out));
                                   return;
                               }
                               // ROLLUP(a, b) の要素は「(a,b) をひとかたまりに見なす」書き方も許す
-                              const cols = this.splitSelectClause(nest[2]).map(x => {
+                              const cols = this._splitSelectClause(nest[2]).map(x => {
                                   const g = x.trim().match(/^\(([\s\S]*)\)$/);
-                                  return (g ? this.splitSelectClause(g[1]) : [x]).map(y => y.trim()).filter(y => y !== '');
+                                  return (g ? this._splitSelectClause(g[1]) : [x]).map(y => y.trim()).filter(y => y !== '');
                               });
                               // ROLLUP() / CUBE() のように中身が空の形は無効（GROUPING SETS (()) とは別）
                               if (cols.length === 0 || cols.every(g => g.length === 0)) {
@@ -11401,14 +12773,14 @@ const __lumina = (() => {
                           if (inner) {
                               const body = inner[1].trim();
                               const act = new Set();
-                              if (body !== '') this.splitSelectClause(body).forEach(c => act.add(idxOf(c.trim())));
+                              if (body !== '') this._splitSelectClause(body).forEach(c => act.add(idxOf(c.trim())));
                               out.push(act);
                           } else {
                               // 括弧なしの単項目も 1 要素集合として受理する
                               out.push(new Set([idxOf(p)]));
                           }
                       };
-                      this.splitSelectClause(gsM[1]).forEach(part => expandItem(part.trim(), sets));
+                      this._splitSelectClause(gsM[1]).forEach(part => expandItem(part.trim(), sets));
                       if (sets.length === 0) throw new Error("GROUPING SETS requires at least one grouping item.");
                       if (allItems.length === 0) {
                           // GROUPING SETS (()) だけ = 空のグループ化キー。
@@ -11430,7 +12802,7 @@ const __lumina = (() => {
           if (groupByEff) {
               // GROUP BY は 序数 (GROUP BY 1) / SELECT 別名 / 式 を受け付ける。
               // 分割は括弧内カンマを保護する（GROUP BY CONCAT(a, b) 等）
-              groupItems = this.splitSelectClause(groupByEff).map(s => s.trim());
+              groupItems = this._splitSelectClause(groupByEff).map(s => s.trim());
               groupFuncs = groupItems.map(s => {
                   const g = s.trim();
                   if (/^\d+$/.test(g)) {
@@ -11453,7 +12825,7 @@ const __lumina = (() => {
                           if (byAlias) return byAlias.evalFunc;
                       }
                   }
-                  return this.compileCondition(g, strMap);
+                  return this._compileCondition(g, strMap);
               });
               // 照合順序付きの列でまとめる場合はキーを正規化する（'Apple' と 'APPLE' を同一視）。
               // 序数・SELECT 別名で指定された場合は元の式テキストまで辿って判定する
@@ -11483,7 +12855,7 @@ const __lumina = (() => {
 
           // HAVING の絞り込み本体。出力行（SELECT 別名・隠し集計列 __hv_ を含む）に対して評価する
           const applyHaving = (rows) => {
-              const hFunc = this.compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(havingStrEff, aliases), aliases), aliases), strMap);
+              const hFunc = this._compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(havingStrEff, aliases), aliases), aliases), strMap);
               const dummyCols = {};
               if (rows.length > 0) Object.keys(rows[0]).forEach(k => dummyCols[k.toLowerCase()] = true);
               const kept = rows.filter(row => {
@@ -11501,6 +12873,22 @@ const __lumina = (() => {
           };
 
           let resultSet = [];
+          // 集約と素の列を、GROUP BY 無しで混ぜたとき。
+          //
+          //   SELECT name, COUNT(*) FROM users   →  Alice | 11
+          //
+          // `name` はどの行のものでもよく、実際には最初に当たった行のものが出る。
+          // 多くの DB は拒むが、ここは受け付ける仕様なので**黙って返さない**。
+          // 画面はこの警告をコンソールとトーストへ流す
+          if (isAgg && !groupByStr) {
+              const bare = compiledSelects.filter(s => s.type === 'expr' && !/^\s*\*\s*$/.test(s.rawExpr || ''));
+              if (bare.length > 0) {
+                  const names = bare.map(s => s.alias || (s.rawExpr || '').trim()).slice(0, 3).join(', ');
+                  this._warn('AGG_NO_GROUP',
+                      `${names} is not aggregated and there is no GROUP BY, so its value comes from an arbitrary row.`
+                      + ` Add GROUP BY ${names}, or wrap it in an aggregate such as MIN() / MAX().`);
+              }
+          }
           if (isAgg || groupByStr) {
               // ROLLUP / GROUPING(): SELECT 式が GROUP BY のどの項目に対応するかを事前に対応付ける
               // （小計行で、まとめられた階層の列を NULL 表示・GROUPING()=1 にするため。
@@ -11647,12 +13035,18 @@ const __lumina = (() => {
                                   const mid = Math.floor(vals.length / 2);
                                   aggRow[sel.alias] = vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
                               } else {
-                                  // STDDEV / VARIANCE / *_POP は母集団定義（MySQL 互換）、*_SAMP は n-1 の標本定義
+                                  // STDDEV / VARIANCE / *_POP は母集団定義（MySQL 互換）、*_SAMP は n-1 の標本定義。
+                                  //
+                                  // v1.53 まではここで小数 4 桁へ丸めていた。標準偏差が 0.00005 の
+                                  // ような分布では答えが 0 になり、品質管理や単価のばらつきを見る
+                                  // 用途では使いものにならない。丸めは呼ぶ側の判断なので
+                                  // ROUND(STDDEV(x), 4) と書いてもらう
                                   const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
                                   const sq = vals.reduce((a, b) => a + (b - mean) * (b - mean), 0);
                                   const variance = sq / (isSamp ? vals.length - 1 : vals.length);
                                   const isVar = sel.func === 'VARIANCE' || sel.func === 'VAR_POP' || sel.func === 'VAR_SAMP';
-                                  aggRow[sel.alias] = Number((isVar ? variance : Math.sqrt(variance)).toFixed(4));
+                                  const stat = isVar ? variance : Math.sqrt(variance);
+                                  aggRow[sel.alias] = isFinite(stat) ? stat : null;
                               }
                           } else if (sel.func === 'BIT_AND' || sel.func === 'BIT_OR' || sel.func === 'BIT_XOR') {
                               let acc = null;
@@ -11741,7 +13135,9 @@ const __lumina = (() => {
                               [...freq.keys()].sort().forEach(k => { if (freq.get(k) > bestN) { bestN = freq.get(k); best = k; } });
                               aggRow[sel.alias] = best;
                           } else if (sel.func === 'CORR' || sel.func === 'COVAR_POP' || sel.func === 'COVAR_SAMP' || sel.func.indexOf('REGR_') === 0) {
-                              // 両方が数値の行のみ対象。CORR は母集団相関係数（小数4桁へ丸め）
+                              // 両方が数値の行のみ対象。CORR は母集団相関係数。
+                              // v1.53 まで小数 4 桁へ丸めていたが、相関係数も回帰係数も
+                              // 4 桁で足りない場面があるので丸めない（要るなら ROUND を書く）
                               const xs = [], ys = [];
                               groupPtrs.forEach(ptr => {
                                   const x = sel.argFunc ? sel.argFunc(ptr, this.tables, aliases) : null;
@@ -11760,7 +13156,7 @@ const __lumina = (() => {
                                       sxx += (xs[i] - mx) * (xs[i] - mx);
                                       syy += (ys[i] - my) * (ys[i] - my);
                                   }
-                                  const r4 = (x) => (x === null || !isFinite(x)) ? null : Number(x.toFixed(4));
+                                  const r4 = (x) => (x === null || !isFinite(x)) ? null : x;
                                   if (sel.func === 'COVAR_POP') aggRow[sel.alias] = r4(sxy / n);
                                   else if (sel.func === 'COVAR_SAMP') aggRow[sel.alias] = r4(sxy / (n - 1));
                                   // REGR_*: SQL標準の引数順は REGR_f(Y, X)。ここでの収集は
@@ -11823,7 +13219,14 @@ const __lumina = (() => {
                               // AVG は倍精度のまま返す。以前は 2 桁へ丸めていたため
                               // 0.000001 台の平均が 0 になり、率や単価が壊れていた。
                               // 2 桁で欲しい場合は ROUND(AVG(x), 2) と書く
-                              aggRow[sel.alias] = sel.func === 'SUM' ? sum : (cnt>0 ? sum/cnt : 0);
+                              //
+                              // 足す値が 1 つも無いとき（0 行／全 NULL）は NULL を返す。
+                              // v1.53 まではここが 0 で、`SUM(x) + 1` が「該当なし」なのに
+                              // 1 という数字になって帳票へ出ていた。0 が要るのは PIVOT の
+                              // 空セルだけなので、そちらは COALESCE で埋める
+                              aggRow[sel.alias] = cnt > 0
+                                  ? (sel.func === 'SUM' ? sum : sum / cnt)
+                                  : null;
                           }
                       } else if (sel.type === 'window') {
                           // 値は集計後の別パス（_applyPostAggWindows）で埋める。
@@ -11944,7 +13347,7 @@ const __lumina = (() => {
                           if (knownOutputNames.has(nm)) return;
                       }
                       try {
-                          obAttach.push({ item, key: `__ob_${i}`, fn: this.compileCondition(item.expr, strMap) });
+                          obAttach.push({ item, key: `__ob_${i}`, fn: this._compileCondition(item.expr, strMap) });
                       } catch (e) { /* 式としてコンパイル不能: 出力キー解決に委ねる */ }
                   });
               }
@@ -12017,9 +13420,17 @@ const __lumina = (() => {
                                   // 同じ結果セットの中で行ごとに列が違う（＝グリッドの列が欠ける・
                                   // 書き出した CSV の列数が揃わない）という状態になっていた
                                   const unmatched = ptr[alias] === -1;
+                                  // USING / NATURAL で結んだ列は左側の 1 本だけを出す
+                                  const hidden = usingHiddenByAlias[String(alias).toLowerCase()];
                                   t.getColumnNames().forEach(c => {
-                                      if (sel.exclude && sel.exclude.has(c.toLowerCase())) return;
-                                      put(c, unmatched ? null : t.getValue(c, ptr[alias]));
+                                      const lc = c.toLowerCase();
+                                      if (sel.exclude && sel.exclude.has(lc)) return;
+                                      if (hidden && hidden.has(lc) && !sel.only) return;
+                                      // 値は小文字名で引き、見出しは書かれた綴りで出す。
+                                      // `SELECT OrderID` は綴りが残るのに `SELECT *` だけ
+                                      // 小文字になっていたので、CSV を取り込んで書き出すと
+                                      // 見出しが変わって戻ってきていた
+                                      put(t.label(c), unmatched ? null : t.getValue(c, ptr[alias]));
                                   });
                               }
                           }
@@ -12070,7 +13481,7 @@ const __lumina = (() => {
           // QUALIFY: 出力行（ウィンドウ関数の別名を含む）に対するフィルタ。
           // HAVING と同じく出力行ベースで評価する（QUALIFY rn = 1 のように別名で参照する）
           if (qualifyStr && resultSet.length > 0) {
-              const qFunc = this.compileCondition(qualifyStr, strMap);
+              const qFunc = this._compileCondition(qualifyStr, strMap);
               const qCols = {};
               Object.keys(resultSet[0]).forEach(k => qCols[k.toLowerCase()] = true);
               resultSet = resultSet.filter(row => {
@@ -12145,8 +13556,13 @@ const __lumina = (() => {
                   // 出力行に対する式評価（集計書き換え済みの式・SELECT 別名を使った式など）
                   let fn;
                   try {
-                      fn = this.compileCondition(item.expr, strMap);
+                      fn = this._compileCondition(item.expr, strMap);
                   } catch (e) {
+                      // ここへ来る例外の多くは「その名前の列が無い」だが、
+                      // 照合順の綴り違い（ORDER BY s COLLATE ja_JP）まで
+                      // 「Column 's COLLATE ja_JP' not found.」に潰していた。
+                      // 何を直せばよいか判る例外はそのまま通す
+                      if (e && (e.__sqlError || /collation/i.test(e.message || ''))) throw e;
                       throw new Error(`Column '${item.expr}' not found.`);
                   }
                   const key = `__obv_${i}`;
@@ -12202,49 +13618,10 @@ const __lumina = (() => {
               sortCols = orderCols;
           }
 
-          // DISTINCT ON (expr, ...): 並べ替え後の順序で、各キーの最初の行だけを残す
-          if (distinctOn && resultSet.length > 0) {
-              const keyOf = (row, expr) => {
-                  const nm = expr.replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase();
-                  const k = Object.keys(row).find(x => x.toLowerCase() === nm);
-                  if (k === undefined) throw new Error(`DISTINCT ON expression '${expr}' must appear in the SELECT list.`);
-                  return row[k];
-              };
-              const seenOn = new Set();
-              resultSet = resultSet.filter(row => {
-                  const sig = JSON.stringify(distinctOn.map(e => keyOf(row, e)));
-                  if (seenOn.has(sig)) return false;
-                  seenOn.add(sig);
-                  return true;
-              });
-          }
-
-          // WITH TIES: 境界行と ORDER BY キーが等しい行を打ち切り位置の後ろに含める
-          let tieExtra = 0;
-          if (withTies && limitVal !== null && resultSet.length > 0) {
-              if (!sortCols || sortCols.length === 0) throw new Error("WITH TIES requires an ORDER BY clause.");
-              const off = offsetVal !== null ? Math.max(0, parseInt(offsetVal, 10)) : 0;
-              const lim = /%$/.test(String(limitVal))
-                  ? Math.max(1, Math.ceil(resultSet.length * parseFloat(limitVal) / 100))
-                  : parseInt(limitVal, 10);
-              const lastIdx = off + lim - 1;
-              if (lastIdx >= 0 && lastIdx < resultSet.length - 1) {
-                  const same = (a, b) => sortCols.every(oc => a[oc.col] === b[oc.col]);
-                  let j = lastIdx + 1;
-                  while (j < resultSet.length && same(resultSet[lastIdx], resultSet[j])) j++;
-                  tieExtra = j - (lastIdx + 1);
-              }
-          }
-
-          // ソート用の隠しキーを出力から除去する
-          if (resultSet.length > 0) {
-              const hasHidden = Object.keys(resultSet[0]).some(k => /^__(ob|oba|obv|hv)_/.test(k));
-              if (hasHidden) {
-                  resultSet.forEach(row => {
-                      for (const k in row) if (/^__(ob|oba|obv|hv)_/.test(k)) delete row[k];
-                  });
-              }
-          }
+          // DISTINCT ON / WITH TIES / 隠しキーの除去（詳細は各メソッドの頭注）
+          resultSet = this._applyDistinctOn(resultSet, distinctOn);
+          const tieExtra = withTies ? this._countTieExtra(resultSet, sortCols, limitVal, offsetVal) : 0;
+          this._stripHiddenSortKeys(resultSet);
 
           if (limitVal !== null || offsetVal !== null) {
               // 負の OFFSET は 0 扱い（slice の末尾相対解釈を防ぐ）
@@ -12295,6 +13672,7 @@ const __lumina = (() => {
                   }
               });
           }
+          if (isIndexScan && indexScanCol) this._lastIndexUsed = `${fromTable}(${indexScanCol})`;
           return { data: resultSet, affectedRows: resultSet.length, columns: outCols };
       }
     });
@@ -12305,6 +13683,14 @@ const __lumina = (() => {
     // [DatabaseEngine DML] - INSERT / UPDATE / DELETE と制約チェック
     // ============================================================================
     Object.assign(DatabaseEngine.prototype, {
+
+      // 件数付きの状態メッセージ。
+      // `1 rows updated.` と出ていたのを直すため 1 か所へ寄せた。
+      // DML を実行するたびに出る、このアプリでいちばん目にする文字列なので
+      // 単複の崩れが目立つ。呼び出し側で `${n} rows ...` と書かないこと
+      _rowsMsg(n, verb, suffix = '') {
+          return `${n} ${n === 1 ? 'row' : 'rows'} ${verb}.${suffix}`;
+      },
 
       // ============ 更新可能ビュー (INSERT / UPDATE / DELETE ON VIEW) ============
       // 商用DBはいずれも「単一表に対する射影＋選択だけのビュー」を更新可能として扱う。
@@ -12372,7 +13758,7 @@ const __lumina = (() => {
 
           // 列対応: 出力名 -> 基底表の列名。式・集約・定数は編集不可
           const colMap = Object.create(null);
-          const items = this.splitSelectClause(selectClause).map(x => x.trim()).filter(x => x !== '');
+          const items = this._splitSelectClause(selectClause).map(x => x.trim()).filter(x => x !== '');
           for (const item of items) {
               if (item === '*' || /^[a-zA-Z0-9_]+\s*\.\s*\*$/.test(item)) {
                   if (!cols) return { ok: false, reason: 'SELECT * over a view cannot be mapped' };
@@ -12420,19 +13806,75 @@ const __lumina = (() => {
       // 可能なら { editable: true, table, keyCols, colMap }、不可なら理由を返す。
       // 行を一意に特定できる列（主キー、単一列 UNIQUE、複合主キー）が結果に
       // 含まれていることを要求する — これが無いと UPDATE の対象行を決められない
+      // トリガーの中で起きたエラーに、どのトリガー経由かを 1 段だけ足す。
+      //
+      // 素朴に接頭辞を重ねると、連鎖したときに
+      //   Trigger 'tg': Trigger 'loop1': Trigger 'loop1': Trigger 'loop1': … 実体
+      // となって、肝心の原因が右端へ押し出される。同じ名前は重ねず、
+      // 段数も 3 つで打ち切って「…」にする
+      _triggerError(name, inner) { return this._nestedError('Trigger', name, inner); },
+
+      // トリガー・手続きの入れ子で同じことをするので、1 つに寄せてある
+      // （手続きは `Procedure 'a': Procedure 'b': Procedure 'a': …` を積んだままだった）
+      _nestedError(kind, name, inner) {
+          const re = new RegExp(`^${kind} (?:'[^']+'(?: -> '[^']+')*|'[^']+')(?: -> …)?: `);
+          let rest = String(inner);
+          const chain = [];
+          for (;;) {
+              const m = new RegExp(`^${kind} '([^']+)': `).exec(rest);
+              if (!m) break;
+              chain.push(m[1]);
+              rest = rest.slice(m[0].length);
+          }
+          // 既に畳まれた形（`Kind 'a' -> 'b': …`）が来たら、その並びを引き継ぐ
+          const folded = new RegExp(`^${kind} ((?:'[^']+'|…)(?: -> (?:'[^']+'|…))*): `).exec(rest);
+          if (folded) {
+              folded[1].split(' -> ').forEach(x => chain.push(x.replace(/'/g, '')));
+              rest = rest.slice(folded[0].length);
+          }
+          if (chain[0] !== name) chain.unshift(name);
+          // 連続する同じ名前を 1 つに畳む
+          const squashed = chain.filter((n, i) => i === 0 || n !== chain[i - 1]);
+          const shown = squashed.length > 3
+              ? [...squashed.slice(0, 2), '…', squashed[squashed.length - 1]]
+              : squashed;
+          void re;
+          return `${kind} ${shown.map(n => n === '…' ? '…' : `'${n}'`).join(' -> ')}: ${rest}`;
+      },
+
+      // SQL コメント（-- 行末まで / C 形式）を落とす。文字列リテラルは守る。
+      // executeQuery が入口でやっているのと同じ規則
+      _stripSqlComments(sql) {
+          return String(sql).replace(
+              /('(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*")|--(?=\s|$)[^\n]*|\/\*[\s\S]*?\*\//g,
+              (m, str) => str !== undefined ? m : ' ');
+      },
+
       analyzeEditableSelect(sql) {
-          const s = String(sql || '').trim().replace(/;$/, '');
+          // コメントを先に落とす。
+          //
+          // ここだけコメントを落としていなかったので、`-- メモ` を 1 行書いただけで
+          // 結果グリッドが編集できなくなり、しかも理由が
+          // 「the result is not from a SELECT」（＝ SELECT ではない）と出ていた。
+          // 先頭コメントで /^select/ の判定に落ちるためで、末尾の `-- あとで` でも
+          // 「単純な SELECT ではない」になる。SQL にコメントを書くのは普通のことで、
+          // **同梱の初回サンプル自身がそれで編集不可になっていた**
+          const s = this._stripSqlComments(String(sql || '')).trim().replace(/;$/, '').trim();
           if (!/^select\b/i.test(s)) return { editable: false, reason: 'the result is not from a SELECT' };
           const r = this._analyzeSimpleSelect(s, { allowLimit: true, allowView: true });
           if (!r.ok) return { editable: false, reason: r.reason };
           // ビュー宛なら更新可能ビューかどうかを続けて確かめる
           let table = r.table, colMap = r.colMap;
+          // 単一の表から素直に引けている、という事実は編集の可否とは別に価値がある
+          // （画面は列の説明＝元の CSV 見出しを引くのにこれを使う）。編集できない
+          // 理由で返すときも table / colMap は載せる
+          const nope = (reason) => ({ editable: false, reason, table, colMap });
           if (this.views[table]) {
               const vi = this._analyzeUpdatableView(table);
-              if (!vi.updatable) return { editable: false, reason: vi.reason };
+              if (!vi.updatable) return nope(vi.reason);
           }
           const t = this.tables[table] || this.tables[(this._analyzeUpdatableView(table) || {}).table];
-          if (!t) return { editable: false, reason: `base table '${table}' not found` };
+          if (!t) return nope(`base table '${table}' not found`);
           // 出力名 -> 基底列名 の逆引き（キー列が結果に載っているか調べる）
           const outOf = (baseCol) => Object.keys(colMap).find(k => colMap[k] === baseCol);
           const compPk = (t.compositeKeys || []).find(ck => ck.isPK);
@@ -12440,10 +13882,10 @@ const __lumina = (() => {
           if (t.primaryKey) keyBase = [t.primaryKey];
           else if (compPk) keyBase = [...compPk.cols];
           else if ((t.uniqueCols || []).length > 0) keyBase = [t.uniqueCols[0]];
-          if (!keyBase) return { editable: false, reason: `'${table}' has no PRIMARY KEY or UNIQUE column to identify rows` };
+          if (!keyBase) return nope(`'${table}' has no PRIMARY KEY or UNIQUE column to identify rows`);
           const keyCols = keyBase.map(outOf);
           if (keyCols.some(k => k === undefined)) {
-              return { editable: false, reason: `include ${keyBase.join(', ')} in the result to edit rows` };
+              return nope(`include ${keyBase.join(', ')} in the result to edit rows`);
           }
           return { editable: true, table, keyCols, keyBase, colMap };
       },
@@ -12496,7 +13938,7 @@ const __lumina = (() => {
           if (!info.checkOption || !info.where) return;
           const t = this.tables[info.table];
           const sm = [];
-          const fn = this.compileCondition(this._maskStrings(info.where, sm), sm);
+          const fn = this._compileCondition(this._maskStrings(info.where, sm), sm);
           const aliases = { [info.table]: info.table };
           for (let i = 0; i < t.rowCount; i++) {
               let ok;
@@ -12597,7 +14039,7 @@ const __lumina = (() => {
                   // UPDATE: SET 句を適用した予定値を NEW として渡す
                   const setM = sql.match(/^update\s+[a-zA-Z0-9_]+\s+set\s+([\s\S]+?)(?:\s+where\s+[\s\S]+)?$/i);
                   if (!setM) throw new Error("Syntax Error in UPDATE.");
-                  const assigns = this.splitSelectClause(setM[1]).map(part => {
+                  const assigns = this._splitSelectClause(setM[1]).map(part => {
                       const eq = part.indexOf('=');
                       if (eq === -1) throw new Error("Syntax Error in SET clause.");
                       return { col: part.slice(0, eq).trim().replace(/^[a-zA-Z0-9_]+\s*\.\s*/, '').toLowerCase(), expr: part.slice(eq + 1).trim() };
@@ -12610,9 +14052,9 @@ const __lumina = (() => {
                   });
               }
           }
-          if (rows.length === 0) return { data: [{ Result: 'Success', Message: '0 rows affected (INSTEAD OF trigger).' }], affectedRows: 0 };
+          if (rows.length === 0) return { data: [{ Result: 'Success', Message: this._rowsMsg(0, 'affected', ' (INSTEAD OF trigger)') }], affectedRows: 0 };
           this._fireInsteadOfTriggers(kind, view, rows);
-          return { data: [{ Result: 'Success', Message: `${rows.length} rows affected (INSTEAD OF trigger).` }], affectedRows: rows.length };
+          return { data: [{ Result: 'Success', Message: this._rowsMsg(rows.length, 'affected', ' (INSTEAD OF trigger)') }], affectedRows: rows.length };
       },
 
       // INSTEAD OF UPDATE の SET 式を、対象行の値を差し込んだうえで評価する
@@ -12630,7 +14072,7 @@ const __lumina = (() => {
               sm.push(this._quoteLiteral(String(v)));
               return `__STR_${sm.length - 1}__`;
           });
-          const fn = this.compileCondition(text, sm);
+          const fn = this._compileCondition(text, sm);
           return fn({}, this.tables, {});
       },
 
@@ -12652,10 +14094,10 @@ const __lumina = (() => {
               if (open === -1) break;
               const close = this._scanBalanced(rest, open);
               if (close === -1) throw new Error("Syntax Error in VALUES clause.");
-              const vals = this.splitSelectClause(rest.slice(open + 1, close));
+              const vals = this._splitSelectClause(rest.slice(open + 1, close));
               if (vals.length !== cols.length) throw new Error(`VALUES has ${vals.length} values but ${cols.length} columns were given.`);
               const row = Object.create(null);
-              cols.forEach((c, i) => { row[c] = this.compileCondition(vals[i].trim(), strMap)({}, this.tables, {}); });
+              cols.forEach((c, i) => { row[c] = this._compileCondition(vals[i].trim(), strMap)({}, this.tables, {}); });
               rows.push(row);
               rest = rest.slice(close + 1).replace(/^\s*,\s*/, '');
           }
@@ -12668,7 +14110,7 @@ const __lumina = (() => {
           if (!m) throw new Error("Syntax Error in INSERT.");
           let colList;
           if (m[4]) {
-              colList = this.splitSelectClause(m[4]).map(c => this._mapViewColumn(info, c.trim()));
+              colList = this._splitSelectClause(m[4]).map(c => this._mapViewColumn(info, c.trim()));
           } else {
               // 列リスト省略時はビューの列順を使う（基底表の全列ではない）
               colList = Object.keys(info.colMap).map(c => info.colMap[c]);
@@ -12680,7 +14122,7 @@ const __lumina = (() => {
       _rewriteViewUpdate(sql, info) {
           const m = sql.match(/^update\s+([a-zA-Z0-9_]+)\s+set\s+([\s\S]+?)(?:\s+where\s+([\s\S]+))?$/i);
           if (!m) throw new Error("Syntax Error in UPDATE.");
-          const setParts = this.splitSelectClause(m[2]).map(part => {
+          const setParts = this._splitSelectClause(m[2]).map(part => {
               const eq = part.indexOf('=');
               if (eq === -1) throw new Error("Syntax Error in SET clause.");
               const col = part.slice(0, eq).trim().replace(/^[a-zA-Z0-9_]+\s*\.\s*/, '');
@@ -12913,7 +14355,7 @@ const __lumina = (() => {
           }
           return names.map(gc => {
               const sm = [];
-              return { col: gc, fn: this.compileCondition(this._maskStrings(tData.generatedCols[gc], sm), sm) };
+              return { col: gc, fn: this._compileCondition(this._maskStrings(tData.generatedCols[gc], sm), sm) };
           });
       },
 
@@ -12929,12 +14371,12 @@ const __lumina = (() => {
           });
       },
 
-      // CHECK 制約をコンパイルする（保存済みの式テキストを都度マスクして compileCondition へ）
+      // CHECK 制約をコンパイルする（保存済みの式テキストを都度マスクして _compileCondition へ）
       _compileChecks(tData) {
           if (!tData.checks || tData.checks.length === 0) return [];
           return tData.checks.map(chk => {
               const sm = [];
-              const fn = this.compileCondition(this._maskStrings(chk.expr, sm), sm);
+              const fn = this._compileCondition(this._maskStrings(chk.expr, sm), sm);
               return { label: chk.name || chk.expr, fn };
           });
       },
@@ -12954,7 +14396,7 @@ const __lumina = (() => {
       },
 
       // UPDATE / ODKU 用: pending の変更を一時適用して CHECK を検証し、必ず元へ戻す。
-      // （compileCondition が列値を getValue 経由で読むため、値を一時反映して評価する）
+      // （_compileCondition が列値を getValue 経由で読むため、値を一時反映して評価する）
       _validateChecksForChanges(table, pending) {
           const tData = this.tables[table];
           const checkFns = this._compileChecks(tData);
@@ -13246,6 +14688,9 @@ const __lumina = (() => {
           }
           if (list.length === 0) return;
           this._triggerDepth = (this._triggerDepth || 0) + 1;
+          // 入れ子のトリガーが失敗すると、階層ごとに接頭辞が積まれて
+          // `Trigger 'a': Trigger 'b': Trigger 'b': …` という読めない行になっていた。
+          // 同じ名前を重ねない・接頭辞は 3 段までに畳む（下は _triggerError）
           try {
               if (this._triggerDepth > 8) throw new Error("Trigger cascade depth limit (8) exceeded.");
               for (const tg of list) {
@@ -13264,7 +14709,7 @@ const __lumina = (() => {
                               const savedCorr2 = this._corrSubs;
                               let er;
                               try { er = this.executeQuery(exprSql); } finally { this._corrSubs = savedCorr2; }
-                              if (er.error) throw new Error(`Trigger '${tg.name}': ${er.error}`);
+                              if (er.error) throw new Error(this._triggerError(tg.name, er.error));
                               row.newRow[col] = (er.data && er.data.length) ? er.data[0].__tgv : null;
                               continue;
                           }
@@ -13277,7 +14722,7 @@ const __lumina = (() => {
                           } finally {
                               this._corrSubs = savedCorr;
                           }
-                          if (res.error) throw new Error(`Trigger '${tg.name}': ${res.error}`);
+                          if (res.error) throw new Error(this._triggerError(tg.name, res.error));
                       }
                   }
               }
@@ -13302,14 +14747,14 @@ const __lumina = (() => {
           const tData = this.tables[table];
           const aliases = { [table]: table };
           const sels = [];
-          this.splitSelectClause(returning).forEach(p => {
+          this._splitSelectClause(returning).forEach(p => {
               const asMatch = p.match(/(.+?)\s+AS\s+([a-zA-Z0-9_]+)$/i);
               const expr = (asMatch ? asMatch[1] : p).trim();
               const alias = asMatch ? asMatch[2] : expr.replace(/^[a-zA-Z0-9_]+\./, '');
               if (expr === '*') {
                   tData.getColumnNames().forEach(c => sels.push({ col: c, alias: c }));
               } else {
-                  sels.push({ fn: this.compileCondition(expr, strMap), alias });
+                  sels.push({ fn: this._compileCondition(expr, strMap), alias });
               }
           });
           return indices.map(idx => {
@@ -13332,12 +14777,12 @@ const __lumina = (() => {
 
       // UPDATE / DELETE の ORDER BY: 対象行インデックスを式の値で並べ替える（LIMIT と併用）
       _sortIndicesByOrderBy(table, indices, orderByStr, strMap) {
-          const items = this.splitSelectClause(orderByStr).map(s => {
+          const items = this._splitSelectClause(orderByStr).map(s => {
               let e = s.trim();
               let desc = false;
               const dm = e.match(/\s+(asc|desc)$/i);
               if (dm) { desc = dm[1].toLowerCase() === 'desc'; e = e.slice(0, dm.index).trim(); }
-              return { fn: this.compileCondition(e, strMap), desc };
+              return { fn: this._compileCondition(e, strMap), desc };
           });
           const aliases = { [table]: table };
           indices.sort((a, b) => {
@@ -13359,13 +14804,69 @@ const __lumina = (() => {
       // リテラル（文字列/数値/真偽/NULL/DATE()）はそのまま、DEFAULT はマーカーを返し、
       // それ以外は定数式としてコンパイル・評価する（1+1, UPPER('a'), NOW() 等。列参照は不可）。
       // 裸の単語 1 個は従来互換で文字列として扱う
+      // ------------------------------------------------------------------
+      // 書き込み文（UPDATE / DELETE）のための索引引き。
+      //
+      // SELECT は索引を使うのに、UPDATE / DELETE は必ず全行を走査していた。
+      // 20 万行・`g` に索引ありで実測すると
+      //     SELECT ... WHERE g = 7   ×20 →     5ms
+      //     UPDATE ... WHERE g = 7   ×20 →   166ms （33 倍）
+      //     DELETE ... WHERE g = …   ×20 → 1,031ms （206 倍）
+      // 「1 行だけ直す」がいちばん多い操作なのに、そこがいちばん高くついていた。
+      //
+      // 対象は「索引のある列に対する単純な等値／IN」だけに絞る。
+      // 返すのは**候補**であって答えではないので、呼び出し側は従来どおり
+      // コンパイル済みの条件で確かめる（意味は 1 ミリも変えない）。
+      // 当てはまらなければ null を返して全走査へ戻す
+      _indexCandidates(table, whereStr, strMap, alias) {
+          const t = this.tables[table];
+          if (!t || !whereStr) return null;
+          const s = String(whereStr).trim();
+          // 別名で修飾されていても剥がす（`u.id = 1`）
+          const qual = alias ? `(?:(?:${alias}|${table})\\s*\\.\\s*)?` : `(?:${table}\\s*\\.\\s*)?`;
+          let m = new RegExp(`^${qual}([a-zA-Z_][a-zA-Z0-9_]*)\\s*=\\s*(__STR_\\d+__|-?\\d+(?:\\.\\d+)?)$`, 'i').exec(s);
+          let values = null, col = null;
+          if (m) {
+              col = m[1].toLowerCase();
+              values = [m[2]];
+          } else {
+              m = new RegExp(`^${qual}([a-zA-Z_][a-zA-Z0-9_]*)\\s+in\\s*\\(([^()]*)\\)$`, 'i').exec(s);
+              if (!m) return null;
+              col = m[1].toLowerCase();
+              values = m[2].split(',').map(x => x.trim()).filter(x => x !== '');
+              if (values.length === 0 || values.length > 1000) return null;
+              if (!values.every(v => /^(__STR_\d+__|-?\d+(?:\.\d+)?)$/i.test(v))) return null;
+          }
+          const idx = t.indices && t.indices[col];
+          if (!idx) return null;
+          const out = [];
+          for (const raw of values) {
+              let v;
+              try { v = this._parseValueToken(raw, strMap); } catch (e) { return null; }
+              // 索引は格納された値で引く。日付や真偽の変換が絡む列は素直に全走査へ
+              if (v !== null && typeof v !== 'number' && typeof v !== 'string' && typeof v !== 'boolean') return null;
+              const hit = idx.get(v);
+              if (hit) out.push(...hit);
+          }
+          // 行番号の昇順・重複なしで返す（従来の走査順と同じ形にする）
+          return [...new Set(out)].sort((a, b) => a - b);
+      },
+
       _parseValueToken(raw, strMap) {
           const masked = raw.trim();
           if (/^default$/i.test(masked)) return this._DEFAULT_MARKER;
-          let val = masked;
-          // 置換文字列はコールバックで返す。値の '$'（$&, $', $1 等）が String.replace の
-          // 特殊置換パターンとして誤解釈され INSERT 値が壊れるのを防ぐ（例: '100$' → '100'）
-          strMap.forEach((str, i) => { val = val.replace(new RegExp(`__STR_${i}__`, 'g'), () => str); });
+          // 退避した文字列を戻す。
+          //
+          // 以前はここで strMap を**全件走査**し、要素ごとに RegExp を作って
+          // 値トークン 1 個ずつに replace を掛けていた。値トークンの数 ×
+          // strMap の長さで効いてくるので、多行 INSERT が完全に二乗だった
+          // （10 列 400 行 = リテラル 4,000 個で 3.2 秒。800 行にすると 13.6 秒）。
+          // 数値だけの同じ形は 5ms なので、遅さはすべてここに由来していた。
+          // トークンは `__STR_12__` の形と決まっているのだから、
+          // 出てきた番号で引けばよい（_restoreStrings が一巡でそれをやる）。
+          // 置換文字列はコールバックで返すので、値の '$'（$&, $', $1 等）が
+          // String.replace の特殊置換パターンとして誤解釈されることもない
+          let val = this._restoreStrings(masked, strMap);
           // 文字列リテラル: 引用符を外し、バインド時に付与されたエスケープ(\' \" \\)を復元する
           if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"'))) return val.slice(1, -1).replace(/\\(['"\\])/g, '$1');
           if (val.toLowerCase() === 'null') return null;
@@ -13376,10 +14877,17 @@ const __lumina = (() => {
           if (val !== '' && !isNaN(val)) return Number(val);
           if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(masked)) return val;
           try {
-              const fn = this.compileCondition(masked, strMap);
+              const fn = this._compileCondition(masked, strMap);
               const r = fn({}, this.tables, {});
               return r === undefined ? null : r;
           } catch (e) {
+              // 関数呼び出しの形（`NEXTVAL('s')` / `ABS(1,2)`）で失敗したなら、
+              // それは「式ではなかった」ではなく **式の評価に失敗した**ということ。
+              // 黙って生文字列へ落とすと、そのあと列の型検査に引っかかって
+              //   Type mismatch: Cannot cast 'NEXTVAL('nope')' to INTEGER
+              // という、原因と無関係なエラーだけが表に出ていた
+              // （同じ式を SELECT に書けば `Sequence 'nope' not found.` と出る）
+              if (/^[a-zA-Z_][a-zA-Z0-9_]*\s*\(/.test(masked)) throw e;
               // 式として解釈できない場合は従来通り生の文字列として扱う
               return val;
           }
@@ -13458,26 +14966,42 @@ const __lumina = (() => {
       // 対象行を単一パス圧縮で物理削除する（インデックス再構築込み）
       _removeRows(tData, targetIndices) {
           if (targetIndices.length === 0) return;
-          const delSet = new Set(targetIndices);
           const rowCount = tData.rowCount;
+          // 消す行を除いた「残す区間」を先に出す。
+          //
+          // 以前は 1 行ずつ「消す集合に入っているか」を見ながら 1 要素ずつ写していた。
+          // 1 行だけ消す場合でも 20 万回のループ × 列数になるので、
+          // 20 万行の表で 1 行消すのに 44ms かかっていた（100 行を 1 件ずつ消すと 4.4 秒）。
+          // 実際には残す部分はほぼ連続しているので、区間ごとに copyWithin で動かす
+          const del = [...new Set(targetIndices)].sort((a, b) => a - b);
+          const keep = [];                       // [from, to)（to は含まない）
+          let prev = 0;
+          for (const d of del) {
+              if (d < 0 || d >= rowCount) continue;
+              if (d > prev) keep.push([prev, d]);
+              prev = d + 1;
+          }
+          if (prev < rowCount) keep.push([prev, rowCount]);
+
+          const colList = Object.keys(tData.cols);
           let w = 0;
-          for (let r = 0; r < rowCount; r++) {
-              if (delSet.has(r)) continue;
-              if (w !== r) {
-                  for (let c in tData.cols) {
+          for (const [from, to] of keep) {
+              if (from !== w) {
+                  for (const c of colList) {
                       const col = tData.cols[c];
-                      col.num[w] = col.num[r];
-                      col.meta[w] = col.meta[r];
+                      col.num.copyWithin(w, from, to);
+                      col.meta.copyWithin(w, from, to);
                   }
               }
-              w++;
+              w += to - from;
           }
           tData.rowCount = w;
           // 行を詰めたら変更世代を進める。従来ここが抜けていたため、世代で無効化する
           // 派生構造（並べたキー・転置索引）が DELETE 後も古いままになり、
           // 消したはずの行が全文検索に出ていた
           tData.version++;
-          if (Object.keys(tData.indices).length > 0) tData.rebuildIndices();
+          // 索引は作り直さず、行番号を付け替えるだけで足りる（値の読み直しが要らない）
+          if (Object.keys(tData.indices).length > 0) tData.remapIndicesAfterDelete(del);
       },
 
       // REPLACE INTO / INSERT IGNORE / ON DUPLICATE KEY UPDATE の共通処理。
@@ -13495,16 +15019,16 @@ const __lumina = (() => {
           if (mode.odkuStr) {
               const setText = rewriteValuesFn(mode.odkuStr);
               if (setText !== mode.odkuStr) mode.excluded = true;
-              updates = this.splitSelectClause(setText).map(s => {
+              updates = this._splitSelectClause(setText).map(s => {
                   const eqIdx = s.indexOf('=');
                   if (eqIdx === -1) throw new Error("Syntax Error in ON DUPLICATE KEY UPDATE.");
                   const col = s.substring(0, eqIdx).trim().toLowerCase();
                   if (!tData.cols[col]) throw new Error(`Column '${col}' not found.`);
-                  return { col, evalFunc: this.compileCondition(s.substring(eqIdx + 1).trim(), strMap) };
+                  return { col, evalFunc: this._compileCondition(s.substring(eqIdx + 1).trim(), strMap) };
               });
           }
           // DO UPDATE ... WHERE の述語（衝突行と挿入予定値の両方を参照できる）
-          const whereFn = mode.odkuWhere ? this.compileCondition(rewriteValuesFn(mode.odkuWhere), strMap) : null;
+          const whereFn = mode.odkuWhere ? this._compileCondition(rewriteValuesFn(mode.odkuWhere), strMap) : null;
           if (mode.odkuWhere && /\bexcluded\s*\./i.test(mode.odkuWhere)) mode.excluded = true;
 
           const aliases = { [table]: table };
@@ -13682,7 +15206,7 @@ const __lumina = (() => {
           });
           flush();
 
-          const parts = [`${inserted} rows inserted`];
+          const parts = [`${inserted} ${inserted === 1 ? 'row' : 'rows'} inserted`];
           if (replaced) parts.push(`${replaced} replaced`);
           if (updated) parts.push(`${updated} updated`);
           if (ignored) parts.push(`${ignored} ignored`);
@@ -14160,7 +15684,7 @@ const __lumina = (() => {
               if (ret.returning) {
                   return { data: this._returningForAppended(table, affected, ret.returning, strMap), affectedRows: affected };
               }
-              return { data: [{ Result: "Success", Message: `${affected} rows inserted.` }], affectedRows: affected };
+              return { data: [{ Result: "Success", Message: this._rowsMsg(affected, 'inserted') }], affectedRows: affected };
           }
 
           // カラムリストは省略可（省略時はテーブル定義順の全カラムを対象とする）
@@ -14199,11 +15723,11 @@ const __lumina = (() => {
                   }
                   affectedRows = this.insertRows(table, cols, valuesList);
               } else if (isReplaceStmt || isIgnore || odkuStr) {
-                  return { data: ret.returning ? [] : [{Result:"Success", Message:"0 rows inserted."}], affectedRows: 0 };
+                  return { data: ret.returning ? [] : [{Result:"Success", Message: this._rowsMsg(0, 'inserted')}], affectedRows: 0 };
               }
               resultSet = ret.returning
                   ? this._returningForAppended(table, affectedRows, ret.returning, strMap)
-                  : [{Result:"Success", Message:`${affectedRows} rows inserted.`}];
+                  : [{Result:"Success", Message: this._rowsMsg(affectedRows, 'inserted')}];
           } else if (insertValuesMatch) {
               const table = insertValuesMatch[1].toLowerCase();
               if (!this.tables[table]) throw this._tableNotFound(table);
@@ -14223,7 +15747,7 @@ const __lumina = (() => {
               let parsedValsList = [];
               valMatches.forEach(vm => {
                   // 括弧内カンマを保護して分割する（VALUES (CONCAT('a','b'), 1+1) 等の式を許容）
-                  let vals = this.splitSelectClause(vm[1]).map(v => this._parseValueToken(v, strMap));
+                  let vals = this._splitSelectClause(vm[1]).map(v => this._parseValueToken(v, strMap));
                   if (cols.length !== vals.length) throw new Error("Column count doesn't match value count.");
                   parsedValsList.push(vals);
               });
@@ -14240,14 +15764,14 @@ const __lumina = (() => {
                   affectedRows = this.insertRows(table, cols, parsedValsList);
                   resultSet = ret.returning
                       ? this._returningForAppended(table, affectedRows, ret.returning, strMap)
-                      : [{Result:"Success", Message:`${affectedRows} rows inserted.`}];
+                      : [{Result:"Success", Message: this._rowsMsg(affectedRows, 'inserted')}];
               }
           } else if (insertSetMatch) {
               const table = insertSetMatch[1].toLowerCase();
               if (!this.tables[table]) throw this._tableNotFound(table);
               const cols = [];
               const vals = [];
-              this.splitSelectClause(insertSetMatch[2]).forEach(p => {
+              this._splitSelectClause(insertSetMatch[2]).forEach(p => {
                   const eqIdx = p.indexOf('=');
                   if (eqIdx === -1) throw new Error("Syntax Error in INSERT ... SET.");
                   cols.push(p.substring(0, eqIdx).trim().toLowerCase());
@@ -14262,7 +15786,7 @@ const __lumina = (() => {
                   affectedRows = this.insertRows(table, cols, [vals]);
                   resultSet = ret.returning
                       ? this._returningForAppended(table, affectedRows, ret.returning, strMap)
-                      : [{Result:"Success", Message:`${affectedRows} rows inserted.`}];
+                      : [{Result:"Success", Message: this._rowsMsg(affectedRows, 'inserted')}];
               }
           } else throw new Error("Syntax Error in INSERT.");
 
@@ -14278,7 +15802,7 @@ const __lumina = (() => {
       //   代入値  : (SELECT <式> FROM s WHERE <条件>)     … 相関スカラサブクエリ
       //   対象絞込: EXISTS (SELECT 1 FROM s WHERE <条件>) … 相関 EXISTS
       // 文字列は既に __STR_N__ へ退避済みなのでリテラル中のキーワードには反応しない。
-      // expandSubqueries より前（executeQuery のディスパッチ直前）に呼ぶこと。
+      // _expandSubqueries より前（executeQuery のディスパッチ直前）に呼ぶこと。
       // 括弧の外（トップレベル）に現れる最初のキーワード位置を返す。無ければ -1。
       // サブクエリ内の FROM / WHERE を句の区切りと誤認しないために必要
       // 2 語以上のキーワード（'order by'）は、語の間の空白を \s+ で受ける。
@@ -14385,7 +15909,7 @@ const __lumina = (() => {
               let c = qualifyTarget(qual(qual(cond.trim(), tAlias, tgt), sAlias, src));
               const exists = `EXISTS (SELECT 1 FROM ${src} WHERE ${c})`;
               if (setStr === null) return `DELETE FROM ${tgt} WHERE ${exists}${tail}`;
-              const sets = this.splitSelectClause(setStr).map(part => {
+              const sets = this._splitSelectClause(setStr).map(part => {
                   const eq = part.indexOf('=');
                   if (eq === -1) throw new Error("Syntax Error in SET clause.");
                   const col = qual(part.slice(0, eq).trim(), tAlias, tgt).replace(new RegExp('^' + tgt + '\\s*\\.', 'i'), '');
@@ -14490,7 +16014,7 @@ const __lumina = (() => {
              let setStr = m[3];
              let whereStr = m[4];
 
-             let setParts = this.splitSelectClause(setStr);
+             let setParts = this._splitSelectClause(setStr);
              let setEvaluators = setParts.map(s => {
                  let eqIdx = s.indexOf('=');
                  if(eqIdx === -1) throw new Error("Syntax Error in SET clause.");
@@ -14505,7 +16029,7 @@ const __lumina = (() => {
                  if (!this.tables[table].cols[col]) throw new Error(`Column '${col}' not found.`);
                  if (this.tables[table].generatedCols && col in this.tables[table].generatedCols) throw new Error(`Cannot assign to generated column '${col}'.`);
                  let expr = s.substring(eqIdx + 1).trim();
-                 let evalFunc = this.compileCondition(expr, strMap);
+                 let evalFunc = this._compileCondition(expr, strMap);
                  return { col, evalFunc };
              });
 
@@ -14515,9 +16039,9 @@ const __lumina = (() => {
              // （生成列）が退避されていない列を書き換えるため、ROLLBACK で戻らない。
              // 文字列型の列では、さらに strPools が savepoint 時点まで切り詰められる
              // 一方で meta が残るので、切り離されたプール位置を指したまま NULL に化ける
-             this._cowColumns(table, affectedCols
+             const cowCols = affectedCols
                  .concat(this.tables[table].onUpdateNowCols || [])
-                 .concat(Object.keys(this.tables[table].generatedCols || {})));
+                 .concat(Object.keys(this.tables[table].generatedCols || {}));
 
              const tData = this.tables[table];
              const rowCount = tData.rowCount;
@@ -14527,15 +16051,26 @@ const __lumina = (() => {
              const mkPtrs = alias ? (i) => ({ [alias]: i, [table]: i }) : (i) => ({ [table]: i });
 
              if (whereStr) {
-                let whereFunc = this.compileCondition(whereStr, strMap);
-                for (let i = 0; i < rowCount; i++) {
-                    if (whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                let whereFunc = this._compileCondition(whereStr, strMap);
+                // 索引で候補を絞れるなら、そこだけを確かめる（絞れなければ全走査）。
+                // 判定そのものは従来と同じ条件関数を通すので、意味は変わらない
+                const cand = this._indexCandidates(table, whereStr, strMap, alias);
+                if (cand) {
+                    for (const i of cand) {
+                        if (i < rowCount && whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                    }
+                } else {
+                    for (let i = 0; i < rowCount; i++) {
+                        if (whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                    }
                 }
              } else {
                  for (let i = 0; i < rowCount; i++) targetIndices.push(i);
              }
              if (orderByStr) this._sortIndicesByOrderBy(table, targetIndices, orderByStr, strMap);
              if (limitN !== null) targetIndices = targetIndices.slice(0, limitN);
+             // 列の複製は「書き換える行がある」と判ってから
+             if (targetIndices.length > 0) this._cowColumns(table, cowCols);
 
              // FK 参照アクション (ON UPDATE): 参照される列が変わる行について、子テーブルへの
              // 波及（CASCADE / SET NULL）を計画する。RESTRICT / NO ACTION は変更前に throw。
@@ -14701,7 +16236,7 @@ const __lumina = (() => {
              }
              resultSet = ret.returning
                  ? this._evalReturning(table, targetIndices, ret.returning, strMap)
-                 : [{Result:"Success", Message:`${affectedRows} rows updated.`}];
+                 : [{Result:"Success", Message: this._rowsMsg(affectedRows, 'updated')}];
           } else throw new Error("Syntax Error in UPDATE.");
 
           return { data: resultSet, affectedRows };
@@ -14726,7 +16261,6 @@ const __lumina = (() => {
           if (m) {
              const table = m[1].toLowerCase();
              if (!this.tables[table]) throw this._tableNotFound(table);
-             this._cowColumns(table, 'ALL');
              const alias = m[2] ? m[2].toLowerCase() : null;
              const whereStr = m[3];
              const tData = this.tables[table];
@@ -14737,13 +16271,26 @@ const __lumina = (() => {
              const mkPtrs = alias ? (i) => ({ [alias]: i, [table]: i }) : (i) => ({ [table]: i });
 
              if (whereStr) {
-                let whereFunc = this.compileCondition(whereStr, strMap);
-                for (let i = 0; i < rowCount; i++) {
-                    if (whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                let whereFunc = this._compileCondition(whereStr, strMap);
+                // 索引で候補を絞れるなら、そこだけを確かめる（絞れなければ全走査）
+                const cand = this._indexCandidates(table, whereStr, strMap, alias);
+                const scan = cand === null ? null : cand;
+                if (scan) {
+                    for (const i of scan) {
+                        if (i < rowCount && whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                    }
+                } else {
+                    for (let i = 0; i < rowCount; i++) {
+                        if (whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                    }
                 }
              } else {
                  for (let i = 0; i < rowCount; i++) targetIndices.push(i);
              }
+             // 列の複製は「消す行がある」と判ってから。判定より先に取っていたので、
+             // 1 件も当たらない DELETE でも表を丸ごと複製していた
+             // （20 万行で `DELETE ... WHERE id = -1` が 1 回 8ms。同じ SELECT は 0.35ms）
+             if (targetIndices.length > 0) this._cowColumns(table, 'ALL');
              if (orderByStr) this._sortIndicesByOrderBy(table, targetIndices, orderByStr, strMap);
              if (limitN !== null) targetIndices = targetIndices.slice(0, limitN);
 
@@ -14777,7 +16324,7 @@ const __lumina = (() => {
              if (!m[3] && affectedRows > 0) {
                  this._warn('NO_WHERE', `DELETE on '${table}' had no WHERE clause: all ${affectedRows} rows were deleted.`);
              }
-             resultSet = returningRows || [{Result:"Success", Message:`${affectedRows} rows deleted.`}];
+             resultSet = returningRows || [{Result:"Success", Message: this._rowsMsg(affectedRows, 'deleted')}];
           } else throw new Error("Syntax Error in DELETE.");
 
           return { data: resultSet, affectedRows };
@@ -14797,7 +16344,7 @@ const __lumina = (() => {
           }
           let width = null;
           const rows = groupStrings.map(g => {
-              const vals = this.splitSelectClause(g.slice(1, -1)).map(v => {
+              const vals = this._splitSelectClause(g.slice(1, -1)).map(v => {
                   const parsed = this._parseValueToken(v, strMap);
                   if (parsed === this._DEFAULT_MARKER) throw new Error("DEFAULT is not allowed in a VALUES statement.");
                   return parsed;
@@ -14851,6 +16398,45 @@ const __lumina = (() => {
       },
 
       // テーブル名の変更（ALTER TABLE ... RENAME TO / RENAME TABLE 共用）
+      // COMMENT ON は表とは別の入れ物（this.comments）に置いてある。
+      // 表を消しても残っていたので、同じ名前で作り直すと**前の表の説明が
+      // 新しい列に付いた**（CSV を入れ直すと古い見出しが出る）。
+      // 表を消す・名前を変えるときは、説明も一緒に動かす
+      // 消した表を参照しているビューがあれば警告する（消すこと自体は止めない）
+      _warnBrokenViews(table) {
+          const broken = Object.keys(this.views || {}).filter(v =>
+              new RegExp(`\\b(?:from|join)\\s+${table}\\b`, 'i').test(this.views[v]));
+          if (broken.length === 0) return;
+          this._warn('BROKEN_VIEW',
+              `View${broken.length > 1 ? 's' : ''} ${broken.map(v => `'${v}'`).join(', ')} referenced table '${table}' and will now fail. Drop or redefine ${broken.length > 1 ? 'them' : 'it'}.`);
+      },
+
+      _forgetComments(table) {
+          if (!this.comments) return;
+          const pre = 'column:' + table + '.';
+          for (const k of Object.keys(this.comments)) {
+              if (k === 'table:' + table || k.startsWith(pre)) {
+                  this._logCommentState(k);
+                  delete this.comments[k];
+              }
+          }
+      },
+
+      _moveComments(oldName, newName) {
+          if (!this.comments) return;
+          const pre = 'column:' + oldName + '.';
+          for (const k of Object.keys(this.comments)) {
+              let next = null;
+              if (k === 'table:' + oldName) next = 'table:' + newName;
+              else if (k.startsWith(pre)) next = 'column:' + newName + '.' + k.slice(pre.length);
+              if (!next) continue;
+              this._logCommentState(k);
+              this._logCommentState(next);
+              this.comments[next] = this.comments[k];
+              delete this.comments[k];
+          }
+      },
+
       _renameTable(oldName, newName) {
           if (!this.tables[oldName]) throw new Error(`Table '${oldName}' not found.`);
           if (this.tables[newName]) throw new Error(`Table '${newName}' already exists.`);
@@ -14861,6 +16447,7 @@ const __lumina = (() => {
           this._logCreateTable(newName);
           this.tables[newName] = this.tables[oldName];
           delete this.tables[oldName];
+          this._moveComments(oldName, newName);
 
           // 他テーブルからの FK 参照先を追従させる
           for (const tn in this.tables) {
@@ -14962,7 +16549,7 @@ const __lumina = (() => {
                   if (['case', 'cast', 'convert', 'if', 'iif', 'coalesce', 'array'].includes(fname)) continue;
                   throw new Error(`Unknown function '${fm[1]}' in DEFAULT expression.`);
               }
-              this.compileCondition(masked, sm);
+              this._compileCondition(masked, sm);
               return { __expr: expr };
           }
           return raw;
@@ -14990,7 +16577,7 @@ const __lumina = (() => {
           // LIMIT 0 で行が無い場合は SELECT 句の項目数で代用する
           const selEnd = this._topLevelKeyword(body, 'from');
           const selClause = selEnd === -1 ? body.replace(/^select\s+/i, '') : body.slice(0, selEnd).replace(/^select\s+/i, '');
-          const items = this.splitSelectClause(selClause).map(x => x.trim()).filter(x => x !== '');
+          const items = this._splitSelectClause(selClause).map(x => x.trim()).filter(x => x !== '');
           // '*' は位置で別名を付けられない（展開後の列数が定義時に確定しない）ので先に弾く
           if (items.some(x => x === '*' || /\.\s*\*$/.test(x))) {
               throw new Error("A view column list cannot be combined with SELECT * — list the columns explicitly.");
@@ -15048,7 +16635,7 @@ const __lumina = (() => {
           if (this._isNowMarker(dv)) return this._nowString();
           if (this._isExprDefault(dv)) {
               const sm = [];
-              const fn = this.compileCondition(this._maskStrings(dv.__expr, sm), sm);
+              const fn = this._compileCondition(this._maskStrings(dv.__expr, sm), sm);
               return fn({}, this.tables, {});
           }
           return dv;
@@ -15158,8 +16745,25 @@ const __lumina = (() => {
                   const m = t.match(/^(?:([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*)?loop\s+([\s\S]+?)\s+end\s+loop(?:\s+[a-zA-Z_][a-zA-Z0-9_]*)?$/i);
                   if (!m) throw new Error('Syntax Error in LOOP. Use [label:] LOOP ... END LOOP.');
                   this._validateProcBody(this._splitProcBody(m[2]));
+              } else {
+                  // 制御構造でない「ふつうの文」は、先頭の語だけでも見ておく。
+                  //
+                  // 検査は制御構造の形だけで、中の文はまったく見ていなかったので、
+                  // `CREATE PROCEDURE bad BEGIN SELEKT 1; END` が作成に成功し、
+                  // CALL したときになって初めて落ちていた。
+                  // 実行はせず（副作用を起こさないため）、動詞が判るかだけを見る
+                  const verb = t.match(/^([a-zA-Z_][a-zA-Z0-9_]*)/);
+                  if (verb && !this._isKnownStatementVerb(verb[1])) {
+                      throw new Error(`Syntax Error in procedure body: '${verb[1]}' is not a statement. (${t.replace(/\s+/g, ' ').slice(0, 60)})`);
+                  }
               }
           });
+      },
+
+      // 文の先頭に来られる語かどうか。CREATE PROCEDURE / TRIGGER の本体検査で使う。
+      // ここに無い語で始まる文は、実行するまでもなく通らない
+      _isKnownStatementVerb(word) {
+          return /^(select|insert|update|delete|replace|merge|with|values|table|call|set|declare|open|fetch|close|leave|iterate|return|signal|resignal|begin|commit|rollback|savepoint|release|create|drop|alter|truncate|rename|comment|grant|revoke|use|show|describe|desc|explain|analyze|optimize|vacuum|checksum|check|prepare|execute|deallocate|reindex|refresh|pragma|do|if|while|repeat|loop|case|end)$/i.test(word);
       },
 
       // JS 値を SQL リテラルへ
@@ -15187,12 +16791,36 @@ const __lumina = (() => {
       _evalProcExpr(text, scope) {
           const sm = [];
           const masked = this._maskStrings(this._substProcLocals(text, scope), sm);
-          const v = this.compileCondition(masked, sm)({}, this.tables, {});
+          const v = this._compileCondition(masked, sm)({}, this.tables, {});
           return v === undefined ? null : v;
       },
 
       // 条件（NOT FOUND / SQLEXCEPTION / SQLSTATE）に一致するハンドラを探す。
       // SQL 標準どおり SQLEXCEPTION は「'00'/'01'/'02' で始まらない SQLSTATE」を捕まえる
+      // 手続きのループの暴走を止める番人。
+      //
+      // 従来は「100 万回まわったら止める」だけだった。統計を取ってみると、
+      // 空に近い `LOOP SET i = i + 1; END LOOP` で 100 万回に **2 分以上**かかる
+      // （1 回ごとに式を組み立て直すため）。既定の statement_timeout は 0（無制限）
+      // なので、暴走した手続きは 2 分間タブを固めてから止まっていたことになる。
+      //
+      // 回数の上限は残したまま（決定的な打ち切りとして意味がある）、
+      // 時間でも止める。statement_timeout が設定されていればそちらが先に効く
+      _PROC_LOOP_MAX_MS: 5000,
+      _procLoopGuard(n, what) {
+          if (n > 1000000) throw this._fatalError(`${what} exceeded 1,000,000 iterations.`);
+          // 毎回 Date.now() を呼ぶと回数のわりに高くつくので、たまに見る
+          if ((n & 1023) === 0) {
+              if (this._procLoopStart === undefined || this._procLoopStart === null) return;
+              const ms = Date.now() - this._procLoopStart;
+              if (ms > this._PROC_LOOP_MAX_MS) {
+                  throw this._fatalError(`${what} ran for ${(ms / 1000).toFixed(1)}s without finishing `
+                      + `(${n.toLocaleString()} iterations). Add a LEAVE, or raise the limit with `
+                      + `SET statement_timeout = <ms>.`);
+              }
+          }
+      },
+
       _findProcHandler(ctx, e) {
           // 文単位タイムアウトや反復回数上限は「保証」なのでハンドラでは捕まえない
           if (e && e.__fatal) return null;
@@ -15350,7 +16978,7 @@ const __lumina = (() => {
                   const body = this._splitProcBody(m[2]);
                   let n = 0;
                   while (this._truthy(this._evalProcExpr(m[1], ctx.scope))) {
-                      if (++n > 1000000) throw this._fatalError("WHILE loop exceeded 1,000,000 iterations.");
+                      this._procLoopGuard(++n, 'WHILE loop');
                       this._checkDeadline();
                       const r = this._runProcBlock(body, ctx);
                       if (r.last) last = r.last;
@@ -15368,7 +16996,7 @@ const __lumina = (() => {
                   const body = this._splitProcBody(m[1]);
                   let n = 0;
                   do {
-                      if (++n > 1000000) throw this._fatalError("REPEAT loop exceeded 1,000,000 iterations.");
+                      this._procLoopGuard(++n, 'REPEAT loop');
                       this._checkDeadline();
                       const r = this._runProcBlock(body, ctx);
                       if (r.last) last = r.last;
@@ -15387,7 +17015,7 @@ const __lumina = (() => {
                   const inner = { scope: ctx.scope, cursors: ctx.cursors, handlers: ctx.handlers, label };
                   let n = 0, done = false;
                   while (!done) {
-                      if (++n > 1000000) throw this._fatalError("LOOP exceeded 1,000,000 iterations (add a LEAVE).");
+                      this._procLoopGuard(++n, 'LOOP');
                       this._checkDeadline();
                       const r = this._runProcBlock(body, inner);
                       if (r.last) last = r.last;
@@ -15561,13 +17189,13 @@ const __lumina = (() => {
           }
           const params = (this.procParams && this.procParams[name]) || [];
           const argText = (m[2] || '').trim();
-          const args = argText === '' ? [] : this.splitSelectClause(argText);
+          const args = argText === '' ? [] : this._splitSelectClause(argText);
           if (args.length !== params.length) {
               throw new Error(`Procedure '${name}' expects ${params.length} argument(s), got ${args.length}.`);
           }
           const scope = Object.create(null);
           params.forEach((p, i) => {
-              const fn = this.compileCondition(args[i].trim(), strMap || []);
+              const fn = this._compileCondition(args[i].trim(), strMap || []);
               const v = fn({}, this.tables, {});
               scope[p] = v === undefined ? null : v;
           });
@@ -15578,7 +17206,9 @@ const __lumina = (() => {
               try {
                   r = this._runProcBlock(proc, { scope, cursors: Object.create(null), handlers: [], label: null });
               } catch (e) {
-                  throw new Error(`Procedure '${name}': ${e.message}`);
+                  // 入れ子で呼び合うと接頭辞が階層ぶん積まれ、原因が右端へ押し出される
+                  // （トリガーと同じ症状。畳み方も同じものを使う）
+                  throw new Error(this._nestedError('Procedure', name, e.message));
               }
               const lastRes = r.last;
               if (r.signal && r.signal.type === 'return' && r.signal.value !== null && r.signal.value !== undefined) {
@@ -15597,11 +17227,11 @@ const __lumina = (() => {
       _executeSetVar(sql, strMap) {
           const body = sql.replace(/^set\s+/i, '');
           const names = [];
-          this.splitSelectClause(body).forEach(p => {
+          this._splitSelectClause(body).forEach(p => {
               const m = p.match(/^\s*@([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*([\s\S]+)$/);
               if (!m) throw new Error("Syntax Error in SET. Use SET @name = <expression>[, @name2 = ...].");
               const name = m[1].toLowerCase();
-              const fn = this.compileCondition(m[2].trim(), strMap);
+              const fn = this._compileCondition(m[2].trim(), strMap);
               let v = fn({}, this.tables, {});
               if (v instanceof Date) v = isNaN(v.getTime()) ? null : v.toISOString().replace('T', ' ').slice(0, 19);
               this.userVars[name] = v === undefined ? null : v;
@@ -15651,8 +17281,8 @@ const __lumina = (() => {
               if (text.trim() === '') throw new Error("EXECUTE IMMEDIATE: the statement text is empty.");
               let vals = [];
               if (m[2]) {
-                  vals = this.splitSelectClause(m[2]).map(p => {
-                      const v = this.compileCondition(p.trim(), strMap)({}, this.tables, {});
+                  vals = this._splitSelectClause(m[2]).map(p => {
+                      const v = this._compileCondition(p.trim(), strMap)({}, this.tables, {});
                       return v === undefined ? null : v;
                   });
               }
@@ -15681,8 +17311,8 @@ const __lumina = (() => {
               let vals = [];
               if (m[2]) {
                   // USING の各値は定数式（リテラル / ユーザー変数 / 関数）として評価する
-                  vals = this.splitSelectClause(m[2]).map(p => {
-                      const fn = this.compileCondition(p.trim(), strMap);
+                  vals = this._splitSelectClause(m[2]).map(p => {
+                      const fn = this._compileCondition(p.trim(), strMap);
                       const v = fn({}, this.tables, {});
                       return v === undefined ? null : v;
                   });
@@ -15869,18 +17499,26 @@ const __lumina = (() => {
                   .map(t => ({ Table: t, Rows: this.tables[t].rowCount, Columns: this.tables[t].getColumnNames().length, Temp: !!this.tables[t].isTemp }));
               return { data, affectedRows: data.length };
           }
-          // SHOW SNAPSHOTS: メモリ内スナップショットの一覧
+          // SHOW SNAPSHOTS: メモリ内スナップショットの一覧。
+          // '__' で始まる名前は画面が内部で使う退避（WHERE なしの UPDATE / DELETE の
+          // 直前に取る取り消し用）なので、利用者の一覧には混ぜない
           if (/^show\s+snapshots$/i.test(sql.trim())) {
-              const data = Object.keys(this.snapshots).map(n => ({
+              const data = Object.keys(this.snapshots).filter(n => !n.startsWith('__')).map(n => ({
                   Snapshot: n, TakenAt: this.snapshots[n].at,
                   Tables: Object.keys(this.snapshots[n].tables).length, Rows: this.snapshots[n].rows
               }));
               return { data, affectedRows: data.length };
           }
-          // SHOW PROFILE: 直前に完了したクエリの実測値
-          if (/^show\s+profile$/i.test(sql.trim())) {
-              const p = this.lastProfile;
-              const data = p ? [{ Statement: p.sql, DurationMs: p.ms, Rows: p.rows, Error: p.error }] : [];
+          // SHOW PROFILE [n]: 直前に完了したクエリの実測値。
+          // n を付けると直近 n 本まで遡れる（既定 1）。1 本しか返せないと
+          // 「さっき遅かったのはどれか」を見るのに足りないため
+          const profM = sql.trim().match(/^show\s+profile(?:\s+(\d+))?$/i);
+          if (profM) {
+              const want = profM[1] ? Math.max(1, Math.min(100, parseInt(profM[1], 10))) : 1;
+              const hist = (this.profileLog || []).slice(-want).reverse();
+              const data = hist.map((p, i) => ({ '#': i + 1, Statement: p.sql, DurationMs: p.ms, Rows: p.rows, Error: p.error }));
+              // 1 本だけのときは従来の形（# 列を出さない）を保つ
+              if (want === 1) return { data: data.map(({ '#': _n, ...rest }) => rest), affectedRows: data.length };
               return { data, affectedRows: data.length };
           }
           // SHOW SLOW QUERIES: 閾値（slow_query_threshold, 既定 50ms）を超えたクエリの履歴
@@ -15972,6 +17610,16 @@ const __lumina = (() => {
                               if (!key && !(ix.cols || []).includes(c)) continue;
                               nm = k; dir = key ? key.dir : 'ASC'; uniq = uniq || !!ix.unique;
                               break;
+                          }
+                          // 名前の無い暗黙索引には、由来が判る名前を与える。
+                          //
+                          // 以前は空文字だったので、主キーの行だけ一覧の名前欄が空になり、
+                          // 「この索引は何か」も「どう指すか」も判らなかった（DROP INDEX '' は書けない）。
+                          // MySQL は主キーの索引を PRIMARY と呼ぶので、それに倣う
+                          if (!nm) {
+                              if (tbl.primaryKey === c) nm = 'PRIMARY';
+                              else if ((tbl.uniqueCols || []).includes(c)) nm = `${t}_${c}_unique`;
+                              else nm = `${t}_${c}_idx`;
                           }
                           data.push({ Table: t, Name: nm, Column: c, Expression: '', Direction: dir, Unique: uniq, Keys: tbl.indices[c].size });
                       });
@@ -16160,11 +17808,11 @@ const __lumina = (() => {
                           h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
                       }
                   };
-                  feed(cols.join(''));
+                  feed(cols.join('\u0001'));
                   for (let r = 0; r < t.rowCount; r++) {
                       for (let c = 0; c < cols.length; c++) {
                           const v = t.getValue(cols[c], r);
-                          feed('' + (v === null || v === undefined ? '\0' : (typeof v) + ':' + String(v)));
+                          feed('\u0002' + (v === null || v === undefined ? '\0' : (typeof v) + ':' + String(v)));
                       }
                   }
                   return { Table: name, Checksum: h >>> 0, Rows: t.rowCount };
@@ -16276,7 +17924,7 @@ const __lumina = (() => {
                       if (max === null || v > max) max = v;
                   }
                   return {
-                      Column: col,
+                      Column: t.label(col),
                       Type: t.colTypes[col] || 'ANY',
                       Rows: t.rowCount,
                       Nulls: nulls,
@@ -16310,6 +17958,7 @@ const __lumina = (() => {
           const t = this.tables[name];
           if (!t) throw this._tableNotFound(name);
           const data = t.getColumnNames().map(c => {
+              const label = t.label(c);
               // 複合 FK では対応する参照先列を位置で引く
               const fk = (t.foreignKeys || []).find(f => this._fkCols(f).includes(c));
               const fkRef = fk ? this._fkRefCols(fk)[this._fkCols(fk).indexOf(c)] : null;
@@ -16317,7 +17966,7 @@ const __lumina = (() => {
               const ckPk = (t.compositeKeys || []).some(ck => ck.isPK && ck.cols.includes(c));
               const ckUq = (t.compositeKeys || []).some(ck => !ck.isPK && ck.cols.includes(c));
               return {
-                  Column: c,
+                  Column: label,
                   Type: t.colTypes[c] || 'ANY',
                   Key: t.primaryKey === c ? 'PRIMARY' : ((t.uniqueCols || []).includes(c) ? 'UNIQUE' : (ckPk ? 'PRIMARY (composite)' : (ckUq ? 'UNIQUE (composite)' : ''))),
                   Indexed: !!t.indices[c],
@@ -16389,7 +18038,8 @@ const __lumina = (() => {
           statement_timeout: 'int',      // 文単位の実行時間上限 (ms)。0 で無制限
           read_only: 'bool',             // 読み取り専用モード
           slow_query_threshold: 'int',   // SHOW SLOW QUERIES に記録する閾値 (ms)
-          seed: 'float'                  // RAND()/RANDOM() の決定的な種（NULL で解除）
+          seed: 'float',                 // RAND()/RANDOM() の決定的な種（NULL で解除）
+          division_by_zero: 'divzero'    // 'null'（既定・MySQL 方式）か 'error'（標準）
       },
 
       // 全表の外部キーを走査し、親の無い子行の説明を配列で返す（空なら整合している）。
@@ -16482,8 +18132,15 @@ const __lumina = (() => {
               this.readOnly = asBool();
           } else if (kind === 'float') {
               // RAND() の種。式ライブラリ側の状態を切り替える
-              const fn = this.compileCondition(`SETSEED(${/^null$/i.test(text) ? 'NULL' : asNum(false)})`, []);
+              const fn = this._compileCondition(`SETSEED(${/^null$/i.test(text) ? 'NULL' : asNum(false)})`, []);
               fn({}, this.tables, {});
+          } else if (kind === 'divzero') {
+              const v = text.toLowerCase();
+              if (v !== 'null' && v !== 'error') {
+                  throw new Error(`SET division_by_zero: expected NULL or ERROR, got '${text}'.`);
+              }
+              this.divisionByZero = v;
+              text = v;
           }
           this.sessionSettings[name] = text;
           return { data: [{ Result: "Success", Message: `Session variable '${name}' set to ${text}.` }], affectedRows: 0 };
@@ -16500,7 +18157,8 @@ const __lumina = (() => {
           const defaults = (name) => {
               if (name === 'statement_timeout') this.statementTimeoutMs = 0;
               else if (name === 'slow_query_threshold') this.slowLogThresholdMs = 0;
-              else if (name === 'seed') { const fn = this.compileCondition('SETSEED(NULL)', []); fn({}, this.tables, {}); }
+              else if (name === 'seed') { const fn = this._compileCondition('SETSEED(NULL)', []); fn({}, this.tables, {}); }
+              else if (name === 'division_by_zero') this.divisionByZero = 'null';
           };
           if (target === 'all') {
               const kept = this.sessionSettings['read_only'];
@@ -16511,6 +18169,7 @@ const __lumina = (() => {
               defaults('statement_timeout');
               defaults('slow_query_threshold');
               defaults('seed');
+              defaults('division_by_zero');
               return { data: [{ Result: 'Success', Message: `All session variables reset to their defaults (read_only is left as it is; use SET read_only = OFF to change it).` }], affectedRows: 0 };
           }
           if (target === 'read_only') {
@@ -16526,10 +18185,10 @@ const __lumina = (() => {
       _executeDoStatement(sql, strMap) {
           const body = sql.trim().replace(/;$/, '').replace(/^do\s+/i, '').trim();
           if (body === '') throw new Error("Syntax Error. Use DO <expression>[, <expression> ...].");
-          const parts = this.splitSelectClause(body).map(p => p.trim()).filter(p => p !== '');
+          const parts = this._splitSelectClause(body).map(p => p.trim()).filter(p => p !== '');
           if (parts.length === 0) throw new Error("Syntax Error. Use DO <expression>[, <expression> ...].");
           parts.forEach(p => {
-              const fn = this.compileCondition(p, strMap);
+              const fn = this._compileCondition(p, strMap);
               fn({}, this.tables, {});
           });
           return { data: [{ Result: 'Success', Message: `DO evaluated ${parts.length} expression(s); results discarded.` }], affectedRows: 0 };
@@ -16657,7 +18316,7 @@ const __lumina = (() => {
               const pks = (t.compositeKeys || []).filter(ck => ck.isPK).flatMap(ck => ck.cols)
                   .concat(t.primaryKey ? [t.primaryKey] : []);
               const data = t.getColumnNames().map((c, i) => ({
-                  cid: i, name: c, type: (t.colTypes && t.colTypes[c]) ? t.colTypes[c] : 'ANY',
+                  cid: i, name: t.label(c), type: (t.colTypes && t.colTypes[c]) ? t.colTypes[c] : 'ANY',
                   notnull: (t.notNullCols.includes(c) || pks.includes(c)) ? 1 : 0,
                   dflt_value: this._defaultToText(t.defaults[c]),
                   pk: pks.includes(c) ? pks.indexOf(c) + 1 : 0
@@ -16687,11 +18346,46 @@ const __lumina = (() => {
 
       // ============ INFORMATION_SCHEMA（標準のカタログビュー） ============
       // information_schema.<name> を参照するクエリの FROM を一時テーブルへ差し替える。
-      // expandViews より前に呼ばれる（ビュー本文からの参照も同じ経路を通る）
+      // _expandViews より前に呼ばれる（ビュー本文からの参照も同じ経路を通る）
       _INFO_SCHEMA_VIEWS: ['tables', 'columns', 'views', 'key_column_usage', 'table_constraints', 'schemata', 'routines', 'sequences',
                            'referential_constraints', 'check_constraints', 'statistics', 'triggers', 'parameters'],
 
-      expandInfoSchema(sql) {
+      // 各カタログビューの列。**行が 0 件でも列は在る**ようにするために要る。
+      //
+      // _materializeRows は行が空で列名も渡されないと「列ゼロの表」を作る。
+      // その結果、シーケンスを 1 つも作っていない状態で
+      //     SELECT sequence_name FROM information_schema.sequences
+      // が 0 件ではなく "Column 'sequence_name' not found." になっていた。
+      // 実表は空でも列を保つので、カタログだけが違う振る舞いをしていたことになる
+      // （リファレンスの例文 3 本がこれで落ちていた）。
+      //
+      // 並びは _buildInfoSchemaRows が積む行のキーと一致させること。
+      // ずれると、行があるときと無いときで列の並びが変わる
+      _INFO_SCHEMA_COLUMNS: {
+          tables: ['table_catalog', 'table_schema', 'table_name', 'table_type', 'table_rows', 'table_comment'],
+          columns: ['table_catalog', 'table_schema', 'table_name', 'column_name', 'ordinal_position',
+                    'column_default', 'collation_name', 'is_nullable', 'data_type', 'column_key', 'extra', 'column_comment'],
+          views: ['table_catalog', 'table_schema', 'table_name', 'view_definition', 'is_updatable', 'check_option'],
+          key_column_usage: ['constraint_schema', 'constraint_name', 'table_schema', 'table_name', 'column_name',
+                             'ordinal_position', 'referenced_table_name', 'referenced_column_name'],
+          table_constraints: ['constraint_schema', 'constraint_name', 'table_schema', 'table_name', 'constraint_type'],
+          schemata: ['catalog_name', 'schema_name', 'default_character_set_name'],
+          routines: ['routine_catalog', 'routine_schema', 'routine_name', 'routine_type', 'data_type', 'routine_definition'],
+          sequences: ['sequence_catalog', 'sequence_schema', 'sequence_name', 'start_value', 'increment',
+                      'last_value', 'minimum_value', 'maximum_value', 'cycle_option'],
+          referential_constraints: ['constraint_catalog', 'constraint_schema', 'constraint_name',
+                                    'unique_constraint_schema', 'unique_constraint_name', 'match_option',
+                                    'update_rule', 'delete_rule', 'table_name', 'referenced_table_name'],
+          check_constraints: ['constraint_catalog', 'constraint_schema', 'constraint_name', 'table_name', 'check_clause'],
+          statistics: ['table_catalog', 'table_schema', 'table_name', 'non_unique', 'index_name', 'seq_in_index',
+                       'column_name', 'expression', 'collation', 'index_type', 'cardinality'],
+          triggers: ['trigger_catalog', 'trigger_schema', 'trigger_name', 'event_manipulation', 'event_object_schema',
+                     'event_object_table', 'action_timing', 'action_orientation', 'action_statement'],
+          parameters: ['specific_catalog', 'specific_schema', 'specific_name', 'ordinal_position',
+                       'parameter_mode', 'parameter_name', 'data_type', 'routine_type']
+      },
+
+      _expandInfoSchema(sql) {
           // sqlite_master（SQLite 互換のカタログ表）も同じ仕組みで実体化する
           if (/\bsqlite_master\b/i.test(sql) && !this.tables['sqlite_master']) {
               const rows = [];
@@ -16717,7 +18411,8 @@ const __lumina = (() => {
                   throw new Error(`INFORMATION_SCHEMA.${name.toUpperCase()} is not available. Supported: ${this._INFO_SCHEMA_VIEWS.map(v => v.toUpperCase()).join(', ')}.`);
               }
               const tmp = `__tmp_is_${key}`;
-              this._materializeRows(tmp, this._buildInfoSchemaRows(key));
+              // 列名を必ず渡す。0 件でも列は残る（上の _INFO_SCHEMA_COLUMNS を参照）
+              this._materializeRows(tmp, this._buildInfoSchemaRows(key), this._INFO_SCHEMA_COLUMNS[key]);
               return tmp;
           });
       },
@@ -16761,7 +18456,7 @@ const __lumina = (() => {
                       pos++;
                       const isPk = t.primaryKey === c || (t.compositeKeys || []).includes(c);
                       rows.push({
-                          TABLE_CATALOG: 'lumina', TABLE_SCHEMA: SCHEMA, TABLE_NAME: tn, COLUMN_NAME: c,
+                          TABLE_CATALOG: 'lumina', TABLE_SCHEMA: SCHEMA, TABLE_NAME: tn, COLUMN_NAME: t.label(c),
                           ORDINAL_POSITION: pos,
                           COLUMN_DEFAULT: this._defaultToText(t.defaults[c]),
                           COLLATION_NAME: (t.collations && t.collations[c]) || null,
@@ -16855,16 +18550,25 @@ const __lumina = (() => {
                           CARDINALITY: key.col && t.indices[key.col] ? t.indices[key.col].size : null
                       }));
                   });
-                  // PRIMARY KEY / UNIQUE 由来の暗黙索引（名前付き索引に含まれないもの）
+                  // PRIMARY KEY / UNIQUE 由来の暗黙索引（名前付き索引に含まれないもの）。
+                  //
+                  // 以前は `t.indices[c]` が在るものだけを並べていた。索引の実体は
+                  // 使われた時点で作られるので、宣言しただけの主キーはここに出ない。
+                  // その結果、同じ表について columns は column_key='PRI' と言い、
+                  // table_constraints も PRIMARY KEY と言うのに、statistics だけが
+                  // 「索引は 1 つも無い」と答えていた（起動時の見本 3 表がまさにその状態）。
+                  // 宣言があれば並べ、実体がまだ無いときは CARDINALITY を NULL にする
+                  // （MySQL も未収集の統計は NULL を返す）
                   const covered = new Set();
                   Object.keys(named).filter(k => named[k].table === tn)
                       .forEach(k => (named[k].cols || []).forEach(c => covered.add(c)));
                   const implicit = [...(t.primaryKey ? [t.primaryKey] : []), ...(t.uniqueCols || [])];
-                  [...new Set(implicit)].filter(c => !covered.has(c) && t.indices[c]).forEach(c => rows.push({
+                  [...new Set(implicit)].filter(c => !covered.has(c)).forEach(c => rows.push({
                       TABLE_CATALOG: 'lumina', TABLE_SCHEMA: SCHEMA, TABLE_NAME: tn,
                       NON_UNIQUE: 0, INDEX_NAME: t.primaryKey === c ? 'PRIMARY' : `uq_${tn}_${c}`,
                       SEQ_IN_INDEX: 1, COLUMN_NAME: c, EXPRESSION: null,
-                      COLLATION: 'A', INDEX_TYPE: 'HASH', CARDINALITY: t.indices[c].size
+                      COLLATION: 'A', INDEX_TYPE: 'HASH',
+                      CARDINALITY: t.indices[c] ? t.indices[c].size : null
                   }));
               });
               return rows;
@@ -17037,7 +18741,7 @@ const __lumina = (() => {
                 if (!t) throw this._tableNotFound(table);
                 // 索引キーを解析する。並び順（ASC/DESC/NULLS）はハッシュ索引には影響しないため
                 // メタデータとして記録するだけ。式キーは対応する列が無いのでハッシュを張らない
-                const keys = this.splitSelectClause(m[5]).map(raw => {
+                const keys = this._splitSelectClause(m[5]).map(raw => {
                     const item = raw.trim();
                     if (item === '') throw new Error("Syntax Error in CREATE INDEX: empty index key.");
                     const km = item.match(/^([a-zA-Z0-9_]+)(?:\s+(asc|desc))?(?:\s+nulls\s+(first|last))?$/i);
@@ -17050,7 +18754,7 @@ const __lumina = (() => {
                     // 列単位ハッシュでは加速できないので式テキストの記録に留める
                     const dm = item.match(/^([\s\S]+?)(?:\s+(asc|desc))?(?:\s+nulls\s+(first|last))?$/i);
                     const exprText = dm[1].trim();
-                    const ef = this.compileCondition(exprText, strMap);
+                    const ef = this._compileCondition(exprText, strMap);
                     if (t.rowCount > 0) ef({ [table]: 0 }, this.tables, { [table]: table });
                     return { expr: this._restoreStrings(exprText, strMap), dir: (dm[2] || 'ASC').toUpperCase(), nulls: dm[3] ? dm[3].toUpperCase() : null };
                 });
@@ -17095,7 +18799,7 @@ const __lumina = (() => {
                 if (partialWhere) {
                     // 構文だけでなく列名も検証する（未知の列は行評価まで気づけないため、
                     // 実データが 1 行でもあればそこで評価して確かめる）
-                    const pf = this.compileCondition(partialWhere, strMap);
+                    const pf = this._compileCondition(partialWhere, strMap);
                     if (t.rowCount > 0) pf({ [table]: 0 }, this.tables, { [table]: table });
                 }
                 cols.forEach(c => t.createIndex(c));
@@ -17128,7 +18832,7 @@ const __lumina = (() => {
              if (!m[1] && this.functions[name]) throw new Error(`Function '${name}' already exists. Use CREATE OR REPLACE FUNCTION.`);
              // 組み込み関数の上書きは禁止（式コンパイラの写像と衝突するため）
              if (this._isBuiltinFunctionName(name)) throw new Error(`'${name.toUpperCase()}' is a built-in function and cannot be redefined.`);
-             const params = (m[3] || '').trim() === '' ? [] : this.splitSelectClause(m[3]).map(p => {
+             const params = (m[3] || '').trim() === '' ? [] : this._splitSelectClause(m[3]).map(p => {
                  const pm = p.trim().match(/^([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+[a-zA-Z][a-zA-Z0-9_]*(?:\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?)?$/);
                  if (!pm) throw new Error(`Invalid parameter declaration '${p.trim()}' in CREATE FUNCTION.`);
                  return pm[1].toLowerCase();
@@ -17140,7 +18844,7 @@ const __lumina = (() => {
              this.functions[name] = { params, body, returns: m[4] ? m[4].toUpperCase() : 'TEXT' };
              // 定義時に式としてコンパイルできるか検証する（引数はダミーの 0 で置換）
              try {
-                 this.compileCondition(params.reduce((b, p) => b.replace(new RegExp('\\b' + p + '\\b', 'gi'), '0'), body), []);
+                 this._compileCondition(params.reduce((b, p) => b.replace(new RegExp('\\b' + p + '\\b', 'gi'), '0'), body), []);
              } catch (e) {
                  delete this.functions[name];
                  throw new Error(`Invalid function body: ${e.message}`);
@@ -17215,6 +18919,22 @@ const __lumina = (() => {
                 }
                 if (!/^select\b/i.test(body)) throw new Error("VIEW definition must be a SELECT statement.");
                 if (new RegExp(`\\b(from|join)\\s+${name}\\b`, 'i').test(body)) throw new Error("View cannot reference itself.");
+                // 自分自身だけでなく、**回り回って自分へ戻る**参照も止める。
+                // 直接の自己参照しか見ていなかったので `a -> b -> a` は作れてしまい、
+                // 引いたときになって `Table 'a' not found. Did you mean 'a'?` という
+                // 意味の通らないエラーになっていた（作った側には理由が判らない）
+                {
+                    const refsOf = (sqlText) => [...String(sqlText).matchAll(/\b(?:from|join)\s+([a-zA-Z0-9_]+)/gi)].map(x => x[1].toLowerCase());
+                    const seen = new Set([name]);
+                    const stack = refsOf(body);
+                    while (stack.length) {
+                        const n = stack.pop();
+                        if (n === name) throw new Error(`View '${name}' would reference itself through '${[...seen].filter(x => x !== name).join(' -> ') || n}': views cannot form a cycle.`);
+                        if (seen.has(n) || !this.views[n]) continue;
+                        seen.add(n);
+                        stack.push(...refsOf(this.views[n]));
+                    }
+                }
                 if (colList) body = this._applyViewColumnList(body, colList, strMap);
                 const replaced = orReplace && this.views[name];
                 this._logViewState(name);
@@ -17236,7 +18956,7 @@ const __lumina = (() => {
                 const name = m[2].toLowerCase();
                 if (this.procedures[name] && !orReplace) throw new Error(`Procedure '${name}' already exists.`);
                 const replaced = orReplace && !!this.procedures[name];
-                const params = (m[3] || '').trim() === '' ? [] : this.splitSelectClause(m[3]).map(p => {
+                const params = (m[3] || '').trim() === '' ? [] : this._splitSelectClause(m[3]).map(p => {
                     // IN/OUT/INOUT の修飾と型は受理して名前だけ使う（値渡しのみ対応）
                     const pm = p.trim().match(/^(?:(?:in|out|inout)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+[a-zA-Z][a-zA-Z0-9_]*(?:\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?)?$/i);
                     if (!pm) throw new Error(`Invalid parameter declaration '${p.trim()}' in CREATE PROCEDURE.`);
@@ -17332,7 +19052,7 @@ const __lumina = (() => {
              if (!m) throw new Error("Syntax Error in CREATE TYPE. Use CREATE TYPE name AS ENUM ('a', 'b', ...).");
              const name = m[1].toLowerCase();
              if (this.domains[name]) throw new Error(`Domain or type '${name}' already exists.`);
-             const rawValues = this.splitSelectClause(m[2]).map(v => v.trim()).filter(v => v !== '');
+             const rawValues = this._splitSelectClause(m[2]).map(v => v.trim()).filter(v => v !== '');
              if (rawValues.length === 0) throw new Error("CREATE TYPE ... AS ENUM requires at least one value.");
              const values = rawValues.map(t => {
                  const sm2 = t.match(/^__STR_(\d+)__$/);
@@ -17468,6 +19188,7 @@ const __lumina = (() => {
                 const isTempFlag = !!likeM[1];
                 const ifNotExists = !!likeM[2];
                 const tableName = likeM[3].toLowerCase();
+                if (likeM[3] !== tableName) this.tableLabels[tableName] = String(likeM[3]);
                 const srcName = likeM[4].toLowerCase();
                 if (this.tables[tableName] || this.views[tableName]) {
                     if (ifNotExists) {
@@ -17503,6 +19224,7 @@ const __lumina = (() => {
                 const isTempFlag = !!ctasM[1];
                 const ifNotExists = !!ctasM[2];
                 const tableName = ctasM[3].toLowerCase();
+                if (ctasM[3] !== tableName) this.tableLabels[tableName] = String(ctasM[3]);
                 if (this.tables[tableName] || this.views[tableName]) {
                     if (ifNotExists) {
                         return { data: [{ Result: "Success", Message: `Table '${tableName}' already exists. Skipped.` }], affectedRows: 0 };
@@ -17577,6 +19299,7 @@ const __lumina = (() => {
                 const isTempFlag = !!m[1];
                 const ifNotExists = !!m[2];
                 const tableName = m[3].toLowerCase();
+                if (m[3] !== tableName) this.tableLabels[tableName] = String(m[3]);
                 if (this.tables[tableName] || this.views[tableName]) {
                     if (ifNotExists) {
                         return { data: [{ Result: "Success", Message: `Table '${tableName}' already exists. Skipped.` }], affectedRows: 0 };
@@ -17587,7 +19310,7 @@ const __lumina = (() => {
                 this._logCreateTable(tableName);
 
                 // 列定義は括弧を考慮して分割する（CHECK(x IN (1,2)) 等の内部カンマを保護）
-                const defs = this.splitSelectClause(colsText);
+                const defs = this._splitSelectClause(colsText);
                 const colDefs = [];
                 const foreignKeys = [];
                 const tableLevelPks = [];
@@ -17708,7 +19431,9 @@ const __lumina = (() => {
                         if (collM) {
                             colCollation = collM[1].toUpperCase();
                             if (!this._COLLATIONS.has(colCollation)) {
-                                throw new Error(`Unknown collation '${collM[1]}'. Use NOCASE / BINARY / NOACCENT / NUMERIC.`);
+                                throw new Error(`Unknown collation '${collM[1]}'. `
+                                    + `Use NOCASE / BINARY / NOACCENT / NUMERIC / KANA. `
+                                    + `Locale-aware ordering (ICU) is not available; sort by a reading column instead.`);
                             }
                             def = def.slice(0, collM.index) + ' ' + def.slice(collM.index + collM[0].length);
                         }
@@ -17734,6 +19459,8 @@ const __lumina = (() => {
                         }
                         let parts = def.trim().split(/\s+/);
                         const colName0 = parts[0].toLowerCase();
+                        // 書かれた綴り（結果の見出し・DESCRIBE・DDL の再構成に使う）
+                        const colLabel0 = String(parts[0]);
                         let declType = parts.length > 1 && parts[1] ? parts[1].toUpperCase() : 'ANY';
                         // ユーザー定義ドメイン / 列挙型は基底型へ展開し、付随する制約を列へ移す
                         const dom = this.domains ? this.domains[declType.toLowerCase()] : null;
@@ -17750,7 +19477,7 @@ const __lumina = (() => {
                                 defaultVal = this._parseDefaultLiteral(this._maskStrings(dom.defaultText, sm3), sm3);
                             }
                         }
-                        colDefs.push({ name: colName0, type: declType, isPK, isUnique, notNull, autoInc, defaultVal, hasDefault: dm !== null || (dom && dom.defaultText !== null), generatedExpr, onUpdateNow, colRef, collation: colCollation });
+                        colDefs.push({ name: colName0, label: colLabel0, type: declType, isPK, isUnique, notNull, autoInc, defaultVal, hasDefault: dm !== null || (dom && dom.defaultText !== null), generatedExpr, onUpdateNow, colRef, collation: colCollation });
                     }
                 });
 
@@ -17841,7 +19568,7 @@ const __lumina = (() => {
                 }
 
                 const t = new Table();
-                colDefs.forEach(cd => t.addColumn(cd.name, cd.type));
+                colDefs.forEach(cd => t.addColumn(cd.label || cd.name, cd.type));
                 // 桁指定・長さ指定を覚えておく。従来は「内部表現に影響しない」として
                 // 捨てていたため、DECIMAL(10,2) や VARCHAR(3) が単なる飾りで、
                 // 123.4567 や 8 文字がそのまま入っていた（CAST では正しく丸め・切り詰めるので
@@ -17895,7 +19622,7 @@ const __lumina = (() => {
                  if (this.tables[table].cols[newCol]) throw new Error(`Column '${newCol}' already exists.`);
 
                  this._logFullTable(table);
-                 this.tables[table].renameColumn(oldCol, newCol);
+                 this.tables[table].renameColumn(oldCol, m[3]);   // 新しい名前は書かれた綴りで渡す
                  this._syncIndexNamesOnColumnChange(table, oldCol, newCol);
                  resultSet = [{ Result: "Success", Message: `Column '${oldCol}' renamed to '${newCol}'.` }];
                  return { data: resultSet, affectedRows: 0 };
@@ -18070,8 +19797,16 @@ const __lumina = (() => {
                  if (!this.tables[refTable]) throw new Error(`Table '${refTable}' not found.`);
                  const refTbl = this.tables[refTable];
                  refCols.forEach(c => { if (!refTbl.cols[c]) throw new Error(`Column '${c}' not found in table '${refTable}'.`); });
-                 if ((t.foreignKeys || []).some(fk => this._fkCols(fk).join(',') === cols.join(','))) {
-                     throw new Error(`FOREIGN KEY on '${cols.join(', ')}' already exists.`);
+                 {
+                     // 同じ列に既に外部キーがある場合。以前は「already exists」とだけ
+                     // 返していたので、**その制約の名前**（自動で付く `fk_<表>_<列>`）も
+                     // 消し方も判らず、名前を付け直す道が塞がって見えていた
+                     const dup = (t.foreignKeys || []).find(fk => this._fkCols(fk).join(',') === cols.join(','));
+                     if (dup) {
+                         const dupName = dup.name || `fk_${table}_${this._fkCols(dup).join('_')}`;
+                         throw new Error(`FOREIGN KEY on '${cols.join(', ')}' already exists as '${dupName}'.`
+                             + ` Drop it first: ALTER TABLE ${table} DROP CONSTRAINT ${dupName}`);
+                     }
                  }
                  // 既存データ検証: NULL を含まないタプルが参照先に存在すること
                  for (let i = 0; i < t.rowCount; i++) {
@@ -18100,7 +19835,7 @@ const __lumina = (() => {
                  const expr = this._restoreStrings(m[3].trim(), strMap);
                  // 既存データ検証: 全行が CHECK を満たすこと
                  const sm = [];
-                 const fn = this.compileCondition(this._maskStrings(expr, sm), sm);
+                 const fn = this._compileCondition(this._maskStrings(expr, sm), sm);
                  const aliases = { [table]: table };
                  for (let i = 0; i < t.rowCount; i++) {
                      let ok; try { ok = fn({ [table]: i }, this.tables, aliases); } catch (e) { ok = false; }
@@ -18140,6 +19875,17 @@ const __lumina = (() => {
                      this._dropNamedConstraint(t, name, entry);
                      const label = { pk: 'PRIMARY KEY', unique: 'UNIQUE', fk: 'FOREIGN KEY' }[entry.kind] || entry.kind.toUpperCase();
                      return { data: [{ Result: "Success", Message: `${label} constraint '${name}' dropped.` }], affectedRows: 0 };
+                 }
+                 // カタログ（information_schema.table_constraints / SHOW）は、名前を
+                 // 付けずに作った外部キーへ `fk_<表>_<列>` という名前を出している。
+                 // その名前で DROP できないと、画面に出ている名前が使えないことになる
+                 // ので、自動生成名でも外せるようにする
+                 const autoFk = (t.foreignKeys || []).find(
+                     f => !f.name && `fk_${table}_${this._fkCols(f).join('_')}` === name);
+                 if (autoFk) {
+                     this._logTableMeta(table);
+                     t.foreignKeys = t.foreignKeys.filter(f => f !== autoFk);
+                     return { data: [{ Result: "Success", Message: `FOREIGN KEY constraint '${name}' dropped.` }], affectedRows: 0 };
                  }
                  throw new Error(`Constraint '${name}' not found on '${table}'.`);
              }
@@ -18310,7 +20056,7 @@ const __lumina = (() => {
                  // USING <expr>: 旧行の値で式を評価してから新しい型で格納する（PostgreSQL 互換）
                  let transform = null;
                  if (m[4]) {
-                     const uf = this.compileCondition(m[4].trim(), strMap);
+                     const uf = this._compileCondition(m[4].trim(), strMap);
                      transform = new Array(t.rowCount);
                      for (let i = 0; i < t.rowCount; i++) {
                          transform[i] = uf({ [table]: i }, this.tables, { [table]: table });
@@ -18380,6 +20126,7 @@ const __lumina = (() => {
                  const parts = def.trim().split(/\s+/);
                  if (parts.length > 2 || !parts[0]) throw new Error("Syntax Error in ALTER TABLE ADD COLUMN. Use ADD COLUMN name [type] [DEFAULT value] [NOT NULL] [FIRST | AFTER col].");
                  const colName = parts[0].toLowerCase();
+                 const colLabel = String(parts[0]);   // 書かれたとおりの綴り（見出し用）
                  if (this.tables[table].cols[colName]) {
                      if (ifNotExistsCol) return { data: [{ Result: "Success", Message: `Column '${colName}' already exists. Skipped.` }], affectedRows: 0 };
                      throw new Error(`Column '${colName}' already exists.`);
@@ -18394,7 +20141,7 @@ const __lumina = (() => {
                  }
 
                  this._logFullTable(table); // 列構成が変わるため全体スナップショット
-                 t.addColumn(colName, type);
+                 t.addColumn(colLabel || colName, type);
                  if (hasDefault && defaultVal !== null && defaultVal !== undefined) {
                      // DEFAULT CURRENT_TIMESTAMP は追加時点の時刻で既存行を埋める
                      const fillVal = this._resolveDefaultValue(defaultVal);
@@ -18423,7 +20170,7 @@ const __lumina = (() => {
                  // 生成列: 式を記録し、既存行の値もその場で埋める
                  if (genExpr) {
                      const sm2 = [];
-                     const gf = this.compileCondition(this._maskStrings(genExpr, sm2), sm2);
+                     const gf = this._compileCondition(this._maskStrings(genExpr, sm2), sm2);
                      const aliases2 = { [table]: table };
                      try {
                          for (let i = 0; i < t.rowCount; i++) t.setValue(colName, i, gf({ [table]: i }, this.tables, aliases2));
@@ -18678,6 +20425,15 @@ const __lumina = (() => {
                     }
                     this._logDropTable(table);
                     delete this.tables[table];
+                    this._forgetComments(table);
+                    // 実体は tables に置いてあるので DROP TABLE でも消えるが、
+                    // 登録（matViews）が残って「表は無いのに already exists」になっていた。
+                    // REFRESH すると消したはずのものが復活もした
+                    if (this.matViews && this.matViews[table]) delete this.matViews[table];
+                    // この表を使っているビューは、消した瞬間には何も言わずに壊れる。
+                    // 次に引いたとき `Table 't' not found. Did you mean 'vw'?` という
+                    // 無関係な案内が出るだけなので、消した時点で名指ししておく
+                    this._warnBrokenViews(table);
                     resultSet = [{Result:"Success", Message:`Table '${table}' dropped.`}];
                 } else {
                     // 原子性: IF EXISTS でなければ全テーブルの存在を先に検証してから削除する
@@ -18688,6 +20444,8 @@ const __lumina = (() => {
                         if (!this.tables[n]) return;
                         this._logDropTable(n);
                         delete this.tables[n];
+                        this._forgetComments(n);
+                        if (this.matViews && this.matViews[n]) delete this.matViews[n];
                         dropped.push(n);
                     });
                     const skipNote = missing.length > 0 ? ` (${missing.length} skipped)` : '';
@@ -18998,18 +20756,11 @@ const __lumina = (() => {
           }
       },
 
-      // fn を文単位で原子的に実行する。throw したら変更を巻き戻して再 throw する
-      _atomicStatement(fn) {
-          const mark = this._stmtBegin();
-          try {
-              const r = fn();
-              this._stmtCommit(mark);
-              return r;
-          } catch (e) {
-              try { this._stmtRollback(mark); } catch (e2) { /* 巻き戻しの失敗で元の例外を隠さない */ }
-              throw e;
-          }
-      },
+      // _atomicStatement（fn を文単位で原子的に実行する包み）は、
+      // どこからも呼ばれていなかったので v2.0 で消した。同じことは
+      // 呼び出し側が _stmtBegin / _stmtCommit / _stmtRollback を直に書いている
+      // （js/engine/engine-dml.js の REPLACE / INSERT / MERGE の 3 か所）。
+      // tools/lint.mjs の 10 番目の検査が、この手の取り残しを次から拾う
 
       _executeTransaction(sql) {
           if (/^(begin|start\s+transaction)/i.test(sql)) {
@@ -19101,6 +20852,8 @@ const __lumina = (() => {
             rowCount: t.rowCount, capacity: t.capacity,
             strPools: t.strPools, strMaps: t.strMaps, cols: Object.create(null),
             colTypes: t.colTypes,
+            // 書かれたとおりの列名。無い版の保存データから読んでも空になるだけで害はない
+            colLabels: t.colLabels,
             foreignKeys: t.foreignKeys,
             primaryKey: t.primaryKey,
             uniqueCols: t.uniqueCols,
@@ -19151,6 +20904,7 @@ const __lumina = (() => {
         dump.__matviews__ = JSON.parse(JSON.stringify(this.matViews));
         dump.__functions__ = JSON.parse(JSON.stringify(this.functions));
         dump.__procparams__ = JSON.parse(JSON.stringify(this.procParams || {}));
+        dump.__tablelabels__ = Object.assign(Object.create(null), this.tableLabels || {});
         dump.__userversion__ = this.userVersion || 0;
         return dump;
       },
@@ -19169,6 +20923,7 @@ const __lumina = (() => {
         this.matViews = Object.assign(Object.create(null), (dump && dump.__matviews__) ? JSON.parse(JSON.stringify(dump.__matviews__)) : {});
         this.functions = Object.assign(Object.create(null), (dump && dump.__functions__) ? JSON.parse(JSON.stringify(dump.__functions__)) : {});
         this.procParams = Object.assign(Object.create(null), (dump && dump.__procparams__) ? JSON.parse(JSON.stringify(dump.__procparams__)) : {});
+        this.tableLabels = Object.assign(Object.create(null), (dump && dump.__tablelabels__) || {});
         this.userVersion = (dump && typeof dump.__userversion__ === 'number') ? dump.__userversion__ : 0;
         // for..in ではなく Object.keys（汚染された Object.prototype のキーを拾わないため）
         for(const tName of Object.keys(dump)) {
@@ -19191,6 +20946,7 @@ const __lumina = (() => {
             t.strMaps[c] = map;
           }
           t.colTypes = Object.assign(Object.create(null), dt.colTypes || {});
+          t.colLabels = Object.assign(Object.create(null), dt.colLabels || {});
           t.foreignKeys = dt.foreignKeys || [];
           t.primaryKey = dt.primaryKey || null;
           t.uniqueCols = dt.uniqueCols || [];
@@ -19308,15 +21064,29 @@ const __lumina = (() => {
               return { sql: stmt, ...res };
           });
           const succeeded = results.filter(r => !r.error).length;
-          return { results, total: statements.length, succeeded, failed: statements.length - succeeded };
+          // 各文の警告をまとめて上へ返す。
+          //
+          // 1 文ずつ流すと `DELETE FROM t` は NO_WHERE 警告を返すのに、
+          // スクリプトにすると warnings がどこにも出ていなかった。
+          // うっかりの全件削除がいちばん起きるのは複数文を続けて流すときなので、
+          // 警告が消えるのはちょうど逆向きだった。どの文のものかも判るようにする
+          const warnings = [];
+          results.forEach(r => {
+              (r.warnings || []).forEach(w => warnings.push({ ...w, Statement: String(r.sql).replace(/\s+/g, ' ').trim().slice(0, 120) }));
+          });
+          const out = { results, total: statements.length, succeeded, failed: statements.length - succeeded };
+          if (warnings.length > 0) out.warnings = warnings;
+          return out;
       },
 
       // 単一テーブルの CREATE TABLE 文を組み立てる（SHOW CREATE TABLE / exportSQL 共用）
       buildCreateTableSQL(tName) {
           const t = this.tables[tName];
+          const tLabel = this.tableLabel ? this.tableLabel(tName) : tName;
           const cols = t.getColumnNames();
           const colDefs = cols.map(c => {
-              let def = c + (t.colTypes[c] && t.colTypes[c] !== 'ANY' ? ` ${t.colTypes[c]}` : '');
+              // 定義は書かれた綴りで出す。読み込み直せば同じ表に戻る
+              let def = t.label(c) + (t.colTypes[c] && t.colTypes[c] !== 'ANY' ? ` ${t.colTypes[c]}` : '');
               // 生成列は型のみ + GENERATED ALWAYS AS (expr) STORED（他の修飾は付かない）
               if (t.generatedCols && c in t.generatedCols) {
                   return def + ` GENERATED ALWAYS AS (${t.generatedCols[c]}) STORED`;
@@ -19357,7 +21127,7 @@ const __lumina = (() => {
                   colDefs.push(`${chk.name ? `CONSTRAINT ${chk.name} ` : ''}CHECK (${chk.expr})`);
               });
           }
-          return `CREATE ${t.isTemp ? 'TEMPORARY ' : ''}TABLE ${tName} (${colDefs.join(', ')})`;
+          return `CREATE ${t.isTemp ? 'TEMPORARY ' : ''}TABLE ${tLabel} (${colDefs.join(', ')})`;
       },
 
       // SQL ダンプの本体。1 文ずつ emit へ渡す。
@@ -19366,6 +21136,35 @@ const __lumina = (() => {
       // 文字列が 1 本できていた（配列と合わせて山が二重になる）。書き出し先が
       // Blob なら断片の配列をそのまま渡せるので、連結を挟まずに済む
       _exportSQLTo(emit) {
+          // 書き出した SQL は「読み戻せる」ことが前提の成果物。
+          //
+          // 新しいページには users / products / orders が最初から在るので、
+          // そのまま取り込むと 8 文中 6 文が `Table 'users' already exists.` /
+          // `PRIMARY KEY constraint failed` で落ちていた。自分の表 1 つを
+          // 書き出したつもりが「6 件失敗」と出るので、何が起きたのか判らない。
+          //
+          // 先頭で同名の表を落としてから作る。外部キーがあるので、
+          // **参照する側から先に**落とす（親を先に落とすと弾かれる）
+          {
+            const names = Object.keys(this.tables)
+                .filter(n => !n.startsWith('__tmp_') && !this.tables[n].isTemp);
+            const refs = Object.create(null);       // 表 -> それが参照している表
+            names.forEach(n => {
+                refs[n] = new Set((this.tables[n].foreignKeys || []).map(fk => fk.refTable).filter(r => names.includes(r) && r !== n));
+            });
+            // 「まだ誰からも参照されていない表」から順に取り出す。
+            // A が B を参照しているなら A を先に落とさないと弾かれる
+            const remaining = new Set(names);
+            const order = [];
+            while (remaining.size > 0) {
+                const free = [...remaining].filter(n =>
+                    ![...remaining].some(other => other !== n && refs[other].has(n)));
+                // 循環参照で 1 つも取れなくなったら、残りをそのまま出す（実害は無い）
+                const batch = free.length > 0 ? free : [...remaining];
+                batch.forEach(n => { order.push(n); remaining.delete(n); });
+            }
+            order.forEach(n => emit(`DROP TABLE IF EXISTS ${n};`));
+          }
           for (let tName in this.tables) {
               if (tName.startsWith('__tmp_')) continue;
               if (this.tables[tName].isTemp) continue; // TEMPORARY テーブルはエクスポート対象外
@@ -19558,10 +21357,22 @@ export const LUMINA_VERSION = __lumina.LUMINA_VERSION;
 
 /**
  * 新しいインメモリのデータベースを作る。
- * @param {{ statementTimeoutMs?: number, readOnly?: boolean }} [options]
+ *
+ * DatabaseEngine のコンストラクタは、画面で最初の 1 分を成立させるために
+ * users / products / orders の見本を入れる。部品として使う側にとっては
+ * 「作った覚えのない表が 3 つある」「CREATE TABLE users が既存として弾かれる」
+ * という驚きにしかならないので、ここでは**空で返す**。
+ * 見本が要るときだけ sampleData: true を渡す。
+ *
+ * @param {{ statementTimeoutMs?: number, readOnly?: boolean, sampleData?: boolean }} [options]
  */
 export function createDatabase(options = {}) {
     const db = new __lumina.DatabaseEngine();
+    // 辞書ごと差し替えず、中身だけ消す。tables には相関サブクエリ用の
+    // 非列挙の後方参照が張ってある（差し替えると EXISTS が黙って 0 行になる）
+    if (!options.sampleData) {
+        for (const name of Object.keys(db.tables)) delete db.tables[name];
+    }
     if (options.statementTimeoutMs !== undefined) {
         db.statementTimeoutMs = Math.max(0, Math.trunc(Number(options.statementTimeoutMs) || 0));
     }

@@ -16,7 +16,7 @@
     // ============================================================================
     function getV45Tests() {
       // 道具立ては js/tests/test-helpers.js の makeTestKit から受け取る
-      const { T, q, t, err, rowsOf: rows, oneOf: one, eq, val } = makeTestKit('V45');
+      const { T, q, t, err, rowsOf: rows, oneOf: one, eq, val, expect } = makeTestKit('V45');
       const r4 = (n) => n === null ? null : Math.round(n * 10000) / 10000;
 
       // ------------------------------------------------------------
@@ -154,12 +154,22 @@
       t('V45B MIN', () => eq(one('SELECT MIN(v) AS r FROM v45_f'), Math.min(...vs())));
       t('V45B MAX', () => eq(one('SELECT MAX(v) AS r FROM v45_f'), Math.max(...vs())));
       t('V45B MEDIAN', () => eq(one('SELECT MEDIAN(v) AS r FROM v45_f'), median(vs())));
-      t('V45B STDDEV is the population form', () => eq(one('SELECT STDDEV(v) AS r FROM v45_f'), r4(Math.sqrt(varp(vs())))));
-      t('V45B STDDEV_POP', () => eq(one('SELECT STDDEV_POP(v) AS r FROM v45_f'), r4(Math.sqrt(varp(vs())))));
-      t('V45B STDDEV_SAMP', () => eq(one('SELECT STDDEV_SAMP(v) AS r FROM v45_f'), r4(Math.sqrt(vars(vs())))));
-      t('V45B VARIANCE is the population form', () => eq(one('SELECT VARIANCE(v) AS r FROM v45_f'), r4(varp(vs()))));
-      t('V45B VAR_POP', () => eq(one('SELECT VAR_POP(v) AS r FROM v45_f'), r4(varp(vs()))));
-      t('V45B VAR_SAMP', () => eq(one('SELECT VAR_SAMP(v) AS r FROM v45_f'), r4(vars(vs()))));
+      // 統計関数は丸めずに返す（v2.0）。突き合わせは呼ぶ側で 4 桁に揃える
+      t('V45B STDDEV is the population form', () => eq(r4(one('SELECT STDDEV(v) AS r FROM v45_f')), r4(Math.sqrt(varp(vs())))));
+      t('V45B STDDEV_POP', () => eq(r4(one('SELECT STDDEV_POP(v) AS r FROM v45_f')), r4(Math.sqrt(varp(vs())))));
+      t('V45B STDDEV_SAMP', () => eq(r4(one('SELECT STDDEV_SAMP(v) AS r FROM v45_f')), r4(Math.sqrt(vars(vs())))));
+      t('V45B VARIANCE is the population form', () => eq(r4(one('SELECT VARIANCE(v) AS r FROM v45_f')), r4(varp(vs()))));
+      t('V45B VAR_POP', () => eq(r4(one('SELECT VAR_POP(v) AS r FROM v45_f')), r4(varp(vs()))));
+      t('V45B VAR_SAMP', () => eq(r4(one('SELECT VAR_SAMP(v) AS r FROM v45_f')), r4(vars(vs()))));
+      // 丸めていないこと自体を固定する（4 桁では 0 になってしまう散らばり）
+      t('V45B STDDEV keeps the digits past the 4th place', () => {
+        q('DROP TABLE IF EXISTS v45_tiny');
+        q('CREATE TABLE v45_tiny (x DECIMAL(12,8))');
+        q('INSERT INTO v45_tiny VALUES (0.00001), (0.00002), (0.00003)');
+        const got = one('SELECT STDDEV_POP(x) AS r FROM v45_tiny');
+        q('DROP TABLE v45_tiny');
+        return got !== 0 && got !== null && Math.abs(got - 8.16496580927726e-6) < 1e-12;
+      });
       t('V45B SUM over a decimal column', () => eq(r4(one('SELECT SUM(w) AS r FROM v45_f')), r4(sum(ws()))));
       t('V45B AVG over a decimal column', () => eq(r4(one('SELECT AVG(w) AS r FROM v45_f')), r4(mean(ws()))));
       t('V45B GROUP_CONCAT', () => eq(one('SELECT GROUP_CONCAT(s) AS r FROM v45_f'), ss().join(',')));
@@ -215,9 +225,9 @@
       });
       t('V45B CORR of a column with itself is 1', () => eq(one('SELECT CORR(v, v) AS r FROM v45_f'), 1));
       t('V45B COVAR_POP of a column with itself is its variance', () =>
-        eq(one('SELECT COVAR_POP(v, v) AS r FROM v45_f'), r4(varp(vs()))));
+        eq(r4(one('SELECT COVAR_POP(v, v) AS r FROM v45_f')), r4(varp(vs()))));
       t('V45B COVAR_SAMP of a column with itself is its sample variance', () =>
-        eq(one('SELECT COVAR_SAMP(v, v) AS r FROM v45_f'), r4(vars(vs()))));
+        eq(r4(one('SELECT COVAR_SAMP(v, v) AS r FROM v45_f')), r4(vars(vs()))));
       t('V45B JSON_OBJECTAGG', () => {
         const got = one("SELECT JSON_OBJECTAGG(g, v) AS r FROM v45_f WHERE id < 4");
         const o = {};
@@ -235,9 +245,9 @@
       val('V45B COUNT over an empty table is 0', 'SELECT COUNT(v) AS r FROM v45_e', 0);
       val('V45B COUNT star over an empty table is 0', 'SELECT COUNT(*) AS r FROM v45_e', 0);
       val('V45B COUNT_IF over an empty table is 0', 'SELECT COUNT_IF(v > 0) AS r FROM v45_e', 0);
-      // LuminaDB の取り決め: 空集合の SUM / AVG は 0（標準の NULL ではない）
-      val('V45B SUM over an empty table is 0 by design', 'SELECT SUM(v) AS r FROM v45_e', 0);
-      val('V45B AVG over an empty table is 0 by design', 'SELECT AVG(v) AS r FROM v45_e', 0);
+      // 標準どおり、空集合の SUM / AVG は NULL（COUNT だけ 0）。v2.0 で 0 から戻した
+      t('V45B SUM over an empty table is NULL', () => expect(one('SELECT SUM(v) AS r FROM v45_e'), null));
+      t('V45B AVG over an empty table is NULL', () => expect(one('SELECT AVG(v) AS r FROM v45_e'), null));
       // すべて NULL の列
       t('V45B aggregates over an all-NULL column', () => {
         q('DROP TABLE IF EXISTS v45_n');
@@ -287,9 +297,9 @@
       gcheck('V45C AVG per group', 'ROUND(AVG(v), 4)',
              rs => r4(mean(rs.filter(r => r.v !== null).map(r => r.v))));
       gcheck('V45C MEDIAN per group', 'MEDIAN(v)', rs => median(rs.filter(r => r.v !== null).map(r => r.v)));
-      gcheck('V45C VAR_POP per group', 'VAR_POP(v)', rs => r4(varp(rs.filter(r => r.v !== null).map(r => r.v))));
-      gcheck('V45C VAR_SAMP per group', 'VAR_SAMP(v)', rs => r4(vars(rs.filter(r => r.v !== null).map(r => r.v))));
-      gcheck('V45C STDDEV_POP per group', 'STDDEV_POP(v)',
+      gcheck('V45C VAR_POP per group', 'ROUND(VAR_POP(v), 4)', rs => r4(varp(rs.filter(r => r.v !== null).map(r => r.v))));
+      gcheck('V45C VAR_SAMP per group', 'ROUND(VAR_SAMP(v), 4)', rs => r4(vars(rs.filter(r => r.v !== null).map(r => r.v))));
+      gcheck('V45C STDDEV_POP per group', 'ROUND(STDDEV_POP(v), 4)',
              rs => r4(Math.sqrt(varp(rs.filter(r => r.v !== null).map(r => r.v)))));
       gcheck('V45C COUNT_IF per group', 'COUNT_IF(v > 0)',
              rs => rs.filter(r => r.v !== null && r.v > 0).length);
@@ -666,8 +676,8 @@
         ['BOOL_OR(v > 20)', rs => rs.length ? rs.some(r => r.v !== null && r.v > 20) : null],
         ['BOOL_AND(v > -99)', rs => { const a = rs.filter(r => r.v !== null); return rs.length ? a.every(r => r.v > -99) : null; }],
         ['SUM(DISTINCT v)', rs => sum([...new Set(rs.filter(r => r.v !== null).map(r => r.v))])],
-        ['VAR_POP(v)', rs => { const a = rs.filter(r => r.v !== null).map(r => r.v); return a.length ? r4(varp(a)) : null; }],
-        ['STDDEV_POP(v)', rs => { const a = rs.filter(r => r.v !== null).map(r => r.v); return a.length ? r4(Math.sqrt(varp(a))) : null; }],
+        ['ROUND(VAR_POP(v), 4)', rs => { const a = rs.filter(r => r.v !== null).map(r => r.v); return a.length ? r4(varp(a)) : null; }],
+        ['ROUND(STDDEV_POP(v), 4)', rs => { const a = rs.filter(r => r.v !== null).map(r => r.v); return a.length ? r4(Math.sqrt(varp(a))) : null; }],
         ['COUNT(DISTINCT g)', rs => new Set(rs.map(r => r.g)).size],
         ['SUM(id)', rs => sum(rs.map(r => r.id))],
       ];

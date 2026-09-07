@@ -206,8 +206,9 @@
       // ============================================================
       // F. FILTER を式の中に書く
       // ============================================================
+      // FILTER が 1 行も通さなければ SUM は NULL なので、COALESCE の第 2 引数が出る
       push('V35F FILTER inside COALESCE',
-        "SELECT COALESCE(SUM(v) FILTER (WHERE g = 'nope'), -1) AS s FROM v35_z", r => r.data[0].s === 0);
+        "SELECT COALESCE(SUM(v) FILTER (WHERE g = 'nope'), -1) AS s FROM v35_z", r => r.data[0].s === -1);
       push('V35F FILTER inside ROUND',
         "SELECT ROUND(AVG(v) FILTER (WHERE g = 'a'), 3) AS a FROM v35_z", r => r.data[0].a === 2);
       push('V35F two FILTER aggregates added',

@@ -182,7 +182,13 @@
             s === null ? null : s.trim().length);
       });
       // サロゲートペアと結合文字（LENGTH は符号単位・CHAR_LENGTH は文字数）
-      val('V60C 絵文字の LENGTH', "SELECT LENGTH('😀😀') AS r", 4);
+      // LENGTH は「文字数」。以前は UTF-16 の符号単位を数えていて 4 を返し、
+      // CHAR_LENGTH / SUBSTRING / LEFT（コードポイント単位）と食い違っていた。
+      // その食い違いのせいで SUBSTR(s, INSTR(s, x)) が 1 文字ずれる
+      val('V60C 絵文字の LENGTH', "SELECT LENGTH('😀😀') AS r", 2);
+      // 数え方が揃っていることを、往復で確かめる
+      val('V60C INSTR と SUBSTR が噛み合う', "SELECT SUBSTR('😀ab', INSTR('😀ab', 'a')) AS r", 'ab');
+      val('V60C LENGTH と CHAR_LENGTH は同じ', "SELECT LENGTH('😀x') - CHAR_LENGTH('😀x') AS r", 0);
       val('V60C 絵文字の CHAR_LENGTH', "SELECT CHAR_LENGTH('😀😀') AS r", 2);
       val('V60C 絵文字の SUBSTRING', "SELECT SUBSTRING('😀😀', 1, 1) AS r", '😀');
       val('V60C 絵文字の REVERSE', "SELECT REVERSE('😀x') AS r", 'x😀');
@@ -282,7 +288,9 @@
       });
       t('V60F 極端な文字列の長さ', () => eq(
         valsOf("SELECT id, LENGTH(s) AS l FROM v60_x ORDER BY id"),
-        JSON.stringify(model.map(r => [r.id, r.s === null ? null : r.s.length]))));
+        // LENGTH はコードポイント数（サロゲートペアを 1 と数える）。
+        // JS の .length は符号単位なので、参照側も Array.from で数える
+        JSON.stringify(model.map(r => [r.id, r.s === null ? null : Array.from(r.s).length]))));
       t('V60F 極端な日付の年', () => eq(
         valsOf("SELECT id, YEAR(d) AS y FROM v60_x ORDER BY id"),
         JSON.stringify(model.map(r => [r.id, r.d === null ? null : Number(r.d.slice(0, 4))]))));

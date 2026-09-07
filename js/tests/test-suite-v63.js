@@ -232,7 +232,9 @@
       ['exportSqlBtn', 'exportJsonAllBtn'].forEach(id => {
         t(`V63Keep ${id} は書き出しタブに残っている`, () => ids('#dataPaneExport button').includes(id));
       });
-      ['importSqlBtn', 'execCsvImportBtn'].forEach(id => {
+      // CSV は v1.44 から取り込み画面（プレビュー）へ渡すので、
+      // このタブにあるのはファイルを選ぶボタンだけになった
+      ['importSqlBtn', 'csvChooseBtn'].forEach(id => {
         t(`V63Keep ${id} は読み込みタブに残っている`, () => ids('#dataPaneImport button').includes(id));
       });
       t('V63Keep テストデータの生成ボタンは残っている', () => ids('#dataPaneGen button').includes('generateBtn'));

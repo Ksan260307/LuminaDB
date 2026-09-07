@@ -23,7 +23,7 @@
     function getV34Tests() {
       // 道具立ては js/tests/test-helpers.js の makeTestKit から受け取る
       const { T, q, t, rowsOf: rows, oneOf: one, numEq: same, expect, expectNear, expectDeep, val,
-              valNear, sum, cnt, uniq, byKey } = makeTestKit('V34');
+              valNear, sum, sum0, cnt, uniq, byKey } = makeTestKit('V34');
 
       // ----------------------------------------------------------------
       // 共通ヘルパ
@@ -666,10 +666,10 @@
         { sql: 'AVG(qty)', f: g => mean(g, r => r.qty), exact: false }
       ];
       C1_GROUPS.forEach(grp => {
-        const keyOf = r => grp.cols.map(c => r[c]).join('');
+        const keyOf = r => grp.cols.map(c => r[c]).join('\u0001');
         const buckets = byKey(FACT, keyOf);
         const keys = [...buckets.keys()].sort((A, B) => {
-          const a = A.split(''), b = B.split('');
+          const a = A.split('\u0001'), b = B.split('\u0001');
           for (let i = 0; i < a.length; i++) {
             if (grp.types[i] === 'n') { const d = Number(a[i]) - Number(b[i]); if (d) return d; }
             else if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
@@ -686,7 +686,7 @@
             const got = rows(sql);
             expect(got.length, keys.length, 'group count');
             keys.forEach((k, i) => {
-              const parts = k.split('');
+              const parts = k.split('\u0001');
               grp.cols.forEach((c, j) => {
                 const wantKey = grp.types[j] === 'n' ? Number(parts[j]) : parts[j];
                 expect(got[i]['k' + j], wantKey, 'key ' + c + ' at row ' + i);
@@ -883,11 +883,11 @@
       });
       val('V34C C4 FILTER that matches nothing yields zero',
           "SELECT COUNT(*) FILTER (WHERE status = 'nope') FROM v34_fact", 0);
-      // 空集合の SUM / AVG を 0 とするのは LuminaDB の既存仕様（標準は NULL）。FILTER でも同じに揃う
-      val('V34C C4 SUM with a FILTER that matches nothing follows the empty-set rule',
-          "SELECT SUM(qty) FILTER (WHERE status = 'nope') FROM v34_fact", 0);
-      val('V34C C4 AVG with a FILTER that matches nothing follows the empty-set rule',
-          "SELECT AVG(qty) FILTER (WHERE status = 'nope') FROM v34_fact", 0);
+      // 足す値が 1 つも無ければ SUM / AVG は NULL（標準どおり）。FILTER でも同じに揃う
+      t('V34C C4 SUM with a FILTER that matches nothing is NULL', () =>
+        expect(one("SELECT SUM(qty) FILTER (WHERE status = 'nope') FROM v34_fact"), null));
+      t('V34C C4 AVG with a FILTER that matches nothing is NULL', () =>
+        expect(one("SELECT AVG(qty) FILTER (WHERE status = 'nope') FROM v34_fact"), null));
       t('V34C C4 MIN with a FILTER that matches nothing is NULL', () =>
         expect(one("SELECT MIN(qty) FILTER (WHERE status = 'nope') FROM v34_fact"), null));
       t('V34C C4 MAX with a FILTER that matches nothing is NULL', () =>
@@ -2665,7 +2665,7 @@
         t('V34H H3#' + (i + 1) + ' DELETE ' + (d[0] || '(every row)') + ' leaves the right total', () => {
           buildWM();
           run("DELETE FROM v34_wm " + d[0]);
-          return expect(one("SELECT COALESCE(SUM(val), 0) FROM v34_wm"), sum(MID.filter(r => !d[1](r)), VAL));
+          return expect(one("SELECT COALESCE(SUM(val), 0) FROM v34_wm"), sum0(MID.filter(r => !d[1](r)), VAL));
         });
       });
       t('V34H H3 DELETE with ORDER BY and LIMIT', () => {
@@ -3478,8 +3478,9 @@
         const keys = [...m.keys()].sort();
         const want = keys.map(k => {
           const g = m.get(k);
-          return { grp: k, s0: sum(g.filter(r => r.sub === 'S0'), VAL), s1: sum(g.filter(r => r.sub === 'S1'), VAL),
-                   s2: sum(g.filter(r => r.sub === 'S2'), VAL), s3: sum(g.filter(r => r.sub === 'S3'), VAL) };
+          // PIVOT の空セルだけは 0 で埋める（集計表として読めるように COALESCE している）
+          return { grp: k, s0: sum0(g.filter(r => r.sub === 'S0'), VAL), s1: sum0(g.filter(r => r.sub === 'S1'), VAL),
+                   s2: sum0(g.filter(r => r.sub === 'S2'), VAL), s3: sum0(g.filter(r => r.sub === 'S3'), VAL) };
         });
         return expectDeep(rows("SELECT * FROM (SELECT grp, sub, val FROM v34_mid) src " +
                                "PIVOT (SUM(val) FOR sub IN ('S0', 'S1', 'S2', 'S3')) ORDER BY grp"), want);

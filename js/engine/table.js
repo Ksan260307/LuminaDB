@@ -9,6 +9,11 @@
             // 通常の {} だと '__proto__' や 'constructor' というキーがプロトタイプ汚染や
             // Object.prototype 由来の誤ヒットを引き起こすため
             this.cols = Object.create(null);
+            // 列名は小文字へ畳んで持つ（照合を単純にするため）が、**書かれた綴り**は
+            // 別に覚えておく。CSV の見出し `OrderID` を取り込んで書き出すと
+            // `orderid` になって返ってくる、という往復の目減りを防ぐためのもの。
+            // 小文字名 -> 元の綴り。参照は必ず label(col) を通す
+            this.colLabels = Object.create(null);
             this.colTypes = Object.create(null); // データ型の保持用
             this.strPools = Object.create(null);
             this.strMaps = Object.create(null);
@@ -57,8 +62,10 @@
         }
 
         addColumn(col, type = 'ANY') {
+            const written = String(col);
             col = col.toLowerCase();
             if (this.cols[col]) return;
+            if (written !== col) this.colLabels[col] = written;
             this.version++;
             this.colVersion[col] = (this.colVersion[col] || 0) + 1;
             this.colTypes[col] = type;
@@ -135,12 +142,18 @@
 
         renameColumn(oldCol, newCol) {
             this.version++;
+            const written = String(newCol);
             oldCol = oldCol.toLowerCase();
             newCol = newCol.toLowerCase();
             if (!this.cols[oldCol] || this.cols[newCol] || oldCol === newCol) return;
 
             this.cols = Table._renameKeyInPlace(this.cols, oldCol, newCol);
             this.colTypes = Table._renameKeyInPlace(this.colTypes, oldCol, newCol);
+            // 改名したら元の綴りも新しいほうへ移す（呼び出し側が書いた綴りは
+            // engine 側で setColumnLabel を通して入れ直す）
+            delete this.colLabels[oldCol];
+            if (written !== newCol) this.colLabels[newCol] = written;
+            else delete this.colLabels[newCol];
             if (this.colTypeSpec && oldCol in this.colTypeSpec) {
                 this.colTypeSpec = Table._renameKeyInPlace(this.colTypeSpec, oldCol, newCol);
             }
@@ -196,6 +209,7 @@
             col = col.toLowerCase();
             if (!this.cols[col]) return;
             delete this.cols[col];
+            delete this.colLabels[col];
             delete this.colTypes[col];
             if (this.colTypeSpec) delete this.colTypeSpec[col];
             delete this.strPools[col];
@@ -349,17 +363,39 @@
                     if (isNaN(val.getTime())) throw new Error(`Type mismatch: Invalid DATE for column '${col}'`);
                 } else if (typeof val === 'string') {
                     const s = val.trim();
-                    // Basic ISO or SQL date format check
-                    if (!/^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(s)) {
-                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'. Format must be YYYY-MM-DD`);
+                    // 受け付ける書き方は式の側（engine-expression の __date_parse）と揃える。
+                    //
+                    // ここだけが 0 埋めの `YYYY-MM-DD` しか通さなかったため、
+                    // `SELECT DATE('2026/1/6')` は読めるのに
+                    // `INSERT INTO t (d) VALUES ('2026/1/6')` は落ちる、という
+                    // 片側だけの制限になっていた。Excel が書き出す `YYYY/M/D` が
+                    // まさにその形なので、CSV の日付列を DATE にできなかった
+                    // 時刻の後ろの Z / ±HH:MM も従来どおり受ける
+                    const ymd = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(s);
+                    if (!ymd) {
+                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'. Use YYYY-MM-DD or YYYY/M/D (an optional time may follow)`);
                     }
-                    let dStr = s.replace(' ', 'T');
-                    if (dStr.indexOf('T') !== -1 && !dStr.endsWith('Z') && !/[+-]\d{2}:\d{2}$/.test(dStr)) dStr += 'Z';
-                    let d = new Date(dStr);
-                    if (isNaN(d.getTime())) {
-                        d = new Date(val); // fallback
-                        if (isNaN(d.getTime())) throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
+                    // 月だけは範囲を見る（13 月は入力の誤り）。日は従来どおり繰り上げる
+                    // — `2023-02-29` が 3/1 になるのは以前からの挙動で、そこは変えない
+                    const mm = +ymd[2];
+                    if (mm < 1 || mm > 12) {
+                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
                     }
+                    // 数字から直に組む。文字列を JS の解釈に渡すと、区切りの違いで
+                    // UTC とローカルが入れ替わって 1 日ずれる
+                    const d = new Date(0);
+                    d.setUTCFullYear(+ymd[1], mm - 1, +ymd[3]);   // 0-99 年が 1900 年代へ寄るのを避ける
+                    d.setUTCHours(+(ymd[4] || 0), +(ymd[5] || 0), +(ymd[6] || 0), +(ymd[7] || 0));
+                    // 末尾の時差表記があれば UTC へ寄せる
+                    const tz = ymd[8];
+                    if (tz && tz !== 'Z') {
+                        const tm = /^([+-])(\d{2}):?(\d{2})$/.exec(tz);
+                        if (tm) {
+                            const off = (Number(tm[2]) * 60 + Number(tm[3])) * (tm[1] === '-' ? -1 : 1);
+                            d.setTime(d.getTime() - off * 60000);
+                        }
+                    }
+                    if (isNaN(d.getTime())) throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
                     val = d;
                 } else {
                     throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
@@ -368,7 +404,12 @@
                 // そのまま保持され、同じ日が時刻ごとに別の値として扱われていた
                 // （GROUP BY / DISTINCT / 等値比較が日単位にならない）
                 if (/^DATE$/i.test(expectedType) && val instanceof Date && !isNaN(val.getTime())) {
-                    val = new Date(Date.UTC(val.getUTCFullYear(), val.getUTCMonth(), val.getUTCDate()));
+                    // Date.UTC は 0〜99 年を 1900 年代へ寄せるので、
+                    // `0001-01-01` が 1901 年になっていた。setUTCFullYear は寄せない
+                    const only = new Date(0);
+                    only.setUTCFullYear(val.getUTCFullYear(), val.getUTCMonth(), val.getUTCDate());
+                    only.setUTCHours(0, 0, 0, 0);
+                    val = only;
                 }
             } else if (expectedType === 'TEXT') {
                 val = typeof val === 'object' ? JSON.stringify(val) : String(val);
@@ -473,6 +514,18 @@
             return Object.keys(this.cols);
         }
 
+        // 画面・結果の見出し・書き出しに使う「書かれたとおりの綴り」。
+        // 内部の照合はすべて小文字名で行うので、値の取り出しには使わないこと
+        label(col) {
+            const lc = String(col).toLowerCase();
+            return this.colLabels[lc] || lc;
+        }
+
+        // 元の綴りの一覧（getColumnNames と同じ並び）
+        getColumnLabels() {
+            return Object.keys(this.cols).map(c => this.label(c));
+        }
+
         reorderColumns(newOrder) {
             const newCols = Object.create(null);
             const newColTypes = Object.create(null);
@@ -516,6 +569,62 @@
             let cols = Object.keys(this.indices);
             this.indices = Object.create(null);
             cols.forEach(c => this.createIndex(c));
+        }
+
+        // 行を削除した後の索引を、値を読み直さずに詰め直す。
+        //
+        // 削除のたびに rebuildIndices() を呼んでいたが、あれは全行について
+        // getValue() を掛け直す（文字列列では文字列プールの引き直しが行数ぶん走る）。
+        // 20 万行の表から 1 行消すのに 23ms かかっていた原因はここだった。
+        // 消えた行番号より後ろは一律に前へ詰まるだけなので、
+        // 索引に入っている行番号を **付け替える**だけで足りる。
+        // delSorted は昇順・重複なしの削除行番号
+        remapIndicesAfterDelete(delSorted) {
+            const cols = Object.keys(this.indices);
+            if (cols.length === 0 || delSorted.length === 0) return;
+            // 索引の要素数は行数と同じ桁になるので、1 要素あたりの手数を削る。
+            // 1 行だけ消す（画面の「行を削除」）が圧倒的に多いので、その場合は
+            // 二分探索も Set も使わず、しきい値との比較 1 回で済ませる
+            const dl = delSorted.length;
+            const d0 = delSorted[0];
+            const dLast = delSorted[dl - 1];
+            const delSet = dl > 1 ? new Set(delSorted) : null;
+            const shiftOf = dl === 1
+                ? (r) => (r < d0 ? r : (r === d0 ? -1 : r - 1))
+                : (r) => {
+                      if (r < d0) return r;
+                      if (delSet.has(r)) return -1;
+                      let lo = 0, hi = dl;
+                      while (lo < hi) { const mid = (lo + hi) >> 1; if (delSorted[mid] < r) lo = mid + 1; else hi = mid; }
+                      return r - lo;
+                  };
+            let empties = null;
+            for (const c of cols) {
+                const map = this.indices[c];
+                for (const [val, arr] of map) {
+                    // 全部が削除位置より前なら、この値は動かない（多くはここで終わる）
+                    if (arr.length === 1) {
+                        const r = arr[0];
+                        if (r < d0) continue;
+                        const n = shiftOf(r);
+                        if (n === -1) { (empties || (empties = [])).push([map, val]); }
+                        else arr[0] = n;
+                        continue;
+                    }
+                    let w = 0;
+                    for (let i = 0; i < arr.length; i++) {
+                        const r = arr[i];
+                        if (r < d0) { arr[w++] = r; continue; }
+                        if (r > dLast) { arr[w++] = r - dl; continue; }
+                        const n = shiftOf(r);
+                        if (n !== -1) arr[w++] = n;
+                    }
+                    if (w === 0) (empties || (empties = [])).push([map, val]);
+                    else if (w !== arr.length) arr.length = w;
+                }
+            }
+            // 空になった値は最後にまとめて外す（走査中の delete を避ける）
+            if (empties) for (const [map, val] of empties) map.delete(val);
         }
 
         // UNIQUE / PRIMARY KEY チェック用: 指定値を持つ行インデックスを返す

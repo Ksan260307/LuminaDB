@@ -133,9 +133,10 @@
             const r = db.executeQuery("INSERT INTO v2agg (g, v) VALUES ('A', 2), ('A', 4), ('A', 6), ('B', 5)");
             return !r.error && r.data[0].Message.includes('4');
         }},
-        { name: "V2Agg: STDDEV_POP Equals STDDEV", sql: "SELECT STDDEV(v) AS s, STDDEV_POP(v) AS sp FROM v2agg WHERE g = 'A'", check: r => r.data[0].s === 1.633 && r.data[0].sp === 1.633 },
+        // 統計関数は丸めずに返す（v2.0）。桁を落としたい人は ROUND を書く
+        { name: "V2Agg: STDDEV_POP Equals STDDEV", sql: "SELECT ROUND(STDDEV(v), 3) AS s, ROUND(STDDEV_POP(v), 3) AS sp FROM v2agg WHERE g = 'A'", check: r => r.data[0].s === 1.633 && r.data[0].sp === 1.633 },
         { name: "V2Agg: STDDEV_SAMP N Minus 1", sql: "SELECT STDDEV_SAMP(v) AS s FROM v2agg WHERE g = 'A'", check: r => r.data[0].s === 2 },
-        { name: "V2Agg: VAR_SAMP And VAR_POP", sql: "SELECT VAR_SAMP(v) AS vs, VAR_POP(v) AS vp FROM v2agg WHERE g = 'A'", check: r => r.data[0].vs === 4 && r.data[0].vp === 2.6667 },
+        { name: "V2Agg: VAR_SAMP And VAR_POP", sql: "SELECT VAR_SAMP(v) AS vs, ROUND(VAR_POP(v), 4) AS vp FROM v2agg WHERE g = 'A'", check: r => r.data[0].vs === 4 && r.data[0].vp === 2.6667 },
         { name: "V2Agg: STDDEV_SAMP Single Row Is Null", sql: "SELECT STDDEV_SAMP(v) AS s, VARIANCE(v) AS vp FROM v2agg WHERE g = 'B'", check: r => r.data[0].s === null && r.data[0].vp === 0 },
         { name: "V2Agg: BIT Aggregates", fn: () => {
             db.executeQuery("CREATE TABLE v2bit (v INTEGER)");

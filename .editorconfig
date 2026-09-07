@@ -1,0 +1,26 @@
+# このプロジェクトはビルド不要・依存ゼロで、素のスクリプトを <script> で並べて動かす。
+# 整形ツールを入れていないぶん、書き方の約束はここに置く。
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+
+# js/engine/* と js/ui/* は IIFE の中身なので 4 つ下げから始まる
+[*.{js,mjs,cjs}]
+indent_size = 4
+
+[*.{html,css,json,md,yml,yaml}]
+indent_size = 2
+
+# 生成物は触らない（作り直しは tools/ のスクリプトで）
+[dist/**]
+trim_trailing_whitespace = false
+insert_final_newline = false
+
+[css/{tailwind,dark}.css]
+trim_trailing_whitespace = false
+insert_final_newline = false

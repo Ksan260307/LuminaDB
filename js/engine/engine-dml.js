@@ -77,7 +77,7 @@
 
           // 列対応: 出力名 -> 基底表の列名。式・集約・定数は編集不可
           const colMap = Object.create(null);
-          const items = this.splitSelectClause(selectClause).map(x => x.trim()).filter(x => x !== '');
+          const items = this._splitSelectClause(selectClause).map(x => x.trim()).filter(x => x !== '');
           for (const item of items) {
               if (item === '*' || /^[a-zA-Z0-9_]+\s*\.\s*\*$/.test(item)) {
                   if (!cols) return { ok: false, reason: 'SELECT * over a view cannot be mapped' };
@@ -125,19 +125,75 @@
       // 可能なら { editable: true, table, keyCols, colMap }、不可なら理由を返す。
       // 行を一意に特定できる列（主キー、単一列 UNIQUE、複合主キー）が結果に
       // 含まれていることを要求する — これが無いと UPDATE の対象行を決められない
+      // トリガーの中で起きたエラーに、どのトリガー経由かを 1 段だけ足す。
+      //
+      // 素朴に接頭辞を重ねると、連鎖したときに
+      //   Trigger 'tg': Trigger 'loop1': Trigger 'loop1': Trigger 'loop1': … 実体
+      // となって、肝心の原因が右端へ押し出される。同じ名前は重ねず、
+      // 段数も 3 つで打ち切って「…」にする
+      _triggerError(name, inner) { return this._nestedError('Trigger', name, inner); },
+
+      // トリガー・手続きの入れ子で同じことをするので、1 つに寄せてある
+      // （手続きは `Procedure 'a': Procedure 'b': Procedure 'a': …` を積んだままだった）
+      _nestedError(kind, name, inner) {
+          const re = new RegExp(`^${kind} (?:'[^']+'(?: -> '[^']+')*|'[^']+')(?: -> …)?: `);
+          let rest = String(inner);
+          const chain = [];
+          for (;;) {
+              const m = new RegExp(`^${kind} '([^']+)': `).exec(rest);
+              if (!m) break;
+              chain.push(m[1]);
+              rest = rest.slice(m[0].length);
+          }
+          // 既に畳まれた形（`Kind 'a' -> 'b': …`）が来たら、その並びを引き継ぐ
+          const folded = new RegExp(`^${kind} ((?:'[^']+'|…)(?: -> (?:'[^']+'|…))*): `).exec(rest);
+          if (folded) {
+              folded[1].split(' -> ').forEach(x => chain.push(x.replace(/'/g, '')));
+              rest = rest.slice(folded[0].length);
+          }
+          if (chain[0] !== name) chain.unshift(name);
+          // 連続する同じ名前を 1 つに畳む
+          const squashed = chain.filter((n, i) => i === 0 || n !== chain[i - 1]);
+          const shown = squashed.length > 3
+              ? [...squashed.slice(0, 2), '…', squashed[squashed.length - 1]]
+              : squashed;
+          void re;
+          return `${kind} ${shown.map(n => n === '…' ? '…' : `'${n}'`).join(' -> ')}: ${rest}`;
+      },
+
+      // SQL コメント（-- 行末まで / C 形式）を落とす。文字列リテラルは守る。
+      // executeQuery が入口でやっているのと同じ規則
+      _stripSqlComments(sql) {
+          return String(sql).replace(
+              /('(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*")|--(?=\s|$)[^\n]*|\/\*[\s\S]*?\*\//g,
+              (m, str) => str !== undefined ? m : ' ');
+      },
+
       analyzeEditableSelect(sql) {
-          const s = String(sql || '').trim().replace(/;$/, '');
+          // コメントを先に落とす。
+          //
+          // ここだけコメントを落としていなかったので、`-- メモ` を 1 行書いただけで
+          // 結果グリッドが編集できなくなり、しかも理由が
+          // 「the result is not from a SELECT」（＝ SELECT ではない）と出ていた。
+          // 先頭コメントで /^select/ の判定に落ちるためで、末尾の `-- あとで` でも
+          // 「単純な SELECT ではない」になる。SQL にコメントを書くのは普通のことで、
+          // **同梱の初回サンプル自身がそれで編集不可になっていた**
+          const s = this._stripSqlComments(String(sql || '')).trim().replace(/;$/, '').trim();
           if (!/^select\b/i.test(s)) return { editable: false, reason: 'the result is not from a SELECT' };
           const r = this._analyzeSimpleSelect(s, { allowLimit: true, allowView: true });
           if (!r.ok) return { editable: false, reason: r.reason };
           // ビュー宛なら更新可能ビューかどうかを続けて確かめる
           let table = r.table, colMap = r.colMap;
+          // 単一の表から素直に引けている、という事実は編集の可否とは別に価値がある
+          // （画面は列の説明＝元の CSV 見出しを引くのにこれを使う）。編集できない
+          // 理由で返すときも table / colMap は載せる
+          const nope = (reason) => ({ editable: false, reason, table, colMap });
           if (this.views[table]) {
               const vi = this._analyzeUpdatableView(table);
-              if (!vi.updatable) return { editable: false, reason: vi.reason };
+              if (!vi.updatable) return nope(vi.reason);
           }
           const t = this.tables[table] || this.tables[(this._analyzeUpdatableView(table) || {}).table];
-          if (!t) return { editable: false, reason: `base table '${table}' not found` };
+          if (!t) return nope(`base table '${table}' not found`);
           // 出力名 -> 基底列名 の逆引き（キー列が結果に載っているか調べる）
           const outOf = (baseCol) => Object.keys(colMap).find(k => colMap[k] === baseCol);
           const compPk = (t.compositeKeys || []).find(ck => ck.isPK);
@@ -145,10 +201,10 @@
           if (t.primaryKey) keyBase = [t.primaryKey];
           else if (compPk) keyBase = [...compPk.cols];
           else if ((t.uniqueCols || []).length > 0) keyBase = [t.uniqueCols[0]];
-          if (!keyBase) return { editable: false, reason: `'${table}' has no PRIMARY KEY or UNIQUE column to identify rows` };
+          if (!keyBase) return nope(`'${table}' has no PRIMARY KEY or UNIQUE column to identify rows`);
           const keyCols = keyBase.map(outOf);
           if (keyCols.some(k => k === undefined)) {
-              return { editable: false, reason: `include ${keyBase.join(', ')} in the result to edit rows` };
+              return nope(`include ${keyBase.join(', ')} in the result to edit rows`);
           }
           return { editable: true, table, keyCols, keyBase, colMap };
       },
@@ -201,7 +257,7 @@
           if (!info.checkOption || !info.where) return;
           const t = this.tables[info.table];
           const sm = [];
-          const fn = this.compileCondition(this._maskStrings(info.where, sm), sm);
+          const fn = this._compileCondition(this._maskStrings(info.where, sm), sm);
           const aliases = { [info.table]: info.table };
           for (let i = 0; i < t.rowCount; i++) {
               let ok;
@@ -302,7 +358,7 @@
                   // UPDATE: SET 句を適用した予定値を NEW として渡す
                   const setM = sql.match(/^update\s+[a-zA-Z0-9_]+\s+set\s+([\s\S]+?)(?:\s+where\s+[\s\S]+)?$/i);
                   if (!setM) throw new Error("Syntax Error in UPDATE.");
-                  const assigns = this.splitSelectClause(setM[1]).map(part => {
+                  const assigns = this._splitSelectClause(setM[1]).map(part => {
                       const eq = part.indexOf('=');
                       if (eq === -1) throw new Error("Syntax Error in SET clause.");
                       return { col: part.slice(0, eq).trim().replace(/^[a-zA-Z0-9_]+\s*\.\s*/, '').toLowerCase(), expr: part.slice(eq + 1).trim() };
@@ -335,7 +391,7 @@
               sm.push(this._quoteLiteral(String(v)));
               return `__STR_${sm.length - 1}__`;
           });
-          const fn = this.compileCondition(text, sm);
+          const fn = this._compileCondition(text, sm);
           return fn({}, this.tables, {});
       },
 
@@ -357,10 +413,10 @@
               if (open === -1) break;
               const close = this._scanBalanced(rest, open);
               if (close === -1) throw new Error("Syntax Error in VALUES clause.");
-              const vals = this.splitSelectClause(rest.slice(open + 1, close));
+              const vals = this._splitSelectClause(rest.slice(open + 1, close));
               if (vals.length !== cols.length) throw new Error(`VALUES has ${vals.length} values but ${cols.length} columns were given.`);
               const row = Object.create(null);
-              cols.forEach((c, i) => { row[c] = this.compileCondition(vals[i].trim(), strMap)({}, this.tables, {}); });
+              cols.forEach((c, i) => { row[c] = this._compileCondition(vals[i].trim(), strMap)({}, this.tables, {}); });
               rows.push(row);
               rest = rest.slice(close + 1).replace(/^\s*,\s*/, '');
           }
@@ -373,7 +429,7 @@
           if (!m) throw new Error("Syntax Error in INSERT.");
           let colList;
           if (m[4]) {
-              colList = this.splitSelectClause(m[4]).map(c => this._mapViewColumn(info, c.trim()));
+              colList = this._splitSelectClause(m[4]).map(c => this._mapViewColumn(info, c.trim()));
           } else {
               // 列リスト省略時はビューの列順を使う（基底表の全列ではない）
               colList = Object.keys(info.colMap).map(c => info.colMap[c]);
@@ -385,7 +441,7 @@
       _rewriteViewUpdate(sql, info) {
           const m = sql.match(/^update\s+([a-zA-Z0-9_]+)\s+set\s+([\s\S]+?)(?:\s+where\s+([\s\S]+))?$/i);
           if (!m) throw new Error("Syntax Error in UPDATE.");
-          const setParts = this.splitSelectClause(m[2]).map(part => {
+          const setParts = this._splitSelectClause(m[2]).map(part => {
               const eq = part.indexOf('=');
               if (eq === -1) throw new Error("Syntax Error in SET clause.");
               const col = part.slice(0, eq).trim().replace(/^[a-zA-Z0-9_]+\s*\.\s*/, '');
@@ -618,7 +674,7 @@
           }
           return names.map(gc => {
               const sm = [];
-              return { col: gc, fn: this.compileCondition(this._maskStrings(tData.generatedCols[gc], sm), sm) };
+              return { col: gc, fn: this._compileCondition(this._maskStrings(tData.generatedCols[gc], sm), sm) };
           });
       },
 
@@ -634,12 +690,12 @@
           });
       },
 
-      // CHECK 制約をコンパイルする（保存済みの式テキストを都度マスクして compileCondition へ）
+      // CHECK 制約をコンパイルする（保存済みの式テキストを都度マスクして _compileCondition へ）
       _compileChecks(tData) {
           if (!tData.checks || tData.checks.length === 0) return [];
           return tData.checks.map(chk => {
               const sm = [];
-              const fn = this.compileCondition(this._maskStrings(chk.expr, sm), sm);
+              const fn = this._compileCondition(this._maskStrings(chk.expr, sm), sm);
               return { label: chk.name || chk.expr, fn };
           });
       },
@@ -659,7 +715,7 @@
       },
 
       // UPDATE / ODKU 用: pending の変更を一時適用して CHECK を検証し、必ず元へ戻す。
-      // （compileCondition が列値を getValue 経由で読むため、値を一時反映して評価する）
+      // （_compileCondition が列値を getValue 経由で読むため、値を一時反映して評価する）
       _validateChecksForChanges(table, pending) {
           const tData = this.tables[table];
           const checkFns = this._compileChecks(tData);
@@ -951,6 +1007,9 @@
           }
           if (list.length === 0) return;
           this._triggerDepth = (this._triggerDepth || 0) + 1;
+          // 入れ子のトリガーが失敗すると、階層ごとに接頭辞が積まれて
+          // `Trigger 'a': Trigger 'b': Trigger 'b': …` という読めない行になっていた。
+          // 同じ名前を重ねない・接頭辞は 3 段までに畳む（下は _triggerError）
           try {
               if (this._triggerDepth > 8) throw new Error("Trigger cascade depth limit (8) exceeded.");
               for (const tg of list) {
@@ -969,7 +1028,7 @@
                               const savedCorr2 = this._corrSubs;
                               let er;
                               try { er = this.executeQuery(exprSql); } finally { this._corrSubs = savedCorr2; }
-                              if (er.error) throw new Error(`Trigger '${tg.name}': ${er.error}`);
+                              if (er.error) throw new Error(this._triggerError(tg.name, er.error));
                               row.newRow[col] = (er.data && er.data.length) ? er.data[0].__tgv : null;
                               continue;
                           }
@@ -982,7 +1041,7 @@
                           } finally {
                               this._corrSubs = savedCorr;
                           }
-                          if (res.error) throw new Error(`Trigger '${tg.name}': ${res.error}`);
+                          if (res.error) throw new Error(this._triggerError(tg.name, res.error));
                       }
                   }
               }
@@ -1007,14 +1066,14 @@
           const tData = this.tables[table];
           const aliases = { [table]: table };
           const sels = [];
-          this.splitSelectClause(returning).forEach(p => {
+          this._splitSelectClause(returning).forEach(p => {
               const asMatch = p.match(/(.+?)\s+AS\s+([a-zA-Z0-9_]+)$/i);
               const expr = (asMatch ? asMatch[1] : p).trim();
               const alias = asMatch ? asMatch[2] : expr.replace(/^[a-zA-Z0-9_]+\./, '');
               if (expr === '*') {
                   tData.getColumnNames().forEach(c => sels.push({ col: c, alias: c }));
               } else {
-                  sels.push({ fn: this.compileCondition(expr, strMap), alias });
+                  sels.push({ fn: this._compileCondition(expr, strMap), alias });
               }
           });
           return indices.map(idx => {
@@ -1037,12 +1096,12 @@
 
       // UPDATE / DELETE の ORDER BY: 対象行インデックスを式の値で並べ替える（LIMIT と併用）
       _sortIndicesByOrderBy(table, indices, orderByStr, strMap) {
-          const items = this.splitSelectClause(orderByStr).map(s => {
+          const items = this._splitSelectClause(orderByStr).map(s => {
               let e = s.trim();
               let desc = false;
               const dm = e.match(/\s+(asc|desc)$/i);
               if (dm) { desc = dm[1].toLowerCase() === 'desc'; e = e.slice(0, dm.index).trim(); }
-              return { fn: this.compileCondition(e, strMap), desc };
+              return { fn: this._compileCondition(e, strMap), desc };
           });
           const aliases = { [table]: table };
           indices.sort((a, b) => {
@@ -1064,6 +1123,54 @@
       // リテラル（文字列/数値/真偽/NULL/DATE()）はそのまま、DEFAULT はマーカーを返し、
       // それ以外は定数式としてコンパイル・評価する（1+1, UPPER('a'), NOW() 等。列参照は不可）。
       // 裸の単語 1 個は従来互換で文字列として扱う
+      // ------------------------------------------------------------------
+      // 書き込み文（UPDATE / DELETE）のための索引引き。
+      //
+      // SELECT は索引を使うのに、UPDATE / DELETE は必ず全行を走査していた。
+      // 20 万行・`g` に索引ありで実測すると
+      //     SELECT ... WHERE g = 7   ×20 →     5ms
+      //     UPDATE ... WHERE g = 7   ×20 →   166ms （33 倍）
+      //     DELETE ... WHERE g = …   ×20 → 1,031ms （206 倍）
+      // 「1 行だけ直す」がいちばん多い操作なのに、そこがいちばん高くついていた。
+      //
+      // 対象は「索引のある列に対する単純な等値／IN」だけに絞る。
+      // 返すのは**候補**であって答えではないので、呼び出し側は従来どおり
+      // コンパイル済みの条件で確かめる（意味は 1 ミリも変えない）。
+      // 当てはまらなければ null を返して全走査へ戻す
+      _indexCandidates(table, whereStr, strMap, alias) {
+          const t = this.tables[table];
+          if (!t || !whereStr) return null;
+          const s = String(whereStr).trim();
+          // 別名で修飾されていても剥がす（`u.id = 1`）
+          const qual = alias ? `(?:(?:${alias}|${table})\\s*\\.\\s*)?` : `(?:${table}\\s*\\.\\s*)?`;
+          let m = new RegExp(`^${qual}([a-zA-Z_][a-zA-Z0-9_]*)\\s*=\\s*(__STR_\\d+__|-?\\d+(?:\\.\\d+)?)$`, 'i').exec(s);
+          let values = null, col = null;
+          if (m) {
+              col = m[1].toLowerCase();
+              values = [m[2]];
+          } else {
+              m = new RegExp(`^${qual}([a-zA-Z_][a-zA-Z0-9_]*)\\s+in\\s*\\(([^()]*)\\)$`, 'i').exec(s);
+              if (!m) return null;
+              col = m[1].toLowerCase();
+              values = m[2].split(',').map(x => x.trim()).filter(x => x !== '');
+              if (values.length === 0 || values.length > 1000) return null;
+              if (!values.every(v => /^(__STR_\d+__|-?\d+(?:\.\d+)?)$/i.test(v))) return null;
+          }
+          const idx = t.indices && t.indices[col];
+          if (!idx) return null;
+          const out = [];
+          for (const raw of values) {
+              let v;
+              try { v = this._parseValueToken(raw, strMap); } catch (e) { return null; }
+              // 索引は格納された値で引く。日付や真偽の変換が絡む列は素直に全走査へ
+              if (v !== null && typeof v !== 'number' && typeof v !== 'string' && typeof v !== 'boolean') return null;
+              const hit = idx.get(v);
+              if (hit) out.push(...hit);
+          }
+          // 行番号の昇順・重複なしで返す（従来の走査順と同じ形にする）
+          return [...new Set(out)].sort((a, b) => a - b);
+      },
+
       _parseValueToken(raw, strMap) {
           const masked = raw.trim();
           if (/^default$/i.test(masked)) return this._DEFAULT_MARKER;
@@ -1089,10 +1196,17 @@
           if (val !== '' && !isNaN(val)) return Number(val);
           if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(masked)) return val;
           try {
-              const fn = this.compileCondition(masked, strMap);
+              const fn = this._compileCondition(masked, strMap);
               const r = fn({}, this.tables, {});
               return r === undefined ? null : r;
           } catch (e) {
+              // 関数呼び出しの形（`NEXTVAL('s')` / `ABS(1,2)`）で失敗したなら、
+              // それは「式ではなかった」ではなく **式の評価に失敗した**ということ。
+              // 黙って生文字列へ落とすと、そのあと列の型検査に引っかかって
+              //   Type mismatch: Cannot cast 'NEXTVAL('nope')' to INTEGER
+              // という、原因と無関係なエラーだけが表に出ていた
+              // （同じ式を SELECT に書けば `Sequence 'nope' not found.` と出る）
+              if (/^[a-zA-Z_][a-zA-Z0-9_]*\s*\(/.test(masked)) throw e;
               // 式として解釈できない場合は従来通り生の文字列として扱う
               return val;
           }
@@ -1171,26 +1285,42 @@
       // 対象行を単一パス圧縮で物理削除する（インデックス再構築込み）
       _removeRows(tData, targetIndices) {
           if (targetIndices.length === 0) return;
-          const delSet = new Set(targetIndices);
           const rowCount = tData.rowCount;
+          // 消す行を除いた「残す区間」を先に出す。
+          //
+          // 以前は 1 行ずつ「消す集合に入っているか」を見ながら 1 要素ずつ写していた。
+          // 1 行だけ消す場合でも 20 万回のループ × 列数になるので、
+          // 20 万行の表で 1 行消すのに 44ms かかっていた（100 行を 1 件ずつ消すと 4.4 秒）。
+          // 実際には残す部分はほぼ連続しているので、区間ごとに copyWithin で動かす
+          const del = [...new Set(targetIndices)].sort((a, b) => a - b);
+          const keep = [];                       // [from, to)（to は含まない）
+          let prev = 0;
+          for (const d of del) {
+              if (d < 0 || d >= rowCount) continue;
+              if (d > prev) keep.push([prev, d]);
+              prev = d + 1;
+          }
+          if (prev < rowCount) keep.push([prev, rowCount]);
+
+          const colList = Object.keys(tData.cols);
           let w = 0;
-          for (let r = 0; r < rowCount; r++) {
-              if (delSet.has(r)) continue;
-              if (w !== r) {
-                  for (let c in tData.cols) {
+          for (const [from, to] of keep) {
+              if (from !== w) {
+                  for (const c of colList) {
                       const col = tData.cols[c];
-                      col.num[w] = col.num[r];
-                      col.meta[w] = col.meta[r];
+                      col.num.copyWithin(w, from, to);
+                      col.meta.copyWithin(w, from, to);
                   }
               }
-              w++;
+              w += to - from;
           }
           tData.rowCount = w;
           // 行を詰めたら変更世代を進める。従来ここが抜けていたため、世代で無効化する
           // 派生構造（並べたキー・転置索引）が DELETE 後も古いままになり、
           // 消したはずの行が全文検索に出ていた
           tData.version++;
-          if (Object.keys(tData.indices).length > 0) tData.rebuildIndices();
+          // 索引は作り直さず、行番号を付け替えるだけで足りる（値の読み直しが要らない）
+          if (Object.keys(tData.indices).length > 0) tData.remapIndicesAfterDelete(del);
       },
 
       // REPLACE INTO / INSERT IGNORE / ON DUPLICATE KEY UPDATE の共通処理。
@@ -1208,16 +1338,16 @@
           if (mode.odkuStr) {
               const setText = rewriteValuesFn(mode.odkuStr);
               if (setText !== mode.odkuStr) mode.excluded = true;
-              updates = this.splitSelectClause(setText).map(s => {
+              updates = this._splitSelectClause(setText).map(s => {
                   const eqIdx = s.indexOf('=');
                   if (eqIdx === -1) throw new Error("Syntax Error in ON DUPLICATE KEY UPDATE.");
                   const col = s.substring(0, eqIdx).trim().toLowerCase();
                   if (!tData.cols[col]) throw new Error(`Column '${col}' not found.`);
-                  return { col, evalFunc: this.compileCondition(s.substring(eqIdx + 1).trim(), strMap) };
+                  return { col, evalFunc: this._compileCondition(s.substring(eqIdx + 1).trim(), strMap) };
               });
           }
           // DO UPDATE ... WHERE の述語（衝突行と挿入予定値の両方を参照できる）
-          const whereFn = mode.odkuWhere ? this.compileCondition(rewriteValuesFn(mode.odkuWhere), strMap) : null;
+          const whereFn = mode.odkuWhere ? this._compileCondition(rewriteValuesFn(mode.odkuWhere), strMap) : null;
           if (mode.odkuWhere && /\bexcluded\s*\./i.test(mode.odkuWhere)) mode.excluded = true;
 
           const aliases = { [table]: table };
@@ -1936,7 +2066,7 @@
               let parsedValsList = [];
               valMatches.forEach(vm => {
                   // 括弧内カンマを保護して分割する（VALUES (CONCAT('a','b'), 1+1) 等の式を許容）
-                  let vals = this.splitSelectClause(vm[1]).map(v => this._parseValueToken(v, strMap));
+                  let vals = this._splitSelectClause(vm[1]).map(v => this._parseValueToken(v, strMap));
                   if (cols.length !== vals.length) throw new Error("Column count doesn't match value count.");
                   parsedValsList.push(vals);
               });
@@ -1960,7 +2090,7 @@
               if (!this.tables[table]) throw this._tableNotFound(table);
               const cols = [];
               const vals = [];
-              this.splitSelectClause(insertSetMatch[2]).forEach(p => {
+              this._splitSelectClause(insertSetMatch[2]).forEach(p => {
                   const eqIdx = p.indexOf('=');
                   if (eqIdx === -1) throw new Error("Syntax Error in INSERT ... SET.");
                   cols.push(p.substring(0, eqIdx).trim().toLowerCase());
@@ -1991,7 +2121,7 @@
       //   代入値  : (SELECT <式> FROM s WHERE <条件>)     … 相関スカラサブクエリ
       //   対象絞込: EXISTS (SELECT 1 FROM s WHERE <条件>) … 相関 EXISTS
       // 文字列は既に __STR_N__ へ退避済みなのでリテラル中のキーワードには反応しない。
-      // expandSubqueries より前（executeQuery のディスパッチ直前）に呼ぶこと。
+      // _expandSubqueries より前（executeQuery のディスパッチ直前）に呼ぶこと。
       // 括弧の外（トップレベル）に現れる最初のキーワード位置を返す。無ければ -1。
       // サブクエリ内の FROM / WHERE を句の区切りと誤認しないために必要
       // 2 語以上のキーワード（'order by'）は、語の間の空白を \s+ で受ける。
@@ -2098,7 +2228,7 @@
               let c = qualifyTarget(qual(qual(cond.trim(), tAlias, tgt), sAlias, src));
               const exists = `EXISTS (SELECT 1 FROM ${src} WHERE ${c})`;
               if (setStr === null) return `DELETE FROM ${tgt} WHERE ${exists}${tail}`;
-              const sets = this.splitSelectClause(setStr).map(part => {
+              const sets = this._splitSelectClause(setStr).map(part => {
                   const eq = part.indexOf('=');
                   if (eq === -1) throw new Error("Syntax Error in SET clause.");
                   const col = qual(part.slice(0, eq).trim(), tAlias, tgt).replace(new RegExp('^' + tgt + '\\s*\\.', 'i'), '');
@@ -2203,7 +2333,7 @@
              let setStr = m[3];
              let whereStr = m[4];
 
-             let setParts = this.splitSelectClause(setStr);
+             let setParts = this._splitSelectClause(setStr);
              let setEvaluators = setParts.map(s => {
                  let eqIdx = s.indexOf('=');
                  if(eqIdx === -1) throw new Error("Syntax Error in SET clause.");
@@ -2218,7 +2348,7 @@
                  if (!this.tables[table].cols[col]) throw new Error(`Column '${col}' not found.`);
                  if (this.tables[table].generatedCols && col in this.tables[table].generatedCols) throw new Error(`Cannot assign to generated column '${col}'.`);
                  let expr = s.substring(eqIdx + 1).trim();
-                 let evalFunc = this.compileCondition(expr, strMap);
+                 let evalFunc = this._compileCondition(expr, strMap);
                  return { col, evalFunc };
              });
 
@@ -2228,9 +2358,9 @@
              // （生成列）が退避されていない列を書き換えるため、ROLLBACK で戻らない。
              // 文字列型の列では、さらに strPools が savepoint 時点まで切り詰められる
              // 一方で meta が残るので、切り離されたプール位置を指したまま NULL に化ける
-             this._cowColumns(table, affectedCols
+             const cowCols = affectedCols
                  .concat(this.tables[table].onUpdateNowCols || [])
-                 .concat(Object.keys(this.tables[table].generatedCols || {})));
+                 .concat(Object.keys(this.tables[table].generatedCols || {}));
 
              const tData = this.tables[table];
              const rowCount = tData.rowCount;
@@ -2240,15 +2370,26 @@
              const mkPtrs = alias ? (i) => ({ [alias]: i, [table]: i }) : (i) => ({ [table]: i });
 
              if (whereStr) {
-                let whereFunc = this.compileCondition(whereStr, strMap);
-                for (let i = 0; i < rowCount; i++) {
-                    if (whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                let whereFunc = this._compileCondition(whereStr, strMap);
+                // 索引で候補を絞れるなら、そこだけを確かめる（絞れなければ全走査）。
+                // 判定そのものは従来と同じ条件関数を通すので、意味は変わらない
+                const cand = this._indexCandidates(table, whereStr, strMap, alias);
+                if (cand) {
+                    for (const i of cand) {
+                        if (i < rowCount && whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                    }
+                } else {
+                    for (let i = 0; i < rowCount; i++) {
+                        if (whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                    }
                 }
              } else {
                  for (let i = 0; i < rowCount; i++) targetIndices.push(i);
              }
              if (orderByStr) this._sortIndicesByOrderBy(table, targetIndices, orderByStr, strMap);
              if (limitN !== null) targetIndices = targetIndices.slice(0, limitN);
+             // 列の複製は「書き換える行がある」と判ってから
+             if (targetIndices.length > 0) this._cowColumns(table, cowCols);
 
              // FK 参照アクション (ON UPDATE): 参照される列が変わる行について、子テーブルへの
              // 波及（CASCADE / SET NULL）を計画する。RESTRICT / NO ACTION は変更前に throw。
@@ -2439,7 +2580,6 @@
           if (m) {
              const table = m[1].toLowerCase();
              if (!this.tables[table]) throw this._tableNotFound(table);
-             this._cowColumns(table, 'ALL');
              const alias = m[2] ? m[2].toLowerCase() : null;
              const whereStr = m[3];
              const tData = this.tables[table];
@@ -2450,13 +2590,26 @@
              const mkPtrs = alias ? (i) => ({ [alias]: i, [table]: i }) : (i) => ({ [table]: i });
 
              if (whereStr) {
-                let whereFunc = this.compileCondition(whereStr, strMap);
-                for (let i = 0; i < rowCount; i++) {
-                    if (whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                let whereFunc = this._compileCondition(whereStr, strMap);
+                // 索引で候補を絞れるなら、そこだけを確かめる（絞れなければ全走査）
+                const cand = this._indexCandidates(table, whereStr, strMap, alias);
+                const scan = cand === null ? null : cand;
+                if (scan) {
+                    for (const i of scan) {
+                        if (i < rowCount && whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                    }
+                } else {
+                    for (let i = 0; i < rowCount; i++) {
+                        if (whereFunc(mkPtrs(i), this.tables, aliases)) targetIndices.push(i);
+                    }
                 }
              } else {
                  for (let i = 0; i < rowCount; i++) targetIndices.push(i);
              }
+             // 列の複製は「消す行がある」と判ってから。判定より先に取っていたので、
+             // 1 件も当たらない DELETE でも表を丸ごと複製していた
+             // （20 万行で `DELETE ... WHERE id = -1` が 1 回 8ms。同じ SELECT は 0.35ms）
+             if (targetIndices.length > 0) this._cowColumns(table, 'ALL');
              if (orderByStr) this._sortIndicesByOrderBy(table, targetIndices, orderByStr, strMap);
              if (limitN !== null) targetIndices = targetIndices.slice(0, limitN);
 
@@ -2510,7 +2663,7 @@
           }
           let width = null;
           const rows = groupStrings.map(g => {
-              const vals = this.splitSelectClause(g.slice(1, -1)).map(v => {
+              const vals = this._splitSelectClause(g.slice(1, -1)).map(v => {
                   const parsed = this._parseValueToken(v, strMap);
                   if (parsed === this._DEFAULT_MARKER) throw new Error("DEFAULT is not allowed in a VALUES statement.");
                   return parsed;

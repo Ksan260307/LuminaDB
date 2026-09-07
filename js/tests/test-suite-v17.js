@@ -266,7 +266,10 @@
       // 13. プロファイル / 遅いクエリログ / 読み取り専用
       // ------------------------------------------------------------
       push('V17Prof shape', "SHOW PROFILE", r => r.data.length === 1 && typeof r.data[0].DurationMs === 'number');
-      push('V17Prof statement', "SHOW PROFILE", r => r.data[0].Statement === 'SHOW PROFILE');
+      // SHOW PROFILE / SHOW SLOW QUERIES は「直前のクエリを読む文」なので、
+      // 自分自身は記録しない（実行時間パネルを 2 回開くと、見たい問い合わせが
+      // 自分の SHOW に置き換わっていた）
+      push('V17Prof statement', "SHOW PROFILE", r => r.data[0].Statement !== 'SHOW PROFILE');
       push('V17Prof slow list', "SHOW SLOW QUERIES", r => Array.isArray(r.data));
       push('V17Ro on', "SET read_only = ON", r => r.data[0].Result === 'Success');
       push('V17Ro select ok', "SELECT COUNT(*) AS c FROM v17_emp", r => r.data[0].c === 5);

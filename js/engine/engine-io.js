@@ -16,6 +16,8 @@
             rowCount: t.rowCount, capacity: t.capacity,
             strPools: t.strPools, strMaps: t.strMaps, cols: Object.create(null),
             colTypes: t.colTypes,
+            // 書かれたとおりの列名。無い版の保存データから読んでも空になるだけで害はない
+            colLabels: t.colLabels,
             foreignKeys: t.foreignKeys,
             primaryKey: t.primaryKey,
             uniqueCols: t.uniqueCols,
@@ -66,6 +68,7 @@
         dump.__matviews__ = JSON.parse(JSON.stringify(this.matViews));
         dump.__functions__ = JSON.parse(JSON.stringify(this.functions));
         dump.__procparams__ = JSON.parse(JSON.stringify(this.procParams || {}));
+        dump.__tablelabels__ = Object.assign(Object.create(null), this.tableLabels || {});
         dump.__userversion__ = this.userVersion || 0;
         return dump;
       },
@@ -84,6 +87,7 @@
         this.matViews = Object.assign(Object.create(null), (dump && dump.__matviews__) ? JSON.parse(JSON.stringify(dump.__matviews__)) : {});
         this.functions = Object.assign(Object.create(null), (dump && dump.__functions__) ? JSON.parse(JSON.stringify(dump.__functions__)) : {});
         this.procParams = Object.assign(Object.create(null), (dump && dump.__procparams__) ? JSON.parse(JSON.stringify(dump.__procparams__)) : {});
+        this.tableLabels = Object.assign(Object.create(null), (dump && dump.__tablelabels__) || {});
         this.userVersion = (dump && typeof dump.__userversion__ === 'number') ? dump.__userversion__ : 0;
         // for..in ではなく Object.keys（汚染された Object.prototype のキーを拾わないため）
         for(const tName of Object.keys(dump)) {
@@ -106,6 +110,7 @@
             t.strMaps[c] = map;
           }
           t.colTypes = Object.assign(Object.create(null), dt.colTypes || {});
+          t.colLabels = Object.assign(Object.create(null), dt.colLabels || {});
           t.foreignKeys = dt.foreignKeys || [];
           t.primaryKey = dt.primaryKey || null;
           t.uniqueCols = dt.uniqueCols || [];
@@ -223,15 +228,29 @@
               return { sql: stmt, ...res };
           });
           const succeeded = results.filter(r => !r.error).length;
-          return { results, total: statements.length, succeeded, failed: statements.length - succeeded };
+          // 各文の警告をまとめて上へ返す。
+          //
+          // 1 文ずつ流すと `DELETE FROM t` は NO_WHERE 警告を返すのに、
+          // スクリプトにすると warnings がどこにも出ていなかった。
+          // うっかりの全件削除がいちばん起きるのは複数文を続けて流すときなので、
+          // 警告が消えるのはちょうど逆向きだった。どの文のものかも判るようにする
+          const warnings = [];
+          results.forEach(r => {
+              (r.warnings || []).forEach(w => warnings.push({ ...w, Statement: String(r.sql).replace(/\s+/g, ' ').trim().slice(0, 120) }));
+          });
+          const out = { results, total: statements.length, succeeded, failed: statements.length - succeeded };
+          if (warnings.length > 0) out.warnings = warnings;
+          return out;
       },
 
       // 単一テーブルの CREATE TABLE 文を組み立てる（SHOW CREATE TABLE / exportSQL 共用）
       buildCreateTableSQL(tName) {
           const t = this.tables[tName];
+          const tLabel = this.tableLabel ? this.tableLabel(tName) : tName;
           const cols = t.getColumnNames();
           const colDefs = cols.map(c => {
-              let def = c + (t.colTypes[c] && t.colTypes[c] !== 'ANY' ? ` ${t.colTypes[c]}` : '');
+              // 定義は書かれた綴りで出す。読み込み直せば同じ表に戻る
+              let def = t.label(c) + (t.colTypes[c] && t.colTypes[c] !== 'ANY' ? ` ${t.colTypes[c]}` : '');
               // 生成列は型のみ + GENERATED ALWAYS AS (expr) STORED（他の修飾は付かない）
               if (t.generatedCols && c in t.generatedCols) {
                   return def + ` GENERATED ALWAYS AS (${t.generatedCols[c]}) STORED`;
@@ -272,7 +291,7 @@
                   colDefs.push(`${chk.name ? `CONSTRAINT ${chk.name} ` : ''}CHECK (${chk.expr})`);
               });
           }
-          return `CREATE ${t.isTemp ? 'TEMPORARY ' : ''}TABLE ${tName} (${colDefs.join(', ')})`;
+          return `CREATE ${t.isTemp ? 'TEMPORARY ' : ''}TABLE ${tLabel} (${colDefs.join(', ')})`;
       },
 
       // SQL ダンプの本体。1 文ずつ emit へ渡す。
@@ -281,6 +300,35 @@
       // 文字列が 1 本できていた（配列と合わせて山が二重になる）。書き出し先が
       // Blob なら断片の配列をそのまま渡せるので、連結を挟まずに済む
       _exportSQLTo(emit) {
+          // 書き出した SQL は「読み戻せる」ことが前提の成果物。
+          //
+          // 新しいページには users / products / orders が最初から在るので、
+          // そのまま取り込むと 8 文中 6 文が `Table 'users' already exists.` /
+          // `PRIMARY KEY constraint failed` で落ちていた。自分の表 1 つを
+          // 書き出したつもりが「6 件失敗」と出るので、何が起きたのか判らない。
+          //
+          // 先頭で同名の表を落としてから作る。外部キーがあるので、
+          // **参照する側から先に**落とす（親を先に落とすと弾かれる）
+          {
+            const names = Object.keys(this.tables)
+                .filter(n => !n.startsWith('__tmp_') && !this.tables[n].isTemp);
+            const refs = Object.create(null);       // 表 -> それが参照している表
+            names.forEach(n => {
+                refs[n] = new Set((this.tables[n].foreignKeys || []).map(fk => fk.refTable).filter(r => names.includes(r) && r !== n));
+            });
+            // 「まだ誰からも参照されていない表」から順に取り出す。
+            // A が B を参照しているなら A を先に落とさないと弾かれる
+            const remaining = new Set(names);
+            const order = [];
+            while (remaining.size > 0) {
+                const free = [...remaining].filter(n =>
+                    ![...remaining].some(other => other !== n && refs[other].has(n)));
+                // 循環参照で 1 つも取れなくなったら、残りをそのまま出す（実害は無い）
+                const batch = free.length > 0 ? free : [...remaining];
+                batch.forEach(n => { order.push(n); remaining.delete(n); });
+            }
+            order.forEach(n => emit(`DROP TABLE IF EXISTS ${n};`));
+          }
           for (let tName in this.tables) {
               if (tName.startsWith('__tmp_')) continue;
               if (this.tables[tName].isTemp) continue; // TEMPORARY テーブルはエクスポート対象外

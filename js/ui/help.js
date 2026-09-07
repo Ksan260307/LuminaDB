@@ -63,7 +63,17 @@
         { name: "Null Handling", sql: "SELECT IFNULL(name, 'none'), NULLIF(age, 25), IF(age >= 30, 'senior', 'junior') FROM {table}" },
         { name: "Round Precision", sql: "SELECT ROUND(3.14159, 2), ROUND(1234.5678, -2), LOG2(8), COT(1)" },
         { name: "Date Format", sql: "SELECT DATE_FORMAT(NOW(), '%Y/%m/%d %H:%i:%s'), DATE_FORMAT(NOW(), '%W, %M %D')" },
-        { name: "Date Names & Weeks", sql: "SELECT MONTHNAME(NOW()), DAYNAME(NOW()), WEEK(NOW()), WEEKDAY(NOW()), WEEKOFYEAR(NOW())" },
+        { name: "Date Names", sql: "SELECT MONTHNAME(NOW()), DAYNAME(NOW()), WEEKDAY(NOW())" },
+        // WEEK と WEEKOFYEAR が別物なのは、DIVERGENCES を読む前に踏む。例題の側で見せる
+        { name: "Week numbers: WEEK is NOT WEEKOFYEAR",
+          sql: "-- WEEK() is MySQL mode 0: weeks start on Sunday, and the days before the\n"
+             + "-- first Sunday are week 0. WEEKOFYEAR() is the ISO 8601 week (Monday, 1-53).\n"
+             + "-- They disagree for most of the year, and at the turn of the year by a lot.\n"
+             + "SELECT d,\n"
+             + "       WEEK(d)        AS week_mysql,\n"
+             + "       WEEKOFYEAR(d)  AS week_iso\n"
+             + "FROM (SELECT '2025-12-29' AS d UNION ALL SELECT '2026-01-03'\n"
+             + "      UNION ALL SELECT '2026-01-05' UNION ALL SELECT '2026-06-15') t" },
         { name: "Unix Time", sql: "SELECT UNIX_TIMESTAMP(), UNIX_TIMESTAMP('2026-01-01'), FROM_UNIXTIME(86400)" },
         { name: "Extract & Diff", sql: "SELECT EXTRACT(YEAR FROM NOW()), TIMESTAMPDIFF(DAY, '2026-01-01', NOW())" },
         { name: "Interval Arithmetic", sql: "SELECT DATE_ADD(NOW(), INTERVAL 1 MONTH), DATE_SUB(NOW(), INTERVAL 2 WEEK)" },
@@ -171,8 +181,8 @@
         { name: "Update Limit", sql: "UPDATE {table} SET age = age + 1 WHERE age > 0 LIMIT 3" },
         { name: "Delete", sql: "DELETE FROM {table} WHERE id = 99" },
         { name: "Delete Limit", sql: "DELETE FROM {table} WHERE id > 90 LIMIT 2" },
-        { name: "Insert Default Values", sql: "INSERT INTO {table} DEFAULT VALUES" },
-        { name: "Replace Into (Upsert)", sql: "REPLACE INTO {table} (id, name) VALUES (1, 'Replaced')" },
+        { name: "Insert Default Values", sql: "CREATE TABLE IF NOT EXISTS ref_defaults (id INTEGER DEFAULT 1, memo TEXT DEFAULT '-');\nINSERT INTO ref_defaults DEFAULT VALUES -- 既定値だけで 1 行作る（{table} は id が NOT NULL なので通らない）" },
+        { name: "Replace Into (Upsert)", sql: "CREATE TABLE IF NOT EXISTS ref_repl (id INTEGER PRIMARY KEY, name TEXT);\nREPLACE INTO ref_repl (id, name) VALUES (1, 'Replaced') -- 消してから入れ直すので、参照されている行には使えない" },
         { name: "Insert Ignore", sql: "INSERT IGNORE INTO {table} (id, name) VALUES (1, 'SkipIfExists')" },
         { name: "On Duplicate Key Update", sql: "INSERT INTO {table} (id, name) VALUES (1, 'New') ON DUPLICATE KEY UPDATE name = 'Updated'" },
         { name: "Insert Set (MySQL)", sql: "INSERT INTO {table} SET id = 999, name = 'ViaSet'" },
@@ -181,7 +191,7 @@
         { name: "Upsert From Select", sql: "INSERT INTO {table} (id, name) SELECT id + 100, name FROM {table} ON DUPLICATE KEY UPDATE name = 'dup'" },
         { name: "User Variables", sql: "SET @min = 25, @label = 'senior'" },
         { name: "Use Variables", sql: "SELECT @label, name FROM {table} WHERE age >= @min" },
-        { name: "Insert Returning", sql: "INSERT INTO {table} (id, name) VALUES (101, 'Ret') RETURNING *" },
+        { name: "Insert Returning", sql: "CREATE TABLE IF NOT EXISTS ref_ret (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO ref_ret (id, name) VALUES (101, 'Ret') RETURNING *" },
         { name: "Update Returning", sql: "UPDATE {table} SET age = age + 1 WHERE id = 1 RETURNING id, age" },
         { name: "Delete Returning", sql: "DELETE FROM {table} WHERE id = 101 RETURNING id, name" },
         { name: "Update Order By Limit", sql: "UPDATE {table} SET age = age + 1 ORDER BY age ASC LIMIT 2" },
@@ -199,7 +209,7 @@
         { name: "Composite Keys", sql: "CREATE TABLE line_items (order_id INTEGER, line_no INTEGER, qty INTEGER, PRIMARY KEY (order_id, line_no))" },
         { name: "Add Composite Unique", sql: "ALTER TABLE line_items ADD UNIQUE (order_id, qty)" },
         { name: "Temporary Table", sql: "CREATE TEMPORARY TABLE work_tbl AS SELECT * FROM {table} WHERE id <= 5" },
-        { name: "Change Column", sql: "ALTER TABLE {table} CHANGE COLUMN name full_name TEXT" },
+        { name: "Change Column", sql: "CREATE TABLE IF NOT EXISTS ref_chg (id INTEGER, name TEXT);\nALTER TABLE ref_chg CHANGE COLUMN name full_name TEXT -- 名前と型を同時に変える（MySQL）" },
         { name: "Create Trigger (Audit)", sql: "CREATE TRIGGER audit_ins AFTER INSERT ON {table} FOR EACH ROW INSERT INTO audit_log (op, detail) VALUES ('INSERT', NEW.name)" },
         { name: "Create Trigger (Update)", sql: "CREATE TRIGGER audit_upd AFTER UPDATE ON {table} FOR EACH ROW INSERT INTO audit_log (op, detail) VALUES ('UPDATE', CONCAT(OLD.name, ' -> ', NEW.name))" },
         { name: "Drop Trigger", sql: "DROP TRIGGER IF EXISTS audit_ins" },
@@ -208,15 +218,15 @@
         { name: "Generated Column", sql: "CREATE TABLE rect (w INTEGER, h INTEGER, area GENERATED ALWAYS AS (w * h) STORED)" },
         { name: "Generated Column (Short)", sql: "CREATE TABLE person (first TEXT, last TEXT, full AS (CONCAT(first, ' ', last)))" },
         { name: "Add / Drop Column If Exists", sql: "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS memo TEXT" },
-        { name: "Modify Column Type", sql: "ALTER TABLE {table} MODIFY COLUMN id INTEGER" },
+        { name: "Modify Column Type", sql: "CREATE TABLE IF NOT EXISTS ref_mod (id TEXT);\nALTER TABLE ref_mod MODIFY COLUMN id INTEGER" },
         { name: "Create View", sql: "CREATE VIEW my_view AS SELECT * FROM {table} LIMIT 5" },
         { name: "Drop View", sql: "DROP VIEW my_view" },
         { name: "Add Column", sql: "ALTER TABLE {table} ADD COLUMN new_col INTEGER" },
         { name: "Add Column + Default", sql: "ALTER TABLE {table} ADD COLUMN status TEXT DEFAULT 'active' NOT NULL" },
-        { name: "Rename Column", sql: "ALTER TABLE {table} RENAME COLUMN id TO new_id" },
-        { name: "Rename Table", sql: "ALTER TABLE {table} RENAME TO renamed_tbl" },
-        { name: "Rename Table (MySQL)", sql: "RENAME TABLE {table} TO renamed_tbl" },
-        { name: "Drop Column", sql: "ALTER TABLE {table} DROP COLUMN name" },
+        { name: "Rename Column", sql: "CREATE TABLE IF NOT EXISTS ref_rencol (id INTEGER, memo TEXT);\nALTER TABLE ref_rencol RENAME COLUMN id TO new_id -- この名前を使うビューやトリガーは追随しない" },
+        { name: "Rename Table", sql: "CREATE TABLE IF NOT EXISTS ref_rentbl (id INTEGER);\nALTER TABLE ref_rentbl RENAME TO ref_renamed" },
+        { name: "Rename Table (MySQL)", sql: "CREATE TABLE IF NOT EXISTS ref_old (id INTEGER);\nRENAME TABLE ref_old TO ref_new -- 見本の表を消さないよう、使い捨ての表で試す" },
+        { name: "Drop Column", sql: "CREATE TABLE IF NOT EXISTS ref_drop (id INTEGER, memo TEXT);\nALTER TABLE ref_drop DROP COLUMN memo -- 列の値は戻らない。見本の表では試さない" },
         { name: "Add / Drop Primary Key", sql: "ALTER TABLE {table} ADD PRIMARY KEY (id)" },
         { name: "Add Unique", sql: "ALTER TABLE {table} ADD UNIQUE (name)" },
         { name: "Add Foreign Key", sql: "ALTER TABLE child_tbl ADD FOREIGN KEY (p_id) REFERENCES {table}(id)" },
@@ -228,7 +238,7 @@
         { name: "Drop Index If Exists", sql: "DROP INDEX IF EXISTS ON {table} (id)" },
         { name: "Add Column Positioned", sql: "ALTER TABLE {table} ADD COLUMN new_col INTEGER AFTER id" },
         { name: "Drop Multiple Tables", sql: "DROP TABLE IF EXISTS tmp_a, tmp_b, tmp_c" },
-        { name: "Truncate/Drop", sql: "TRUNCATE TABLE {table}" },
+        { name: "Truncate/Drop", sql: "CREATE TABLE IF NOT EXISTS ref_trunc (id INTEGER);\nTRUNCATE TABLE ref_trunc -- 全行を消す。参照されている表は CASCADE が要る" },
         { name: "Database & Use", sql: "-- 単一スキーマなので名前を記録するだけ\nCREATE DATABASE shop; USE shop; USE main; DROP DATABASE shop" }
       ]},
       { cat: "Metadata / Introspection", cmds: [
@@ -319,7 +329,7 @@
         { name: "UPDATE ... JOIN (MySQL)", sql: "UPDATE orders o JOIN users u ON o.user_id = u.id SET o.amount = 9 WHERE u.age > 30" },
         { name: "DELETE ... USING (PostgreSQL)", sql: "DELETE FROM orders USING users WHERE orders.user_id = users.id AND users.age > 90" },
         { name: "DELETE t FROM t JOIN s (MySQL)", sql: "DELETE o FROM orders o JOIN users u ON o.user_id = u.id WHERE u.age > 90" },
-        { name: "INSERT DEFAULT VALUES", sql: "INSERT INTO {table} DEFAULT VALUES" }
+        { name: "INSERT DEFAULT VALUES", sql: "CREATE TABLE IF NOT EXISTS ref_defaults2 (id INTEGER DEFAULT 1);\nINSERT INTO ref_defaults2 DEFAULT VALUES" }
       ]},
       { cat: "Catalog & Functions", cmds: [
         { name: "Create Function", sql: "CREATE OR REPLACE FUNCTION tax(amount) RETURNS FLOAT AS RETURN ROUND(amount * 1.1, 2)" },
@@ -333,14 +343,15 @@
       ]},
       { cat: "Browser DB Operations", cmds: [
         { name: "Statement Timeout", sql: "SET statement_timeout = 500" },
-        { name: "Read-only Mode", sql: "SET read_only = ON" },
+        { name: "Read-only Mode", sql: "-- 解除するまで書き込みは全部断られる（戻すのは下の 1 行）\nSET read_only = ON" },
+        { name: "Read-only Off", sql: "SET read_only = OFF" },
         { name: "Reset session vars", sql: "SET statement_timeout = 500; RESET statement_timeout; RESET ALL" },
         { name: "Set @@var", sql: "SET @@session.sql_mode = 'strict'" },
         { name: "Deterministic RAND", sql: "SET seed = 0.42; SELECT ROUND(RAND() * 100) AS r" },
         { name: "Create Snapshot", sql: "CREATE SNAPSHOT before_import" },
         { name: "Restore Snapshot", sql: "RESTORE SNAPSHOT before_import" },
         { name: "List / Drop Snapshots", sql: "SHOW SNAPSHOTS" },
-        { name: "Last Query Profile", sql: "SHOW PROFILE" },
+        { name: "Last Query Profile", sql: "SHOW PROFILE   -- SHOW PROFILE 10 で直近 10 本" },
         { name: "Slow Query Log", sql: "SHOW SLOW QUERIES" },
         { name: "JS API (Live Query)", sql: "// const sub = LuminaDB.subscribe('SELECT COUNT(*) AS c FROM users', rows => console.log(rows)); sub.unsubscribe()" },
         { name: "JS API (Read-only / Timeout)", sql: "// LuminaDB.readOnly(true); LuminaDB.timeout(500)" },
@@ -527,7 +538,7 @@
       ]},
       { cat: "Views, Indexes & Catalog", cmds: [
         { name: "CREATE VIEW with a column list", sql: "CREATE VIEW user_view (uid, uname) AS SELECT id, name FROM {table}" },
-        { name: "ALTER INDEX RENAME", sql: "ALTER INDEX ix_old RENAME TO ix_new" },
+        { name: "ALTER INDEX RENAME", sql: "CREATE INDEX IF NOT EXISTS ix_old ON {table} (id);\nALTER INDEX ix_old RENAME TO ix_new" },
         { name: "SHOW TABLE STATUS", sql: "SHOW TABLE STATUS" },
         { name: "SHOW TABLE STATUS LIKE", sql: "SHOW TABLE STATUS LIKE 'user%'" },
         { name: "CREATE TABLE AS ... WITH NO DATA", sql: "CREATE TABLE shape_only AS SELECT * FROM {table} WITH NO DATA" },
@@ -591,8 +602,8 @@
         { name: "GROUPING_ID over CUBE", sql: "SELECT age, id, COUNT(*) AS n, GROUPING_ID(age, id) AS gid FROM {table} GROUP BY CUBE(age, id)" }
       ]},
       { cat: "DDL, Identity & LATERAL", cmds: [
-        { name: "ALTER COLUMN ... SET DATA TYPE", sql: "ALTER TABLE {table} ALTER COLUMN age SET DATA TYPE FLOAT" },
-        { name: "ALTER COLUMN ... TYPE ... USING", sql: "ALTER TABLE {table} ALTER COLUMN name TYPE INTEGER USING LENGTH(name)" },
+        { name: "ALTER COLUMN ... SET DATA TYPE", sql: "CREATE TABLE IF NOT EXISTS ref_type2 (age INTEGER);\nALTER TABLE ref_type2 ALTER COLUMN age SET DATA TYPE FLOAT" },
+        { name: "ALTER COLUMN ... TYPE ... USING", sql: "CREATE TABLE IF NOT EXISTS ref_type (name TEXT);\nALTER TABLE ref_type ALTER COLUMN name TYPE INTEGER USING LENGTH(name) -- 変換できない値は失われる" },
         { name: "ALTER TABLE RENAME CONSTRAINT", sql: "-- ALTER TABLE {table} RENAME CONSTRAINT uq_old TO uq_new" },
         { name: "OVERRIDING SYSTEM VALUE", sql: "-- 識別列に与えた値をそのまま使う\n-- INSERT INTO t (id, nm) OVERRIDING SYSTEM VALUE VALUES (99, 'a')" },
         { name: "OVERRIDING USER VALUE", sql: "-- 与えた値を捨てて自動採番させる\n-- INSERT INTO t (id, nm) OVERRIDING USER VALUE VALUES (99, 'b')" },
@@ -691,7 +702,7 @@
         { name: "Several actions at once", sql: "ALTER TABLE {table} ADD COLUMN memo TEXT, ADD COLUMN memo2 TEXT" },
         { name: "Composite UNIQUE index", sql: "-- 「組が一意」であって「各列が一意」ではない\nCREATE UNIQUE INDEX ux_pair ON {table} (id, name)" },
         { name: "INSERT OR <action>", sql: "-- REPLACE / IGNORE / ABORT / FAIL / ROLLBACK\nINSERT OR REPLACE INTO {table} (id, name) VALUES (1, 'X')" },
-        { name: "Rename keeps constraints", sql: "-- 生成列・CHECK・索引名・列順すべて追随する\nALTER TABLE {table} RENAME COLUMN name TO nm" }
+        { name: "Rename keeps constraints", sql: "-- 生成列・CHECK・索引名・列順すべて追随する\nCREATE TABLE IF NOT EXISTS ref_ren2 (id INTEGER, name TEXT);\nALTER TABLE ref_ren2 RENAME COLUMN name TO nm" }
       ]},
       { cat: "External API", cmds: [
         { name: "JS API", sql: "// JSコンソールから: LuminaDB.query('SELECT * FROM users WHERE id = ?', [1])" },
@@ -721,9 +732,13 @@
     });
 
     // 検索フィルタ用: HTMLエスケープ + マッチ部分のハイライト
-    function escapeHtmlHelp(s) {
-      return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-    }
+    // 逃がし方は 1 か所（js/ui/state.js の escapeHtml）へ寄せる。
+    //
+    // 以前はここと schema-editor と report が別々に持っていて、
+    // **' を落とすものと落とさないものが混ざっていた**。実際 report 側の
+    // 取りこぼしを 1 度直しており、同じ穴が 2 つ残っていた。
+    // 名前だけ残して中身は共通のものを呼ぶ（呼び出し側は書き換えない）
+    const escapeHtmlHelp = (s) => escapeHtml(s);
     function highlightHelp(text, term) {
       const esc = escapeHtmlHelp(text);
       if (!term) return esc;
@@ -913,6 +928,33 @@
       if (countEl) countEl.textContent = term ? i18nT('{0} 件ヒット', matchCount) : '';
       renderHelpCatJump();
     }
+
+    // スクロールに追従して「いまどの節か」を選択へ書き戻す。
+    //
+    // 飛んだ直後に「58 カテゴリ」へ戻る作りだったので、
+    // 41,723px・58 節の文書で、自分がどこを読んでいるのかを
+    // 示すものが画面に 1 つも無かった
+    (function trackHelpCategory() {
+        const content = document.getElementById('helpContent');
+        const jump = document.getElementById('helpCatJump');
+        if (!content || !jump) return;
+        let raf = 0;
+        content.addEventListener('scroll', () => {
+            if (raf) return;
+            raf = setTimeout(() => {
+                raf = 0;
+                const top = content.getBoundingClientRect().top + 8;
+                let current = '';
+                content.querySelectorAll('[id^="helpcat-"]').forEach(sec => {
+                    if (sec.getBoundingClientRect().top <= top) current = sec.id;
+                });
+                if (current && jump.value !== current) {
+                    const has = [...jump.options].some(o => o.value === current);
+                    if (has) jump.value = current;
+                }
+            }, 120);
+        }, { passive: true });
+    })();
 
     // 検索ボックスのワイヤリング（入力で絞り込み・Esc/✕でクリア・モーダル表示時に自動フォーカス）
     const helpSearchInput = document.getElementById('helpSearchInput');

@@ -43,18 +43,38 @@
             return;
         }
 
+        // 起動の合図。ここまで来ればエンジンも画面も動く
+        (function bootDone() {
+            const l = document.getElementById('bootLoading');
+            const r = document.getElementById('bootReady');
+            if (l) l.classList.add('hidden');
+            if (r) r.classList.remove('hidden');
+        })();
+
         (async function autoLoad() {
             try {
                 const dump = await loadDB();
                 if (dump) {
                     db.importFromIDB(dump);
                     renderTree();
-                    els.resArea.innerHTML = `<div class="m-auto text-gray-500 text-sm">Auto-loaded previous session data.</div>`;
+                    // 読み込んだことは状態表示（サイドバー）とコンソールが言う。
+                    // 結果領域は「次に何をするか」の場所なので、
+                    // 前回の読み込み結果でその案内を潰さない
+                    // （英語のままだったこともあり、日本語の画面に 1 文だけ英語が出ていた）
+                    logToConsole('info', i18nT('前回の続きを読み込みました'),
+                        i18nT('{0} 表 · {1} 行', Object.keys(db.tables).length,
+                              Object.values(db.tables).reduce((a, t) => a + (t.rowCount || 0), 0).toLocaleString()));
                 }
             } catch (e) {
                 console.error("Auto-load error:", e);
                 // 復号失敗などをユーザーへ通知する（黙って初期データで起動すると気づけないため）
                 if (typeof showToast === 'function') showToast(i18nT('自動読み込みに失敗しました: {0}', e.message), true);
             }
+            // 共有リンク（#sql=...）は保存データを読んだ**後**に取り込む。
+            // 先に入れると、復元されたエディタタブに上書きされて消える。
+            // 読み込みが転んでも取り込みは行う（クエリだけは渡ってほしい）ので try の外に置く
+            try {
+                if (typeof luminaConsumeShareLink === 'function') luminaConsumeShareLink();
+            } catch (e) { console.error('Share link error:', e); }
         })();
     })();

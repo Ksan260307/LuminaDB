@@ -316,7 +316,7 @@
         { name: "Edge: LIKE empty pattern", sql: "SELECT COUNT(*) as c FROM test_a WHERE category LIKE ''", check: r => r.data[0].c === 0 },
         { name: "Edge: Math MAX on empty", sql: "SELECT MAX(id) as m FROM test_empty", check: r => r.data[0].m === null },
         { name: "Edge: Math MIN on empty", sql: "SELECT MIN(id) as m FROM test_empty", check: r => r.data[0].m === null },
-        { name: "Edge: SUM on empty", sql: "SELECT SUM(id) as s FROM test_empty", check: r => r.data[0].s === 0 },
+        { name: "Edge: SUM on empty", sql: "SELECT SUM(id) as s FROM test_empty", check: r => r.data[0].s === null },
         { name: "Edge: COUNT on empty", sql: "SELECT COUNT(*) as c FROM test_empty", check: r => r.data[0].c === 0 },
         { name: "Edge: Window Func Empty", sql: "SELECT ROW_NUMBER() OVER(ORDER BY id) as rn FROM test_empty", check: r => r.data.length === 0 },
         { name: "Bnd: 0 Limit", sql: "SELECT * FROM test_a LIMIT 0", check: r => r.data.length === 0 },
@@ -574,7 +574,10 @@
         { name: "Type Bounds: BOOLEAN Valid Set", sql: "INSERT INTO test_types (b) VALUES (1), (0), ('true'), ('FALSE')", check: r => r.data[0].Message.includes('4') },
         errCase("Type Bounds: BOOLEAN Invalid Value", "INSERT INTO test_types (b) VALUES ('yes')", 'Type mismatch'),
         { name: "Type Bounds: DATE ISO Format", sql: "INSERT INTO test_types (d) VALUES ('2026-12-31T23:59:59Z')", check: r => r.data[0].Message.includes('1') },
-        errCase("Type Bounds: DATE Invalid Format", "INSERT INTO test_types (d) VALUES ('2026/12/31')", 'Type mismatch'),
+        // `2026/12/31` は Excel が書き出す形。DATE 列でも受けるようにした
+        // （式の側の DATE('2026/12/31') は前から読めていて、列だけが弾いていた）
+        { name: "Type Bounds: DATE Slash Format", sql: "INSERT INTO test_types (d) VALUES ('2026/12/31')", check: r => r.data[0].Message.includes('1') },
+        errCase("Type Bounds: DATE Invalid Format", "INSERT INTO test_types (d) VALUES ('31/12/2026')", 'Type mismatch'),
         { name: "Type Bounds: INTEGER Max Safe", sql: "INSERT INTO test_types (i) VALUES (9007199254740991)", check: r => r.data[0].Message.includes('1') },
         { name: "Type Bounds: FLOAT Extreme", sql: "INSERT INTO test_types (f) VALUES (1e308)", check: r => r.data[0].Message.includes('1') },
         { name: "Neg: Add Column existing name", fn: () => { const r = db.executeQuery("ALTER TABLE test_types ADD COLUMN i TEXT"); return r.error !== undefined; } },
@@ -1055,7 +1058,7 @@
             document.getElementById('executeBtn').click();
             const noInjectedEl = !els.resArea.querySelector('img');
             const isEscaped = els.resArea.innerHTML.includes('&lt;img');
-            const cell = els.resArea.querySelector('tbody td');
+            const cell = els.resArea.querySelector('tbody td[data-r]');
             const textIntact = cell && cell.textContent.includes('<img src=x');
             db.executeQuery("DROP TABLE xss_t");
             return noInjectedEl && isEscaped && !!textIntact && window.__xssCell === undefined;
@@ -1195,15 +1198,14 @@
         { name: "IO: CSV Import Valid Rows", fn: async () => {
             db.executeQuery("CREATE TABLE csv_v (id INTEGER, name TEXT)");
             renderTree();
-            const input = document.getElementById('csvFileInput');
-            const dt = new DataTransfer();
-            dt.items.add(new File(["id,name\n10,x\n20,y"], 't.csv', { type: 'text/csv' }));
-            input.files = dt.files;
-            const sel = document.getElementById('csvTableSelect');
+            // v1.44: CSV は取り込み画面（プレビュー）を通す
+            luminaCsvLoad("id,name\n10,x\n20,y", 't.csv');
+            const sel = document.getElementById('csvDestSelect');
             sel.value = 'csv_v';
+            sel.dispatchEvent(new Event('change'));
             const selectable = sel.value === 'csv_v';
-            document.getElementById('execCsvImportBtn').click();
-            await new Promise(r => setTimeout(r, 300));
+            luminaCsvRunImport();
+            await new Promise(r => setTimeout(r, 50));
             const cnt = db.executeQuery("SELECT COUNT(*) AS c FROM csv_v");
             const val = db.executeQuery("SELECT name FROM csv_v WHERE id = 20");
             db.executeQuery("DROP TABLE csv_v");
@@ -1213,16 +1215,14 @@
             db.executeQuery("CREATE TABLE csv_t (id INTEGER PRIMARY KEY, name TEXT)");
             db.executeQuery("INSERT INTO csv_t (id, name) VALUES (1, 'orig')");
             renderTree();
-            const input = document.getElementById('csvFileInput');
-            const dt = new DataTransfer();
             // 2行目(id=1)が既存PKと重複 → 全体失敗・部分インポートなし
-            dt.items.add(new File(["id,name\n2,two\n1,dup\n3,three"], 't.csv', { type: 'text/csv' }));
-            input.files = dt.files;
-            const sel = document.getElementById('csvTableSelect');
+            luminaCsvLoad("id,name\n2,two\n1,dup\n3,three", 't.csv');
+            const sel = document.getElementById('csvDestSelect');
             sel.value = 'csv_t';
+            sel.dispatchEvent(new Event('change'));
             const selectable = sel.value === 'csv_t';
-            document.getElementById('execCsvImportBtn').click();
-            await new Promise(r => setTimeout(r, 300));
+            luminaCsvRunImport();
+            await new Promise(r => setTimeout(r, 50));
             const cnt = db.executeQuery("SELECT COUNT(*) AS c FROM csv_t");
             db.executeQuery("DROP TABLE csv_t");
             return selectable && cnt.data[0].c === 1;
@@ -1529,9 +1529,10 @@
         // Fix#6: 相関サブクエリは黙って誤答せず明示的なエラーになる
         // v1.2: 相関サブクエリは行単位評価でサポートされた（旧: 明示エラー）
         { name: "Fix6: Correlated Scalar Subquery Now Works", fn: () => {
-            // AVG は空グループで 0 を返すため、注文のないユーザーも age > 0 で全員一致する
+            // 注文のないユーザーは AVG が NULL になり、age > NULL は不明なので落ちる。
+            // 残るのは注文を持つ 4 人（v2.0 で空集合の AVG を 0 から NULL へ戻した）
             const r = db.executeQuery("SELECT COUNT(*) AS c FROM users u WHERE u.age > (SELECT AVG(o.amount) FROM orders o WHERE o.user_id = u.id)");
-            return !r.error && r.data[0].c === 10;
+            return !r.error && r.data[0].c === 4;
         }},
         { name: "Fix6: Correlated EXISTS Now Works", fn: () => {
             const r = db.executeQuery("SELECT * FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)");
@@ -2672,6 +2673,10 @@
         ...getV69Tests(),
         ...getV70Tests(),
         ...getV71Tests(),
+        ...getV72Tests(),
+        ...getV73Tests(),
+        ...getV74Tests(),
+        ...getV75Tests(),
 
         // Cleanup (New Features)
         { name: "Drop View Stats", sql: "DROP VIEW v_stats", check: r => true },

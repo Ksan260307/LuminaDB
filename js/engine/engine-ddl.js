@@ -35,6 +35,45 @@
       },
 
       // テーブル名の変更（ALTER TABLE ... RENAME TO / RENAME TABLE 共用）
+      // COMMENT ON は表とは別の入れ物（this.comments）に置いてある。
+      // 表を消しても残っていたので、同じ名前で作り直すと**前の表の説明が
+      // 新しい列に付いた**（CSV を入れ直すと古い見出しが出る）。
+      // 表を消す・名前を変えるときは、説明も一緒に動かす
+      // 消した表を参照しているビューがあれば警告する（消すこと自体は止めない）
+      _warnBrokenViews(table) {
+          const broken = Object.keys(this.views || {}).filter(v =>
+              new RegExp(`\\b(?:from|join)\\s+${table}\\b`, 'i').test(this.views[v]));
+          if (broken.length === 0) return;
+          this._warn('BROKEN_VIEW',
+              `View${broken.length > 1 ? 's' : ''} ${broken.map(v => `'${v}'`).join(', ')} referenced table '${table}' and will now fail. Drop or redefine ${broken.length > 1 ? 'them' : 'it'}.`);
+      },
+
+      _forgetComments(table) {
+          if (!this.comments) return;
+          const pre = 'column:' + table + '.';
+          for (const k of Object.keys(this.comments)) {
+              if (k === 'table:' + table || k.startsWith(pre)) {
+                  this._logCommentState(k);
+                  delete this.comments[k];
+              }
+          }
+      },
+
+      _moveComments(oldName, newName) {
+          if (!this.comments) return;
+          const pre = 'column:' + oldName + '.';
+          for (const k of Object.keys(this.comments)) {
+              let next = null;
+              if (k === 'table:' + oldName) next = 'table:' + newName;
+              else if (k.startsWith(pre)) next = 'column:' + newName + '.' + k.slice(pre.length);
+              if (!next) continue;
+              this._logCommentState(k);
+              this._logCommentState(next);
+              this.comments[next] = this.comments[k];
+              delete this.comments[k];
+          }
+      },
+
       _renameTable(oldName, newName) {
           if (!this.tables[oldName]) throw new Error(`Table '${oldName}' not found.`);
           if (this.tables[newName]) throw new Error(`Table '${newName}' already exists.`);
@@ -45,6 +84,7 @@
           this._logCreateTable(newName);
           this.tables[newName] = this.tables[oldName];
           delete this.tables[oldName];
+          this._moveComments(oldName, newName);
 
           // 他テーブルからの FK 参照先を追従させる
           for (const tn in this.tables) {
@@ -146,7 +186,7 @@
                   if (['case', 'cast', 'convert', 'if', 'iif', 'coalesce', 'array'].includes(fname)) continue;
                   throw new Error(`Unknown function '${fm[1]}' in DEFAULT expression.`);
               }
-              this.compileCondition(masked, sm);
+              this._compileCondition(masked, sm);
               return { __expr: expr };
           }
           return raw;
@@ -174,7 +214,7 @@
           // LIMIT 0 で行が無い場合は SELECT 句の項目数で代用する
           const selEnd = this._topLevelKeyword(body, 'from');
           const selClause = selEnd === -1 ? body.replace(/^select\s+/i, '') : body.slice(0, selEnd).replace(/^select\s+/i, '');
-          const items = this.splitSelectClause(selClause).map(x => x.trim()).filter(x => x !== '');
+          const items = this._splitSelectClause(selClause).map(x => x.trim()).filter(x => x !== '');
           // '*' は位置で別名を付けられない（展開後の列数が定義時に確定しない）ので先に弾く
           if (items.some(x => x === '*' || /\.\s*\*$/.test(x))) {
               throw new Error("A view column list cannot be combined with SELECT * — list the columns explicitly.");
@@ -232,7 +272,7 @@
           if (this._isNowMarker(dv)) return this._nowString();
           if (this._isExprDefault(dv)) {
               const sm = [];
-              const fn = this.compileCondition(this._maskStrings(dv.__expr, sm), sm);
+              const fn = this._compileCondition(this._maskStrings(dv.__expr, sm), sm);
               return fn({}, this.tables, {});
           }
           return dv;
@@ -342,8 +382,25 @@
                   const m = t.match(/^(?:([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*)?loop\s+([\s\S]+?)\s+end\s+loop(?:\s+[a-zA-Z_][a-zA-Z0-9_]*)?$/i);
                   if (!m) throw new Error('Syntax Error in LOOP. Use [label:] LOOP ... END LOOP.');
                   this._validateProcBody(this._splitProcBody(m[2]));
+              } else {
+                  // 制御構造でない「ふつうの文」は、先頭の語だけでも見ておく。
+                  //
+                  // 検査は制御構造の形だけで、中の文はまったく見ていなかったので、
+                  // `CREATE PROCEDURE bad BEGIN SELEKT 1; END` が作成に成功し、
+                  // CALL したときになって初めて落ちていた。
+                  // 実行はせず（副作用を起こさないため）、動詞が判るかだけを見る
+                  const verb = t.match(/^([a-zA-Z_][a-zA-Z0-9_]*)/);
+                  if (verb && !this._isKnownStatementVerb(verb[1])) {
+                      throw new Error(`Syntax Error in procedure body: '${verb[1]}' is not a statement. (${t.replace(/\s+/g, ' ').slice(0, 60)})`);
+                  }
               }
           });
+      },
+
+      // 文の先頭に来られる語かどうか。CREATE PROCEDURE / TRIGGER の本体検査で使う。
+      // ここに無い語で始まる文は、実行するまでもなく通らない
+      _isKnownStatementVerb(word) {
+          return /^(select|insert|update|delete|replace|merge|with|values|table|call|set|declare|open|fetch|close|leave|iterate|return|signal|resignal|begin|commit|rollback|savepoint|release|create|drop|alter|truncate|rename|comment|grant|revoke|use|show|describe|desc|explain|analyze|optimize|vacuum|checksum|check|prepare|execute|deallocate|reindex|refresh|pragma|do|if|while|repeat|loop|case|end)$/i.test(word);
       },
 
       // JS 値を SQL リテラルへ
@@ -371,12 +428,36 @@
       _evalProcExpr(text, scope) {
           const sm = [];
           const masked = this._maskStrings(this._substProcLocals(text, scope), sm);
-          const v = this.compileCondition(masked, sm)({}, this.tables, {});
+          const v = this._compileCondition(masked, sm)({}, this.tables, {});
           return v === undefined ? null : v;
       },
 
       // 条件（NOT FOUND / SQLEXCEPTION / SQLSTATE）に一致するハンドラを探す。
       // SQL 標準どおり SQLEXCEPTION は「'00'/'01'/'02' で始まらない SQLSTATE」を捕まえる
+      // 手続きのループの暴走を止める番人。
+      //
+      // 従来は「100 万回まわったら止める」だけだった。統計を取ってみると、
+      // 空に近い `LOOP SET i = i + 1; END LOOP` で 100 万回に **2 分以上**かかる
+      // （1 回ごとに式を組み立て直すため）。既定の statement_timeout は 0（無制限）
+      // なので、暴走した手続きは 2 分間タブを固めてから止まっていたことになる。
+      //
+      // 回数の上限は残したまま（決定的な打ち切りとして意味がある）、
+      // 時間でも止める。statement_timeout が設定されていればそちらが先に効く
+      _PROC_LOOP_MAX_MS: 5000,
+      _procLoopGuard(n, what) {
+          if (n > 1000000) throw this._fatalError(`${what} exceeded 1,000,000 iterations.`);
+          // 毎回 Date.now() を呼ぶと回数のわりに高くつくので、たまに見る
+          if ((n & 1023) === 0) {
+              if (this._procLoopStart === undefined || this._procLoopStart === null) return;
+              const ms = Date.now() - this._procLoopStart;
+              if (ms > this._PROC_LOOP_MAX_MS) {
+                  throw this._fatalError(`${what} ran for ${(ms / 1000).toFixed(1)}s without finishing `
+                      + `(${n.toLocaleString()} iterations). Add a LEAVE, or raise the limit with `
+                      + `SET statement_timeout = <ms>.`);
+              }
+          }
+      },
+
       _findProcHandler(ctx, e) {
           // 文単位タイムアウトや反復回数上限は「保証」なのでハンドラでは捕まえない
           if (e && e.__fatal) return null;
@@ -534,7 +615,7 @@
                   const body = this._splitProcBody(m[2]);
                   let n = 0;
                   while (this._truthy(this._evalProcExpr(m[1], ctx.scope))) {
-                      if (++n > 1000000) throw this._fatalError("WHILE loop exceeded 1,000,000 iterations.");
+                      this._procLoopGuard(++n, 'WHILE loop');
                       this._checkDeadline();
                       const r = this._runProcBlock(body, ctx);
                       if (r.last) last = r.last;
@@ -552,7 +633,7 @@
                   const body = this._splitProcBody(m[1]);
                   let n = 0;
                   do {
-                      if (++n > 1000000) throw this._fatalError("REPEAT loop exceeded 1,000,000 iterations.");
+                      this._procLoopGuard(++n, 'REPEAT loop');
                       this._checkDeadline();
                       const r = this._runProcBlock(body, ctx);
                       if (r.last) last = r.last;
@@ -571,7 +652,7 @@
                   const inner = { scope: ctx.scope, cursors: ctx.cursors, handlers: ctx.handlers, label };
                   let n = 0, done = false;
                   while (!done) {
-                      if (++n > 1000000) throw this._fatalError("LOOP exceeded 1,000,000 iterations (add a LEAVE).");
+                      this._procLoopGuard(++n, 'LOOP');
                       this._checkDeadline();
                       const r = this._runProcBlock(body, inner);
                       if (r.last) last = r.last;
@@ -745,13 +826,13 @@
           }
           const params = (this.procParams && this.procParams[name]) || [];
           const argText = (m[2] || '').trim();
-          const args = argText === '' ? [] : this.splitSelectClause(argText);
+          const args = argText === '' ? [] : this._splitSelectClause(argText);
           if (args.length !== params.length) {
               throw new Error(`Procedure '${name}' expects ${params.length} argument(s), got ${args.length}.`);
           }
           const scope = Object.create(null);
           params.forEach((p, i) => {
-              const fn = this.compileCondition(args[i].trim(), strMap || []);
+              const fn = this._compileCondition(args[i].trim(), strMap || []);
               const v = fn({}, this.tables, {});
               scope[p] = v === undefined ? null : v;
           });
@@ -762,7 +843,9 @@
               try {
                   r = this._runProcBlock(proc, { scope, cursors: Object.create(null), handlers: [], label: null });
               } catch (e) {
-                  throw new Error(`Procedure '${name}': ${e.message}`);
+                  // 入れ子で呼び合うと接頭辞が階層ぶん積まれ、原因が右端へ押し出される
+                  // （トリガーと同じ症状。畳み方も同じものを使う）
+                  throw new Error(this._nestedError('Procedure', name, e.message));
               }
               const lastRes = r.last;
               if (r.signal && r.signal.type === 'return' && r.signal.value !== null && r.signal.value !== undefined) {
@@ -781,11 +864,11 @@
       _executeSetVar(sql, strMap) {
           const body = sql.replace(/^set\s+/i, '');
           const names = [];
-          this.splitSelectClause(body).forEach(p => {
+          this._splitSelectClause(body).forEach(p => {
               const m = p.match(/^\s*@([a-zA-Z_][a-zA-Z0-9_]*)\s*:?=\s*([\s\S]+)$/);
               if (!m) throw new Error("Syntax Error in SET. Use SET @name = <expression>[, @name2 = ...].");
               const name = m[1].toLowerCase();
-              const fn = this.compileCondition(m[2].trim(), strMap);
+              const fn = this._compileCondition(m[2].trim(), strMap);
               let v = fn({}, this.tables, {});
               if (v instanceof Date) v = isNaN(v.getTime()) ? null : v.toISOString().replace('T', ' ').slice(0, 19);
               this.userVars[name] = v === undefined ? null : v;
@@ -835,8 +918,8 @@
               if (text.trim() === '') throw new Error("EXECUTE IMMEDIATE: the statement text is empty.");
               let vals = [];
               if (m[2]) {
-                  vals = this.splitSelectClause(m[2]).map(p => {
-                      const v = this.compileCondition(p.trim(), strMap)({}, this.tables, {});
+                  vals = this._splitSelectClause(m[2]).map(p => {
+                      const v = this._compileCondition(p.trim(), strMap)({}, this.tables, {});
                       return v === undefined ? null : v;
                   });
               }
@@ -865,8 +948,8 @@
               let vals = [];
               if (m[2]) {
                   // USING の各値は定数式（リテラル / ユーザー変数 / 関数）として評価する
-                  vals = this.splitSelectClause(m[2]).map(p => {
-                      const fn = this.compileCondition(p.trim(), strMap);
+                  vals = this._splitSelectClause(m[2]).map(p => {
+                      const fn = this._compileCondition(p.trim(), strMap);
                       const v = fn({}, this.tables, {});
                       return v === undefined ? null : v;
                   });
@@ -1063,10 +1146,16 @@
               }));
               return { data, affectedRows: data.length };
           }
-          // SHOW PROFILE: 直前に完了したクエリの実測値
-          if (/^show\s+profile$/i.test(sql.trim())) {
-              const p = this.lastProfile;
-              const data = p ? [{ Statement: p.sql, DurationMs: p.ms, Rows: p.rows, Error: p.error }] : [];
+          // SHOW PROFILE [n]: 直前に完了したクエリの実測値。
+          // n を付けると直近 n 本まで遡れる（既定 1）。1 本しか返せないと
+          // 「さっき遅かったのはどれか」を見るのに足りないため
+          const profM = sql.trim().match(/^show\s+profile(?:\s+(\d+))?$/i);
+          if (profM) {
+              const want = profM[1] ? Math.max(1, Math.min(100, parseInt(profM[1], 10))) : 1;
+              const hist = (this.profileLog || []).slice(-want).reverse();
+              const data = hist.map((p, i) => ({ '#': i + 1, Statement: p.sql, DurationMs: p.ms, Rows: p.rows, Error: p.error }));
+              // 1 本だけのときは従来の形（# 列を出さない）を保つ
+              if (want === 1) return { data: data.map(({ '#': _n, ...rest }) => rest), affectedRows: data.length };
               return { data, affectedRows: data.length };
           }
           // SHOW SLOW QUERIES: 閾値（slow_query_threshold, 既定 50ms）を超えたクエリの履歴
@@ -1158,6 +1247,16 @@
                               if (!key && !(ix.cols || []).includes(c)) continue;
                               nm = k; dir = key ? key.dir : 'ASC'; uniq = uniq || !!ix.unique;
                               break;
+                          }
+                          // 名前の無い暗黙索引には、由来が判る名前を与える。
+                          //
+                          // 以前は空文字だったので、主キーの行だけ一覧の名前欄が空になり、
+                          // 「この索引は何か」も「どう指すか」も判らなかった（DROP INDEX '' は書けない）。
+                          // MySQL は主キーの索引を PRIMARY と呼ぶので、それに倣う
+                          if (!nm) {
+                              if (tbl.primaryKey === c) nm = 'PRIMARY';
+                              else if ((tbl.uniqueCols || []).includes(c)) nm = `${t}_${c}_unique`;
+                              else nm = `${t}_${c}_idx`;
                           }
                           data.push({ Table: t, Name: nm, Column: c, Expression: '', Direction: dir, Unique: uniq, Keys: tbl.indices[c].size });
                       });
@@ -1346,11 +1445,11 @@
                           h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
                       }
                   };
-                  feed(cols.join(''));
+                  feed(cols.join('\u0001'));
                   for (let r = 0; r < t.rowCount; r++) {
                       for (let c = 0; c < cols.length; c++) {
                           const v = t.getValue(cols[c], r);
-                          feed('' + (v === null || v === undefined ? '\0' : (typeof v) + ':' + String(v)));
+                          feed('\u0002' + (v === null || v === undefined ? '\0' : (typeof v) + ':' + String(v)));
                       }
                   }
                   return { Table: name, Checksum: h >>> 0, Rows: t.rowCount };
@@ -1462,7 +1561,7 @@
                       if (max === null || v > max) max = v;
                   }
                   return {
-                      Column: col,
+                      Column: t.label(col),
                       Type: t.colTypes[col] || 'ANY',
                       Rows: t.rowCount,
                       Nulls: nulls,
@@ -1496,6 +1595,7 @@
           const t = this.tables[name];
           if (!t) throw this._tableNotFound(name);
           const data = t.getColumnNames().map(c => {
+              const label = t.label(c);
               // 複合 FK では対応する参照先列を位置で引く
               const fk = (t.foreignKeys || []).find(f => this._fkCols(f).includes(c));
               const fkRef = fk ? this._fkRefCols(fk)[this._fkCols(fk).indexOf(c)] : null;
@@ -1503,7 +1603,7 @@
               const ckPk = (t.compositeKeys || []).some(ck => ck.isPK && ck.cols.includes(c));
               const ckUq = (t.compositeKeys || []).some(ck => !ck.isPK && ck.cols.includes(c));
               return {
-                  Column: c,
+                  Column: label,
                   Type: t.colTypes[c] || 'ANY',
                   Key: t.primaryKey === c ? 'PRIMARY' : ((t.uniqueCols || []).includes(c) ? 'UNIQUE' : (ckPk ? 'PRIMARY (composite)' : (ckUq ? 'UNIQUE (composite)' : ''))),
                   Indexed: !!t.indices[c],
@@ -1575,7 +1675,8 @@
           statement_timeout: 'int',      // 文単位の実行時間上限 (ms)。0 で無制限
           read_only: 'bool',             // 読み取り専用モード
           slow_query_threshold: 'int',   // SHOW SLOW QUERIES に記録する閾値 (ms)
-          seed: 'float'                  // RAND()/RANDOM() の決定的な種（NULL で解除）
+          seed: 'float',                 // RAND()/RANDOM() の決定的な種（NULL で解除）
+          division_by_zero: 'divzero'    // 'null'（既定・MySQL 方式）か 'error'（標準）
       },
 
       // 全表の外部キーを走査し、親の無い子行の説明を配列で返す（空なら整合している）。
@@ -1668,8 +1769,15 @@
               this.readOnly = asBool();
           } else if (kind === 'float') {
               // RAND() の種。式ライブラリ側の状態を切り替える
-              const fn = this.compileCondition(`SETSEED(${/^null$/i.test(text) ? 'NULL' : asNum(false)})`, []);
+              const fn = this._compileCondition(`SETSEED(${/^null$/i.test(text) ? 'NULL' : asNum(false)})`, []);
               fn({}, this.tables, {});
+          } else if (kind === 'divzero') {
+              const v = text.toLowerCase();
+              if (v !== 'null' && v !== 'error') {
+                  throw new Error(`SET division_by_zero: expected NULL or ERROR, got '${text}'.`);
+              }
+              this.divisionByZero = v;
+              text = v;
           }
           this.sessionSettings[name] = text;
           return { data: [{ Result: "Success", Message: `Session variable '${name}' set to ${text}.` }], affectedRows: 0 };
@@ -1686,7 +1794,8 @@
           const defaults = (name) => {
               if (name === 'statement_timeout') this.statementTimeoutMs = 0;
               else if (name === 'slow_query_threshold') this.slowLogThresholdMs = 0;
-              else if (name === 'seed') { const fn = this.compileCondition('SETSEED(NULL)', []); fn({}, this.tables, {}); }
+              else if (name === 'seed') { const fn = this._compileCondition('SETSEED(NULL)', []); fn({}, this.tables, {}); }
+              else if (name === 'division_by_zero') this.divisionByZero = 'null';
           };
           if (target === 'all') {
               const kept = this.sessionSettings['read_only'];
@@ -1697,6 +1806,7 @@
               defaults('statement_timeout');
               defaults('slow_query_threshold');
               defaults('seed');
+              defaults('division_by_zero');
               return { data: [{ Result: 'Success', Message: `All session variables reset to their defaults (read_only is left as it is; use SET read_only = OFF to change it).` }], affectedRows: 0 };
           }
           if (target === 'read_only') {
@@ -1712,10 +1822,10 @@
       _executeDoStatement(sql, strMap) {
           const body = sql.trim().replace(/;$/, '').replace(/^do\s+/i, '').trim();
           if (body === '') throw new Error("Syntax Error. Use DO <expression>[, <expression> ...].");
-          const parts = this.splitSelectClause(body).map(p => p.trim()).filter(p => p !== '');
+          const parts = this._splitSelectClause(body).map(p => p.trim()).filter(p => p !== '');
           if (parts.length === 0) throw new Error("Syntax Error. Use DO <expression>[, <expression> ...].");
           parts.forEach(p => {
-              const fn = this.compileCondition(p, strMap);
+              const fn = this._compileCondition(p, strMap);
               fn({}, this.tables, {});
           });
           return { data: [{ Result: 'Success', Message: `DO evaluated ${parts.length} expression(s); results discarded.` }], affectedRows: 0 };
@@ -1843,7 +1953,7 @@
               const pks = (t.compositeKeys || []).filter(ck => ck.isPK).flatMap(ck => ck.cols)
                   .concat(t.primaryKey ? [t.primaryKey] : []);
               const data = t.getColumnNames().map((c, i) => ({
-                  cid: i, name: c, type: (t.colTypes && t.colTypes[c]) ? t.colTypes[c] : 'ANY',
+                  cid: i, name: t.label(c), type: (t.colTypes && t.colTypes[c]) ? t.colTypes[c] : 'ANY',
                   notnull: (t.notNullCols.includes(c) || pks.includes(c)) ? 1 : 0,
                   dflt_value: this._defaultToText(t.defaults[c]),
                   pk: pks.includes(c) ? pks.indexOf(c) + 1 : 0
@@ -1873,11 +1983,46 @@
 
       // ============ INFORMATION_SCHEMA（標準のカタログビュー） ============
       // information_schema.<name> を参照するクエリの FROM を一時テーブルへ差し替える。
-      // expandViews より前に呼ばれる（ビュー本文からの参照も同じ経路を通る）
+      // _expandViews より前に呼ばれる（ビュー本文からの参照も同じ経路を通る）
       _INFO_SCHEMA_VIEWS: ['tables', 'columns', 'views', 'key_column_usage', 'table_constraints', 'schemata', 'routines', 'sequences',
                            'referential_constraints', 'check_constraints', 'statistics', 'triggers', 'parameters'],
 
-      expandInfoSchema(sql) {
+      // 各カタログビューの列。**行が 0 件でも列は在る**ようにするために要る。
+      //
+      // _materializeRows は行が空で列名も渡されないと「列ゼロの表」を作る。
+      // その結果、シーケンスを 1 つも作っていない状態で
+      //     SELECT sequence_name FROM information_schema.sequences
+      // が 0 件ではなく "Column 'sequence_name' not found." になっていた。
+      // 実表は空でも列を保つので、カタログだけが違う振る舞いをしていたことになる
+      // （リファレンスの例文 3 本がこれで落ちていた）。
+      //
+      // 並びは _buildInfoSchemaRows が積む行のキーと一致させること。
+      // ずれると、行があるときと無いときで列の並びが変わる
+      _INFO_SCHEMA_COLUMNS: {
+          tables: ['table_catalog', 'table_schema', 'table_name', 'table_type', 'table_rows', 'table_comment'],
+          columns: ['table_catalog', 'table_schema', 'table_name', 'column_name', 'ordinal_position',
+                    'column_default', 'collation_name', 'is_nullable', 'data_type', 'column_key', 'extra', 'column_comment'],
+          views: ['table_catalog', 'table_schema', 'table_name', 'view_definition', 'is_updatable', 'check_option'],
+          key_column_usage: ['constraint_schema', 'constraint_name', 'table_schema', 'table_name', 'column_name',
+                             'ordinal_position', 'referenced_table_name', 'referenced_column_name'],
+          table_constraints: ['constraint_schema', 'constraint_name', 'table_schema', 'table_name', 'constraint_type'],
+          schemata: ['catalog_name', 'schema_name', 'default_character_set_name'],
+          routines: ['routine_catalog', 'routine_schema', 'routine_name', 'routine_type', 'data_type', 'routine_definition'],
+          sequences: ['sequence_catalog', 'sequence_schema', 'sequence_name', 'start_value', 'increment',
+                      'last_value', 'minimum_value', 'maximum_value', 'cycle_option'],
+          referential_constraints: ['constraint_catalog', 'constraint_schema', 'constraint_name',
+                                    'unique_constraint_schema', 'unique_constraint_name', 'match_option',
+                                    'update_rule', 'delete_rule', 'table_name', 'referenced_table_name'],
+          check_constraints: ['constraint_catalog', 'constraint_schema', 'constraint_name', 'table_name', 'check_clause'],
+          statistics: ['table_catalog', 'table_schema', 'table_name', 'non_unique', 'index_name', 'seq_in_index',
+                       'column_name', 'expression', 'collation', 'index_type', 'cardinality'],
+          triggers: ['trigger_catalog', 'trigger_schema', 'trigger_name', 'event_manipulation', 'event_object_schema',
+                     'event_object_table', 'action_timing', 'action_orientation', 'action_statement'],
+          parameters: ['specific_catalog', 'specific_schema', 'specific_name', 'ordinal_position',
+                       'parameter_mode', 'parameter_name', 'data_type', 'routine_type']
+      },
+
+      _expandInfoSchema(sql) {
           // sqlite_master（SQLite 互換のカタログ表）も同じ仕組みで実体化する
           if (/\bsqlite_master\b/i.test(sql) && !this.tables['sqlite_master']) {
               const rows = [];
@@ -1903,7 +2048,8 @@
                   throw new Error(`INFORMATION_SCHEMA.${name.toUpperCase()} is not available. Supported: ${this._INFO_SCHEMA_VIEWS.map(v => v.toUpperCase()).join(', ')}.`);
               }
               const tmp = `__tmp_is_${key}`;
-              this._materializeRows(tmp, this._buildInfoSchemaRows(key));
+              // 列名を必ず渡す。0 件でも列は残る（上の _INFO_SCHEMA_COLUMNS を参照）
+              this._materializeRows(tmp, this._buildInfoSchemaRows(key), this._INFO_SCHEMA_COLUMNS[key]);
               return tmp;
           });
       },
@@ -1947,7 +2093,7 @@
                       pos++;
                       const isPk = t.primaryKey === c || (t.compositeKeys || []).includes(c);
                       rows.push({
-                          TABLE_CATALOG: 'lumina', TABLE_SCHEMA: SCHEMA, TABLE_NAME: tn, COLUMN_NAME: c,
+                          TABLE_CATALOG: 'lumina', TABLE_SCHEMA: SCHEMA, TABLE_NAME: tn, COLUMN_NAME: t.label(c),
                           ORDINAL_POSITION: pos,
                           COLUMN_DEFAULT: this._defaultToText(t.defaults[c]),
                           COLLATION_NAME: (t.collations && t.collations[c]) || null,
@@ -2041,16 +2187,25 @@
                           CARDINALITY: key.col && t.indices[key.col] ? t.indices[key.col].size : null
                       }));
                   });
-                  // PRIMARY KEY / UNIQUE 由来の暗黙索引（名前付き索引に含まれないもの）
+                  // PRIMARY KEY / UNIQUE 由来の暗黙索引（名前付き索引に含まれないもの）。
+                  //
+                  // 以前は `t.indices[c]` が在るものだけを並べていた。索引の実体は
+                  // 使われた時点で作られるので、宣言しただけの主キーはここに出ない。
+                  // その結果、同じ表について columns は column_key='PRI' と言い、
+                  // table_constraints も PRIMARY KEY と言うのに、statistics だけが
+                  // 「索引は 1 つも無い」と答えていた（起動時の見本 3 表がまさにその状態）。
+                  // 宣言があれば並べ、実体がまだ無いときは CARDINALITY を NULL にする
+                  // （MySQL も未収集の統計は NULL を返す）
                   const covered = new Set();
                   Object.keys(named).filter(k => named[k].table === tn)
                       .forEach(k => (named[k].cols || []).forEach(c => covered.add(c)));
                   const implicit = [...(t.primaryKey ? [t.primaryKey] : []), ...(t.uniqueCols || [])];
-                  [...new Set(implicit)].filter(c => !covered.has(c) && t.indices[c]).forEach(c => rows.push({
+                  [...new Set(implicit)].filter(c => !covered.has(c)).forEach(c => rows.push({
                       TABLE_CATALOG: 'lumina', TABLE_SCHEMA: SCHEMA, TABLE_NAME: tn,
                       NON_UNIQUE: 0, INDEX_NAME: t.primaryKey === c ? 'PRIMARY' : `uq_${tn}_${c}`,
                       SEQ_IN_INDEX: 1, COLUMN_NAME: c, EXPRESSION: null,
-                      COLLATION: 'A', INDEX_TYPE: 'HASH', CARDINALITY: t.indices[c].size
+                      COLLATION: 'A', INDEX_TYPE: 'HASH',
+                      CARDINALITY: t.indices[c] ? t.indices[c].size : null
                   }));
               });
               return rows;
@@ -2223,7 +2378,7 @@
                 if (!t) throw this._tableNotFound(table);
                 // 索引キーを解析する。並び順（ASC/DESC/NULLS）はハッシュ索引には影響しないため
                 // メタデータとして記録するだけ。式キーは対応する列が無いのでハッシュを張らない
-                const keys = this.splitSelectClause(m[5]).map(raw => {
+                const keys = this._splitSelectClause(m[5]).map(raw => {
                     const item = raw.trim();
                     if (item === '') throw new Error("Syntax Error in CREATE INDEX: empty index key.");
                     const km = item.match(/^([a-zA-Z0-9_]+)(?:\s+(asc|desc))?(?:\s+nulls\s+(first|last))?$/i);
@@ -2236,7 +2391,7 @@
                     // 列単位ハッシュでは加速できないので式テキストの記録に留める
                     const dm = item.match(/^([\s\S]+?)(?:\s+(asc|desc))?(?:\s+nulls\s+(first|last))?$/i);
                     const exprText = dm[1].trim();
-                    const ef = this.compileCondition(exprText, strMap);
+                    const ef = this._compileCondition(exprText, strMap);
                     if (t.rowCount > 0) ef({ [table]: 0 }, this.tables, { [table]: table });
                     return { expr: this._restoreStrings(exprText, strMap), dir: (dm[2] || 'ASC').toUpperCase(), nulls: dm[3] ? dm[3].toUpperCase() : null };
                 });
@@ -2281,7 +2436,7 @@
                 if (partialWhere) {
                     // 構文だけでなく列名も検証する（未知の列は行評価まで気づけないため、
                     // 実データが 1 行でもあればそこで評価して確かめる）
-                    const pf = this.compileCondition(partialWhere, strMap);
+                    const pf = this._compileCondition(partialWhere, strMap);
                     if (t.rowCount > 0) pf({ [table]: 0 }, this.tables, { [table]: table });
                 }
                 cols.forEach(c => t.createIndex(c));
@@ -2314,7 +2469,7 @@
              if (!m[1] && this.functions[name]) throw new Error(`Function '${name}' already exists. Use CREATE OR REPLACE FUNCTION.`);
              // 組み込み関数の上書きは禁止（式コンパイラの写像と衝突するため）
              if (this._isBuiltinFunctionName(name)) throw new Error(`'${name.toUpperCase()}' is a built-in function and cannot be redefined.`);
-             const params = (m[3] || '').trim() === '' ? [] : this.splitSelectClause(m[3]).map(p => {
+             const params = (m[3] || '').trim() === '' ? [] : this._splitSelectClause(m[3]).map(p => {
                  const pm = p.trim().match(/^([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+[a-zA-Z][a-zA-Z0-9_]*(?:\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?)?$/);
                  if (!pm) throw new Error(`Invalid parameter declaration '${p.trim()}' in CREATE FUNCTION.`);
                  return pm[1].toLowerCase();
@@ -2326,7 +2481,7 @@
              this.functions[name] = { params, body, returns: m[4] ? m[4].toUpperCase() : 'TEXT' };
              // 定義時に式としてコンパイルできるか検証する（引数はダミーの 0 で置換）
              try {
-                 this.compileCondition(params.reduce((b, p) => b.replace(new RegExp('\\b' + p + '\\b', 'gi'), '0'), body), []);
+                 this._compileCondition(params.reduce((b, p) => b.replace(new RegExp('\\b' + p + '\\b', 'gi'), '0'), body), []);
              } catch (e) {
                  delete this.functions[name];
                  throw new Error(`Invalid function body: ${e.message}`);
@@ -2401,6 +2556,22 @@
                 }
                 if (!/^select\b/i.test(body)) throw new Error("VIEW definition must be a SELECT statement.");
                 if (new RegExp(`\\b(from|join)\\s+${name}\\b`, 'i').test(body)) throw new Error("View cannot reference itself.");
+                // 自分自身だけでなく、**回り回って自分へ戻る**参照も止める。
+                // 直接の自己参照しか見ていなかったので `a -> b -> a` は作れてしまい、
+                // 引いたときになって `Table 'a' not found. Did you mean 'a'?` という
+                // 意味の通らないエラーになっていた（作った側には理由が判らない）
+                {
+                    const refsOf = (sqlText) => [...String(sqlText).matchAll(/\b(?:from|join)\s+([a-zA-Z0-9_]+)/gi)].map(x => x[1].toLowerCase());
+                    const seen = new Set([name]);
+                    const stack = refsOf(body);
+                    while (stack.length) {
+                        const n = stack.pop();
+                        if (n === name) throw new Error(`View '${name}' would reference itself through '${[...seen].filter(x => x !== name).join(' -> ') || n}': views cannot form a cycle.`);
+                        if (seen.has(n) || !this.views[n]) continue;
+                        seen.add(n);
+                        stack.push(...refsOf(this.views[n]));
+                    }
+                }
                 if (colList) body = this._applyViewColumnList(body, colList, strMap);
                 const replaced = orReplace && this.views[name];
                 this._logViewState(name);
@@ -2422,7 +2593,7 @@
                 const name = m[2].toLowerCase();
                 if (this.procedures[name] && !orReplace) throw new Error(`Procedure '${name}' already exists.`);
                 const replaced = orReplace && !!this.procedures[name];
-                const params = (m[3] || '').trim() === '' ? [] : this.splitSelectClause(m[3]).map(p => {
+                const params = (m[3] || '').trim() === '' ? [] : this._splitSelectClause(m[3]).map(p => {
                     // IN/OUT/INOUT の修飾と型は受理して名前だけ使う（値渡しのみ対応）
                     const pm = p.trim().match(/^(?:(?:in|out|inout)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+[a-zA-Z][a-zA-Z0-9_]*(?:\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?)?$/i);
                     if (!pm) throw new Error(`Invalid parameter declaration '${p.trim()}' in CREATE PROCEDURE.`);
@@ -2518,7 +2689,7 @@
              if (!m) throw new Error("Syntax Error in CREATE TYPE. Use CREATE TYPE name AS ENUM ('a', 'b', ...).");
              const name = m[1].toLowerCase();
              if (this.domains[name]) throw new Error(`Domain or type '${name}' already exists.`);
-             const rawValues = this.splitSelectClause(m[2]).map(v => v.trim()).filter(v => v !== '');
+             const rawValues = this._splitSelectClause(m[2]).map(v => v.trim()).filter(v => v !== '');
              if (rawValues.length === 0) throw new Error("CREATE TYPE ... AS ENUM requires at least one value.");
              const values = rawValues.map(t => {
                  const sm2 = t.match(/^__STR_(\d+)__$/);
@@ -2654,6 +2825,7 @@
                 const isTempFlag = !!likeM[1];
                 const ifNotExists = !!likeM[2];
                 const tableName = likeM[3].toLowerCase();
+                if (likeM[3] !== tableName) this.tableLabels[tableName] = String(likeM[3]);
                 const srcName = likeM[4].toLowerCase();
                 if (this.tables[tableName] || this.views[tableName]) {
                     if (ifNotExists) {
@@ -2689,6 +2861,7 @@
                 const isTempFlag = !!ctasM[1];
                 const ifNotExists = !!ctasM[2];
                 const tableName = ctasM[3].toLowerCase();
+                if (ctasM[3] !== tableName) this.tableLabels[tableName] = String(ctasM[3]);
                 if (this.tables[tableName] || this.views[tableName]) {
                     if (ifNotExists) {
                         return { data: [{ Result: "Success", Message: `Table '${tableName}' already exists. Skipped.` }], affectedRows: 0 };
@@ -2763,6 +2936,7 @@
                 const isTempFlag = !!m[1];
                 const ifNotExists = !!m[2];
                 const tableName = m[3].toLowerCase();
+                if (m[3] !== tableName) this.tableLabels[tableName] = String(m[3]);
                 if (this.tables[tableName] || this.views[tableName]) {
                     if (ifNotExists) {
                         return { data: [{ Result: "Success", Message: `Table '${tableName}' already exists. Skipped.` }], affectedRows: 0 };
@@ -2773,7 +2947,7 @@
                 this._logCreateTable(tableName);
 
                 // 列定義は括弧を考慮して分割する（CHECK(x IN (1,2)) 等の内部カンマを保護）
-                const defs = this.splitSelectClause(colsText);
+                const defs = this._splitSelectClause(colsText);
                 const colDefs = [];
                 const foreignKeys = [];
                 const tableLevelPks = [];
@@ -2894,7 +3068,9 @@
                         if (collM) {
                             colCollation = collM[1].toUpperCase();
                             if (!this._COLLATIONS.has(colCollation)) {
-                                throw new Error(`Unknown collation '${collM[1]}'. Use NOCASE / BINARY / NOACCENT / NUMERIC.`);
+                                throw new Error(`Unknown collation '${collM[1]}'. `
+                                    + `Use NOCASE / BINARY / NOACCENT / NUMERIC / KANA. `
+                                    + `Locale-aware ordering (ICU) is not available; sort by a reading column instead.`);
                             }
                             def = def.slice(0, collM.index) + ' ' + def.slice(collM.index + collM[0].length);
                         }
@@ -2920,6 +3096,8 @@
                         }
                         let parts = def.trim().split(/\s+/);
                         const colName0 = parts[0].toLowerCase();
+                        // 書かれた綴り（結果の見出し・DESCRIBE・DDL の再構成に使う）
+                        const colLabel0 = String(parts[0]);
                         let declType = parts.length > 1 && parts[1] ? parts[1].toUpperCase() : 'ANY';
                         // ユーザー定義ドメイン / 列挙型は基底型へ展開し、付随する制約を列へ移す
                         const dom = this.domains ? this.domains[declType.toLowerCase()] : null;
@@ -2936,7 +3114,7 @@
                                 defaultVal = this._parseDefaultLiteral(this._maskStrings(dom.defaultText, sm3), sm3);
                             }
                         }
-                        colDefs.push({ name: colName0, type: declType, isPK, isUnique, notNull, autoInc, defaultVal, hasDefault: dm !== null || (dom && dom.defaultText !== null), generatedExpr, onUpdateNow, colRef, collation: colCollation });
+                        colDefs.push({ name: colName0, label: colLabel0, type: declType, isPK, isUnique, notNull, autoInc, defaultVal, hasDefault: dm !== null || (dom && dom.defaultText !== null), generatedExpr, onUpdateNow, colRef, collation: colCollation });
                     }
                 });
 
@@ -3027,7 +3205,7 @@
                 }
 
                 const t = new Table();
-                colDefs.forEach(cd => t.addColumn(cd.name, cd.type));
+                colDefs.forEach(cd => t.addColumn(cd.label || cd.name, cd.type));
                 // 桁指定・長さ指定を覚えておく。従来は「内部表現に影響しない」として
                 // 捨てていたため、DECIMAL(10,2) や VARCHAR(3) が単なる飾りで、
                 // 123.4567 や 8 文字がそのまま入っていた（CAST では正しく丸め・切り詰めるので
@@ -3081,7 +3259,7 @@
                  if (this.tables[table].cols[newCol]) throw new Error(`Column '${newCol}' already exists.`);
 
                  this._logFullTable(table);
-                 this.tables[table].renameColumn(oldCol, newCol);
+                 this.tables[table].renameColumn(oldCol, m[3]);   // 新しい名前は書かれた綴りで渡す
                  this._syncIndexNamesOnColumnChange(table, oldCol, newCol);
                  resultSet = [{ Result: "Success", Message: `Column '${oldCol}' renamed to '${newCol}'.` }];
                  return { data: resultSet, affectedRows: 0 };
@@ -3256,8 +3434,16 @@
                  if (!this.tables[refTable]) throw new Error(`Table '${refTable}' not found.`);
                  const refTbl = this.tables[refTable];
                  refCols.forEach(c => { if (!refTbl.cols[c]) throw new Error(`Column '${c}' not found in table '${refTable}'.`); });
-                 if ((t.foreignKeys || []).some(fk => this._fkCols(fk).join(',') === cols.join(','))) {
-                     throw new Error(`FOREIGN KEY on '${cols.join(', ')}' already exists.`);
+                 {
+                     // 同じ列に既に外部キーがある場合。以前は「already exists」とだけ
+                     // 返していたので、**その制約の名前**（自動で付く `fk_<表>_<列>`）も
+                     // 消し方も判らず、名前を付け直す道が塞がって見えていた
+                     const dup = (t.foreignKeys || []).find(fk => this._fkCols(fk).join(',') === cols.join(','));
+                     if (dup) {
+                         const dupName = dup.name || `fk_${table}_${this._fkCols(dup).join('_')}`;
+                         throw new Error(`FOREIGN KEY on '${cols.join(', ')}' already exists as '${dupName}'.`
+                             + ` Drop it first: ALTER TABLE ${table} DROP CONSTRAINT ${dupName}`);
+                     }
                  }
                  // 既存データ検証: NULL を含まないタプルが参照先に存在すること
                  for (let i = 0; i < t.rowCount; i++) {
@@ -3286,7 +3472,7 @@
                  const expr = this._restoreStrings(m[3].trim(), strMap);
                  // 既存データ検証: 全行が CHECK を満たすこと
                  const sm = [];
-                 const fn = this.compileCondition(this._maskStrings(expr, sm), sm);
+                 const fn = this._compileCondition(this._maskStrings(expr, sm), sm);
                  const aliases = { [table]: table };
                  for (let i = 0; i < t.rowCount; i++) {
                      let ok; try { ok = fn({ [table]: i }, this.tables, aliases); } catch (e) { ok = false; }
@@ -3326,6 +3512,17 @@
                      this._dropNamedConstraint(t, name, entry);
                      const label = { pk: 'PRIMARY KEY', unique: 'UNIQUE', fk: 'FOREIGN KEY' }[entry.kind] || entry.kind.toUpperCase();
                      return { data: [{ Result: "Success", Message: `${label} constraint '${name}' dropped.` }], affectedRows: 0 };
+                 }
+                 // カタログ（information_schema.table_constraints / SHOW）は、名前を
+                 // 付けずに作った外部キーへ `fk_<表>_<列>` という名前を出している。
+                 // その名前で DROP できないと、画面に出ている名前が使えないことになる
+                 // ので、自動生成名でも外せるようにする
+                 const autoFk = (t.foreignKeys || []).find(
+                     f => !f.name && `fk_${table}_${this._fkCols(f).join('_')}` === name);
+                 if (autoFk) {
+                     this._logTableMeta(table);
+                     t.foreignKeys = t.foreignKeys.filter(f => f !== autoFk);
+                     return { data: [{ Result: "Success", Message: `FOREIGN KEY constraint '${name}' dropped.` }], affectedRows: 0 };
                  }
                  throw new Error(`Constraint '${name}' not found on '${table}'.`);
              }
@@ -3496,7 +3693,7 @@
                  // USING <expr>: 旧行の値で式を評価してから新しい型で格納する（PostgreSQL 互換）
                  let transform = null;
                  if (m[4]) {
-                     const uf = this.compileCondition(m[4].trim(), strMap);
+                     const uf = this._compileCondition(m[4].trim(), strMap);
                      transform = new Array(t.rowCount);
                      for (let i = 0; i < t.rowCount; i++) {
                          transform[i] = uf({ [table]: i }, this.tables, { [table]: table });
@@ -3566,6 +3763,7 @@
                  const parts = def.trim().split(/\s+/);
                  if (parts.length > 2 || !parts[0]) throw new Error("Syntax Error in ALTER TABLE ADD COLUMN. Use ADD COLUMN name [type] [DEFAULT value] [NOT NULL] [FIRST | AFTER col].");
                  const colName = parts[0].toLowerCase();
+                 const colLabel = String(parts[0]);   // 書かれたとおりの綴り（見出し用）
                  if (this.tables[table].cols[colName]) {
                      if (ifNotExistsCol) return { data: [{ Result: "Success", Message: `Column '${colName}' already exists. Skipped.` }], affectedRows: 0 };
                      throw new Error(`Column '${colName}' already exists.`);
@@ -3580,7 +3778,7 @@
                  }
 
                  this._logFullTable(table); // 列構成が変わるため全体スナップショット
-                 t.addColumn(colName, type);
+                 t.addColumn(colLabel || colName, type);
                  if (hasDefault && defaultVal !== null && defaultVal !== undefined) {
                      // DEFAULT CURRENT_TIMESTAMP は追加時点の時刻で既存行を埋める
                      const fillVal = this._resolveDefaultValue(defaultVal);
@@ -3609,7 +3807,7 @@
                  // 生成列: 式を記録し、既存行の値もその場で埋める
                  if (genExpr) {
                      const sm2 = [];
-                     const gf = this.compileCondition(this._maskStrings(genExpr, sm2), sm2);
+                     const gf = this._compileCondition(this._maskStrings(genExpr, sm2), sm2);
                      const aliases2 = { [table]: table };
                      try {
                          for (let i = 0; i < t.rowCount; i++) t.setValue(colName, i, gf({ [table]: i }, this.tables, aliases2));
@@ -3864,6 +4062,15 @@
                     }
                     this._logDropTable(table);
                     delete this.tables[table];
+                    this._forgetComments(table);
+                    // 実体は tables に置いてあるので DROP TABLE でも消えるが、
+                    // 登録（matViews）が残って「表は無いのに already exists」になっていた。
+                    // REFRESH すると消したはずのものが復活もした
+                    if (this.matViews && this.matViews[table]) delete this.matViews[table];
+                    // この表を使っているビューは、消した瞬間には何も言わずに壊れる。
+                    // 次に引いたとき `Table 't' not found. Did you mean 'vw'?` という
+                    // 無関係な案内が出るだけなので、消した時点で名指ししておく
+                    this._warnBrokenViews(table);
                     resultSet = [{Result:"Success", Message:`Table '${table}' dropped.`}];
                 } else {
                     // 原子性: IF EXISTS でなければ全テーブルの存在を先に検証してから削除する
@@ -3874,6 +4081,8 @@
                         if (!this.tables[n]) return;
                         this._logDropTable(n);
                         delete this.tables[n];
+                        this._forgetComments(n);
+                        if (this.matViews && this.matViews[n]) delete this.matViews[n];
                         dropped.push(n);
                     });
                     const skipNote = missing.length > 0 ? ` (${missing.length} skipped)` : '';

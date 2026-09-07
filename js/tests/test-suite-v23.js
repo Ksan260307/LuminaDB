@@ -592,7 +592,7 @@
         const bku = currentResultData;
         currentResultData = [{ note: 'hello world' }];
         renderDisplay(true);
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const open = !document.getElementById('cellModal').classList.contains('hidden');
         const col = document.getElementById('cellModalCol').textContent;
         const typ = document.getElementById('cellModalType').textContent;
@@ -606,7 +606,7 @@
         const bku = currentResultData;
         currentResultData = [{ j: '{"a":1,"b":[2,3]}' }];
         renderDisplay(true);
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const btn = document.getElementById('cellModalPretty');
         const visible = !btn.classList.contains('hidden');
         btn.click();
@@ -619,7 +619,7 @@
         const bku = currentResultData;
         currentResultData = [{ s: 'not json' }];
         renderDisplay(true);
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const hidden = document.getElementById('cellModalPretty').classList.contains('hidden');
         document.querySelector('#cellModal .closeModalBtn').click();
         currentResultData = bku; renderDisplay(true);
@@ -629,7 +629,7 @@
         const bku = currentResultData;
         currentResultData = [{ n: null }];
         renderDisplay(true);
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const v = document.getElementById('cellModalValue').textContent;
         const t = document.getElementById('cellModalType').textContent;
         document.querySelector('#cellModal .closeModalBtn').click();
@@ -640,7 +640,7 @@
         const bku = currentResultData, bkf = resultFilter;
         currentResultData = [{ a: 'aa' }, { a: 'bb' }, { a: 'cc' }];
         els.resFilter.value = 'cc'; els.resFilter.dispatchEvent(new Event('input'));
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const v = document.getElementById('cellModalValue').textContent;
         document.querySelector('#cellModal .closeModalBtn').click();
         els.resFilter.value = ''; els.resFilter.dispatchEvent(new Event('input'));
@@ -652,7 +652,7 @@
         const bku = currentResultData;
         currentResultData = [{ p: '<img src=x onerror=window.__v23x=1>' }];
         renderDisplay(true);
-        const td = els.resArea.querySelector('#resultsTbody td');
+        const td = els.resArea.querySelector('#resultsTbody td[data-r]');
         const ok = td && td.children.length === 0 && td.dataset.r === '0' && td.dataset.c === '0' && window.__v23x === undefined;
         currentResultData = bku; renderDisplay(true);
         return !!ok;
@@ -728,7 +728,8 @@
         db.executeQuery("CREATE FUNCTION v23_tfn(x INTEGER) RETURNS INTEGER AS RETURN x + 1");
         renderTree();
         const txt = document.getElementById('tableTree').textContent;
-        const ok = ['Indexes', 'v23_tix', 'Sequences', 'v23_tseq', 'Procedures', 'v23_tproc', 'Functions', 'v23_tfn'].every(s => txt.includes(s));
+        // v1.52: 節の見出しは読み手の言葉。名前（利用者のデータ）はそのまま
+        const ok = ['索引', 'v23_tix', 'シーケンス', 'v23_tseq', '手続き', 'v23_tproc', '関数', 'v23_tfn'].every(s => txt.includes(s));
         db.executeQuery("DROP FUNCTION v23_tfn");
         db.executeQuery("DROP PROCEDURE v23_tproc");
         db.executeQuery("DROP SEQUENCE v23_tseq");
@@ -750,7 +751,7 @@
       // ============================================================
       fn('V23Tx idle state', () => {
         renderTxnState();
-        return document.getElementById('txnLabel').textContent === 'AUTOCOMMIT'
+        return /AUTOCOMMIT/.test(document.getElementById('txnLabel').textContent)
             && document.getElementById('txnBeginBtn').disabled === false
             && document.getElementById('txnCommitBtn').disabled === true
             && document.getElementById('txnRollbackBtn').disabled === true;
@@ -758,7 +759,7 @@
       fn('V23Tx begin flips state and buttons', () => {
         document.getElementById('txnBeginBtn').click();
         const ok = db.inTransaction === true
-            && document.getElementById('txnLabel').textContent.includes('IN TRANSACTION')
+            && /トランザクション中/.test(document.getElementById('txnLabel').textContent)
             && document.getElementById('txnBeginBtn').disabled === true
             && document.getElementById('txnCommitBtn').disabled === false;
         document.getElementById('txnRollbackBtn').click();
@@ -769,7 +770,7 @@
         db.executeQuery("CREATE TABLE v23_txt (id INTEGER)");
         db.executeQuery("INSERT INTO v23_txt (id) VALUES (1)");
         renderTxnState();
-        const ok = /IN TRANSACTION \(\d+ /.test(document.getElementById('txnLabel').textContent);
+        const ok = /トランザクション中 · \d+ 件/.test(document.getElementById('txnLabel').textContent);
         document.getElementById('txnRollbackBtn').click();
         return ok;
       });
@@ -779,7 +780,7 @@
         document.getElementById('txnRollbackBtn').click();
         return db.tables.v23_txr === undefined
             && db.inTransaction === false
-            && document.getElementById('txnLabel').textContent === 'AUTOCOMMIT';
+            && /AUTOCOMMIT/.test(document.getElementById('txnLabel').textContent);
       });
       fn('V23Tx commit keeps work', () => {
         document.getElementById('txnBeginBtn').click();
@@ -792,10 +793,10 @@
       fn('V23Tx state follows SQL-driven transactions', () => {
         db.executeQuery("BEGIN");
         renderTxnState();
-        const inTx = document.getElementById('txnLabel').textContent.includes('IN TRANSACTION');
+        const inTx = /トランザクション中/.test(document.getElementById('txnLabel').textContent);
         db.executeQuery("ROLLBACK");
         renderTxnState();
-        return inTx && document.getElementById('txnLabel').textContent === 'AUTOCOMMIT';
+        return inTx && /AUTOCOMMIT/.test(document.getElementById('txnLabel').textContent);
       });
 
       // ============================================================

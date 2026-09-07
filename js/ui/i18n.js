@@ -180,7 +180,21 @@
             'renderHelpCommands',    // コマンドリファレンス
             'renderConsole',         // 実行ログ
             'refreshStorageInfo',    // データ画面の保存状態
-            'renderEditorTabs'       // エディタタブ
+            'renderEditorTabs',      // エディタタブ
+            'renderSavedList',       // 保存済みクエリ（実行 / 削除の説明）
+            'renderThemeToggle',     // 表示テーマのボタン（記号と説明）
+            'refreshReadOnlyBadge',  // 読み取り専用の帯（data-i18n-skip の中なので自動では届かない）
+            'renderTxnState',        // トランザクションの帯（同上）
+            'refreshStorageQuota',   // 保存領域の使用量（同上）
+            // グラフと辞書は「いま出ているときだけ」描き直す関数を呼ぶ。
+            // 素の描画関数を呼ぶと、表を見ているときに結果領域が
+            // グラフ用の案内文で潰れる／辞書が閉じたまま全表を数え直す
+            'redrawResultChart',     // 結果のグラフ（軸の見出し・種類のラベル）
+            'redrawDictionary',      // データ辞書（列見出しと脚注）
+            // 表の作成・編集画面。列ごとの読み札（「列 id の位置。…」）は
+            // 描いたときの言語で焼き付くので、切り替えたら描き直す
+            'renderSchemaEditor',
+            'luminaRerenderResultNote'   // 結果の脚注（「5 / 5 件を表示」）
         ].forEach(fn => {
             try { if (typeof window[fn] === 'function') window[fn](); } catch (e) { /* 描画前なら何もしない */ }
         });
@@ -189,6 +203,15 @@
     function setLang(lang) {
         if (!LUMINA_LANGS.includes(lang)) return getLang();
         try { localStorage.setItem(LUMINA_LANG_KEY, lang); } catch (e) { /* 保存できなくても切り替えは効く */ }
+        // 英語は辞書を取り寄せてから当てる。日本語は原文なので何も要らない。
+        //
+        // **既に読み込んであるときは同期で当てる**こと。Promise を挟むと
+        // applyLang がマイクロタスクへ回り、`luminaSetLang('en')` の直後に
+        // 画面を読む呼び出し側（テストがまさにそう）が切り替え前の状態を見る
+        if (lang === 'en' && Object.keys(LUMINA_I18N_EN).length === 0) {
+            loadEnglishDict().then(() => applyLang(lang));
+            return lang;
+        }
         applyLang(lang);
         return getLang();
     }
@@ -219,6 +242,35 @@
         });
     }
 
+    // ------------------------------------------------------------------
+    // 英語の辞書は、英語を選んだときにだけ取り寄せる。
+    //
+    // js/ui/i18n-en.js は 88KB ある。既定は日本語なので、日本語で使う人は
+    // **一度も引かない 88KB** を毎回読んでいた（起動時の JS 2.0MB のうちの一部）。
+    // テストスイートで同じ手（js/tests/manifest.js の遅延読み込み）が既に
+    // 使えているので、それに揃える。
+    //
+    // 読み込みは 1 回きり（同じ Promise を返す）。取り寄せに失敗しても
+    // 日本語のままで動き続ける — 訳が無いのは不便だが、止まるよりよい
+    // ------------------------------------------------------------------
+    const LUMINA_EN_DICT_SRC = 'js/ui/i18n-en.js';
+    let __enDictPromise = null;
+    function loadEnglishDict() {
+        // 既に読み込み済み（テストや ?autotest=1 で静的に読んだ場合を含む）
+        if (Object.keys(LUMINA_I18N_EN).length > 0) return Promise.resolve(true);
+        if (__enDictPromise) return __enDictPromise;
+        __enDictPromise = new Promise((resolve) => {
+            const el = document.createElement('script');
+            // ?v= は tools/stamp-assets.mjs が振る。ここは素の名前で置き、
+            // 実際の URL は下の window.LUMINA_EN_DICT_URL（HTML 側が入れる）を優先する
+            el.src = (typeof window !== 'undefined' && window.LUMINA_EN_DICT_URL) || LUMINA_EN_DICT_SRC;
+            el.onload = () => { i18nNormalizeDict(); resolve(true); };
+            el.onerror = () => resolve(false);
+            document.head.appendChild(el);
+        });
+        return __enDictPromise;
+    }
+
     function initI18n() {
         i18nNormalizeDict();
         const box = document.getElementById('langToggle');
@@ -227,7 +279,12 @@
                 b.addEventListener('click', () => setLang(b.dataset.lang));
             });
         }
-        applyLang(luminaLang);
+        // 開いた時点で英語が選ばれていれば、辞書を取り寄せてから当てる
+        if (luminaLang === 'en' && Object.keys(LUMINA_I18N_EN).length === 0) {
+            loadEnglishDict().then(() => applyLang('en'));
+        } else {
+            applyLang(luminaLang);
+        }
     }
 
     window.luminaSetLang = setLang;
@@ -237,3 +294,4 @@
     window.luminaI18nDict = LUMINA_I18N_EN;
     window.luminaI18nKey = i18nKey;
     window.i18nT = i18nT;
+    window.luminaLoadEnglishDict = loadEnglishDict;

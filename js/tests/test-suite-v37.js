@@ -438,7 +438,7 @@
           "SELECT COUNT(*) FROM (SELECT COUNT(*) AS n FROM v37_t WHERE id < 0) z", 1);
       val('V37I an empty selection groups to nothing',
           "SELECT COUNT(*) FROM (SELECT g4, COUNT(*) FROM v37_t WHERE id < 0 GROUP BY g4) z", 0);
-      val('V37I the empty-set SUM follows the engine rule', "SELECT SUM(a) FROM v37_t WHERE id < 0", 0);
+      t('V37I the empty-set SUM is NULL', () => expect(one("SELECT SUM(a) FROM v37_t WHERE id < 0"), null));
       t('V37I the empty-set MIN is NULL', () => expect(one("SELECT MIN(a) FROM v37_t WHERE id < 0"), null));
 
       // ============================================================

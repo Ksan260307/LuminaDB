@@ -11,6 +11,86 @@
     // ============================================================================
     Object.assign(LUMINA_I18N_EN, {
 
+
+        // ---- 保存まわりのエラー（js/storage/idb.js / js/api/api.js）----
+        // ここが訳されていなかったので、英語表示でも保存の失敗だけ日本語で出ていた
+        '暗号化されたスナップショットの復号には Web Crypto API（セキュアコンテキスト）が必要です。':
+            'Decrypting the saved snapshot needs the Web Crypto API (a secure context: https:// or localhost).',
+        "保存データの復号に失敗しました（データ破損または鍵の不一致）。'Clear DB' で初期化できます。":
+            "Could not decrypt the saved data (it is damaged, or the key does not match). Use 'Clear DB' to start over.",
+        '保存を中止しました: 別のタブ/ウィンドウがデータベースを更新しています。ページを再読み込みして最新の状態を取得してください。':
+            'Save cancelled: another tab or window has updated the database. Reload the page to pick up the latest state.',
+        'ブラウザのストレージ上限に達したため保存できません。不要な表を削除するか、SQL として書き出してください。':
+            "Cannot save: this browser's storage limit is full. Drop tables you no longer need, or export to SQL.",
+        'バックアップの解析に失敗しました（JSON として読めません）。':
+            'Could not parse the backup (it is not readable as JSON).',
+        'LuminaDB のバックアップファイルではありません。':
+            'This is not a LuminaDB backup file.',
+        'Worker を起動できませんでした（{0}）。file:// では Worker を使えないので、ローカルサーバー経由で開いてください。':
+            'Could not start the worker ({0}). Workers do not run under file:// — open the page through a local server.',
+        'このブラウザでは保存データを暗号化しています（AES-GCM）。':
+            'Saved data is encrypted in this browser (AES-GCM).',
+        '暗号化せずに保存しています。https:// か localhost で開くと暗号化されます。':
+            'Saving without encryption. Open the page over https:// or localhost to turn encryption on.',
+        '暗号化': 'Encryption',
+        'このブラウザの保存データ・履歴・保存済みクエリ・パラメータをすべて削除し、初期状態へ戻しました。':
+            "Deleted this browser's saved data, history, saved queries, and parameters, and reset to the initial state.",
+
+
+        // ---- 自動でワーカーへ回す / 表示行数の上限 ----
+        '前回 {0} ms かかったので、画面を止めないようワーカーで実行します（中止できます）。':
+            'This took {0} ms last time, so it is running on the worker to keep the page responsive (you can stop it).',
+        '次に同じクエリを実行するときは、自動でワーカーへ回します（Run ⧉ / Ctrl+Alt+Enter でいつでも手動実行できます）。':
+            'The next run of this query goes to the worker automatically (Run ⧉ / Ctrl+Alt+Enter runs it there on demand).',
+
+
+        // ---- エンジンのエラーへの補足（原文は英語のまま。読み方だけ添える）----
+        '表の名前が違うか、まだ作られていません。左のツリーに一覧があります（SHOW TABLES でも出ます）。':
+            'The table name is wrong, or it has not been created yet. The tree on the left lists them (so does SHOW TABLES).',
+        '列名が違うか、その表には無い列です。表名をクリックすると列の一覧が出ます。':
+            'The column name is wrong, or that table does not have it. Click a table name to see its columns.',
+        '関数名が違います。Help（コマンドリファレンス）で似た名前を探せます。':
+            'No function by that name. Search the command reference (Help) for something close.',
+        'ウィンドウ関数は OVER (...) が要ります。例: ROW_NUMBER() OVER (ORDER BY id)':
+            'A window function needs an OVER (...) clause, e.g. ROW_NUMBER() OVER (ORDER BY id).',
+        '式の形が崩れています。括弧の閉じ忘れ・引用符の閉じ忘れ・演算子の右側が空、のどれかが多いです（エディタが括弧の対応を色で示します）。':
+            'The expression does not parse. Usually an unclosed bracket, an unclosed quote, or an operator with nothing on its right (the editor colours matching brackets).',
+        'その位置の綴りと区切りを見てください。赤い波線がある場合はそこが原因です。':
+            'Check the spelling and the separators at that point. If there is a red underline, that is where it is.',
+        '列の型と入れようとした値が合いません。CAST(値 AS 型) で揃えられます。':
+            'The value does not match the column type. CAST(value AS type) lines them up.',
+        '参照先に無い値を入れようとしています。先に参照先の行を作るか、参照先の値に合わせてください。':
+            'The referenced row does not exist. Create it first, or use a value that is already there.',
+        '既にある値と重なっています。値を変えるか、INSERT の代わりに UPSERT（ON CONFLICT）を使ってください。':
+            'That value is already taken. Change it, or use an upsert (ON CONFLICT) instead of an insert.',
+        'その列は空にできません。値を入れるか、既定値を決めてください。':
+            'That column cannot be empty. Give it a value, or give the column a default.',
+        '読み取り専用にしているので、書き込みは通りません。':
+            'The database is in read-only mode, so writes are refused.',
+        '相関サブクエリの中でエラーが起きています。内側だけを取り出して、単独で実行してみてください。':
+            'The error came from inside a correlated subquery. Pull the inner query out and run it on its own.',
+
+
+        // ---- 保存領域・読み取り専用（v1.46 で足した画面）----
+        '読み取り専用': 'Read-only',
+        'SET read_only = OFF で解除できます': 'SET read_only = OFF turns it back off',
+        '保存領域の保持を申請する': 'Ask to keep this storage',
+        'ブラウザに「この保存領域を消さない」よう申請します': 'Asks the browser not to evict this storage',
+        'このブラウザは使用量を教えてくれません。': 'This browser does not report storage usage.',
+        '保存領域: {0} / {1} を使用（{2}%）。{3}': 'Storage: {0} of {1} used ({2}%). {3}',
+        'この領域は保持されます。': 'This storage is kept.',
+        '空き容量が減ると、ブラウザに消される場合があります。': 'The browser may evict it when space runs low.',
+        'この保存領域は保持されるようになりました。': 'This storage will be kept from now on.',
+        'ブラウザが保持を認めませんでした。大事なデータはファイルにも保存してください。':
+            'The browser declined. Save anything important to a file as well.',
+        '保持を申請できませんでした: {0}': 'Could not ask to keep the storage: {0}',
+        '{0} 件取得しました{1}。': 'Returned {0} rows{1}.',
+        '（{0} ms）': ' ({0} ms)',
+        '完了しました。': 'Done.',
+        '閉じる': 'Close',
+        '-- 解除するまで書き込みは全部断られる（戻すのは下の 1 行）\nSET read_only = ON':
+            '-- every write is refused until this is turned off (the next example turns it off)\nSET read_only = ON',
+
         // ---- サイドバー / ツールバー ----
         'コマンドリファレンス': 'Command reference',
         '保存・読み込み・書き出し・テストデータ (Ctrl+Shift+D)': 'Save, load, export, and test data (Ctrl+Shift+D)',
@@ -24,7 +104,6 @@
 
         // ---- エディタ周り ----
         'SQLを整形 (Ctrl+Shift+F)': 'Format SQL (Ctrl+Shift+F)',
-        '実行計画を見る (Ctrl+Shift+E) — 実行はしない': 'Show the query plan (Ctrl+Shift+E) — does not run it',
         '新しいタブ (Ctrl+Alt+T)': 'New tab (Ctrl+Alt+T)',
         '＋': '+',
         'ドラッグでエディタの高さを変更（ダブルクリックで既定へ戻す）': 'Drag to resize the editor (double-click to reset)',
@@ -59,7 +138,6 @@
         '一致するコマンドがありません。': 'No matching commands.',
         '履歴を検索': 'Search history',
         '履歴を削除': 'Clear history',
-        'クリックでエディタへ読み込み · Run で即実行': 'Click to load into the editor · Run executes it right away',
         '<span>列名クリックでその列の分布クエリをエディタへ</span> <span id="profileNote"></span>':
             '<span>Click a column name to put its distribution query in the editor</span> <span id="profileNote"></span>',
         '<span>実線＝外部キー（子 → 親）· 表クリックで SELECT をエディタへ</span> <span id="erNote"></span>':
@@ -83,15 +161,16 @@
         'n 枚目のエディタタブへ': 'Jump to the n-th editor tab',
         '<kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Alt + 1 〜 9</kbd>':
             '<kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Alt + 1 – 9</kbd>',
-        '実行計画を見る（実行しない）': 'Show the query plan (without running it)',
         'データ画面（保存 / 読み込み / 入出力）': 'Data screen (save / load / import / export)',
         'このブラウザへ保存': 'Save to this browser',
         'ファイルへ保存（開いていれば上書き）': 'Save to a file (overwrites the open one)',
         'コンソールの開閉': 'Show / hide the console',
         '補完の選択 / 確定': 'Move through / accept a completion',
         'このヘルプ': 'This help',
-        '結果グリッド: セルを<b>クリック</b>で値の詳細、<b>ダブルクリック</b>で直接編集（単一表の SELECT で キー列が結果に含まれる場合のみ）。列見出しのクリックで並び替え。<br> エディタタブ: 名前は SQL から自動で付き、<b>ダブルクリック</b>で任意の名前に変更できる。内容はブラウザに保存される。':
-            'Result grid: <b>click</b> a cell to inspect the value, <b>double-click</b> to edit it in place (single-table SELECTs whose key columns are in the result). Click a column header to sort.<br> Editor tabs: names come from the SQL automatically; <b>double-click</b> to rename. Contents are kept in the browser.',
+        'コマンドパレット（表・操作・保存済み・履歴・例文をまとめて探す）': 'Command palette (search tables, actions, saved queries, history and examples)',
+        'このクエリに名前を付けて残す': 'Save this query under a name',
+        '結果グリッド: セルを<b>クリック</b>で値の詳細、<b>ダブルクリック</b>で直接編集（単一表の SELECT で キー列が結果に含まれる場合のみ）、<b>右クリック</b>でその値による絞り込み。 列見出しのクリックで並び替え、<b>▾</b> で列の要約、右端を<b>ドラッグ</b>で列幅。 見出しにフォーカスがあれば <b>Alt+↓</b> で要約、<b>Shift+←→</b> で列幅（<b>Shift+Home</b> で戻す）。<br> エディタタブ: 名前は SQL から自動で付き、<b>ダブルクリック</b>で任意の名前に変更できる。内容はブラウザに保存される。<br> 保存済みクエリ: 左の一覧で<b>クリック</b>して読み込み、<b>ダブルクリック</b>で名前の変更。':
+            'Result grid: <b>click</b> a cell to inspect the value, <b>double-click</b> to edit it in place (single-table SELECTs whose key columns are in the result), <b>right-click</b> to filter by that value. Click a column header to sort, <b>▾</b> for a column summary, <b>drag</b> its right edge to resize. With a header focused, <b>Alt+↓</b> opens the summary and <b>Shift+←→</b> resizes it (<b>Shift+Home</b> resets).<br> Editor tabs: names come from the SQL automatically; <b>double-click</b> to rename. Contents are kept in the browser.<br> Saved queries: <b>click</b> one in the list on the left to load it, <b>double-click</b> to rename.',
 
         // ---- データ画面: タブ ----
         'このブラウザ': 'This browser',
@@ -146,15 +225,14 @@
             'Exports every table as <code class="bg-gray-100 px-1 rounded">{ table: [row, ...] }</code>. Meant for handing data to another tool or script. If you only need the current result set, use <span class="font-medium">Export JSON</span> in the results toolbar.',
 
         // ---- データ画面: 読み込み ----
+        '{0} 個のセルに制御文字（CHAR(0) など）が入っています。Excel はそこでセルを切ります。':
+            '{0} cell(s) contain a control character (CHAR(0) and friends). Excel truncates the cell there.',
         'ここに <span class="font-medium">.sql</span> / <span class="font-medium">.csv</span> ファイルをドラッグ&amp;ドロップしても読み込めます':
             'You can also drag &amp; drop <span class="font-medium">.sql</span> / <span class="font-medium">.csv</span> files here',
         'SQL ファイル (.sql)': 'SQL file (.sql)',
         'ファイル内の SQL を <code class="bg-gray-100 px-1 rounded">;</code> で区切って上から順に実行します。 書き出した SQL ダンプを戻すときに使います。<span class="font-medium">失敗した文はエラー内容ごと下に表示します</span>。':
             'Splits the file\'s SQL on <code class="bg-gray-100 px-1 rounded">;</code> and runs the statements in order. Use it to restore a SQL dump. <span class="font-medium">Any statement that fails is listed below with its error</span>.',
         'ファイルを選ぶ': 'Choose a file',
-        'CSV ファイル (.csv)': 'CSV file (.csv)',
-        '1 行目をヘッダーとして読み、行を取り込みます。引用符の中のカンマ・改行にも対応します。 取り込み先に <span class="font-medium">「新しい表を作る」</span>を選ぶと、ヘッダーから列を作り型を推定します。':
-            'Reads the first line as a header and imports the rows, handling commas and newlines inside quotes. Choose <span class="font-medium">"Create a new table"</span> as the destination to build the columns from the header and infer their types.',
         '取り込み先': 'Destination',
         'CSV ファイル': 'CSV file',
         '新しい表の名前': 'New table name',
@@ -170,8 +248,6 @@
         '行を追加': 'Add rows',
 
         // ---- 確認・警告 ----
-        'IndexedDB のデータを完全に削除し、初期状態のデータベースにリセットしますか？この操作は取り消せません。':
-            'Delete the IndexedDB data entirely and reset to the initial database? This cannot be undone.',
         'スタイルシート（css/tailwind.css）を読み込めませんでした。表示は簡素になりますが、SQL の実行と保存は問題なく動きます。':
             'The stylesheet (css/tailwind.css) could not be loaded. The look is plainer, but running SQL and saving work exactly as usual.',
 
@@ -195,7 +271,6 @@
         'IndexedDB からデータを読み込みました。': 'Loaded from IndexedDB.',
         '保存されたデータがありません。': 'There is no saved data.',
         '読み込みエラー: {0}': 'Load failed: {0}',
-        'このブラウザの保存データを削除し、初期状態へ戻しました。': 'Deleted the saved data in this browser and returned to the initial state.',
         '保存しました。': 'Saved.',
 
         // ---- ファイル ----
@@ -227,23 +302,14 @@
         '… 他 {0} 件': '… and {0} more',
         '{0} 件の SQL 文が失敗しました（詳細はモーダル内）。': '{0} SQL statements failed (details are in the panel).',
         'SQL の取り込みに失敗しました: {0}': 'SQL import failed: {0}',
-        '{0}行のデータを {1} に追加しました。': 'Added {0} rows to {1}.',
         'データ生成失敗: {0}': 'Could not generate data: {0}',
         '新しい表の名前を英数字とアンダースコアで入力してください（先頭は英字か _）。':
             'Use letters, digits and underscores for the new table name (starting with a letter or _).',
-        '新しい表の名前が不正です。': 'That table name is not valid.',
         '表 \'{0}\' はすでにあります。取り込み先から選ぶか、別の名前にしてください。':
             'Table \'{0}\' already exists. Pick it as the destination, or choose another name.',
         '表 \'{0}\' はすでに存在します。': 'Table \'{0}\' already exists.',
-        '取り込み先の表が選ばれていません。': 'No destination table is selected.',
-        '{0}: 取り込みに失敗しました。': '{0}: the import failed.',
         '取り込みに失敗しました: {0}': 'Import failed: {0}',
-        '{0}: {1} 行を {2} に取り込みました{3}。': '{0}: imported {1} rows into {2}{3}.',
-        '（表を新規作成）': ' (new table created)',
-        '列: {0}': 'Columns: {0}',
         '{0} 行を {1} に取り込みました。': 'Imported {0} rows into {1}.',
-        'CSV ファイルが選ばれていません。': 'No CSV file is selected.',
-        'CSVファイルが選択されていません。': 'No CSV file is selected.',
 
         // ---- クリップボード ----
         'このブラウザではクリップボードを利用できません。': 'The clipboard is not available in this browser.',
@@ -284,8 +350,6 @@
         '{0} / {1} 文を実行しました。': 'Ran {0} of {1} statements.',
         '{0} 件取得 · {1} ms': '{0} rows · {1} ms',
         '{0} 行処理 · {1} ms': '{0} rows affected · {1} ms',
-        'Explain は SELECT / WITH の文にだけ使えます。': 'Explain only works on SELECT / WITH statements.',
-        'IN TRANSACTION ({0} 変更)': 'IN TRANSACTION ({0} changes)',
         '実行時間の上限を外しました。': 'Removed the execution time limit.',
         '実行時間の上限を {0} 秒にしました。': 'Set the execution time limit to {0} seconds.',
 
@@ -321,24 +385,17 @@
         '該当する行はありません。': 'No rows returned.',
         '（全 {0} 件から絞り込み）': ' (filtered from {0})',
         '{0} / {1} 件を表示{2}': 'Showing {0} of {1} rows{2}',
-        '{0} / {1} 件を表示{2} — 下へスクロールすると続きを読み込みます':
-            'Showing {0} of {1} rows{2} — scroll down to load more',
         '{0} / {1} 文を実行しました（返す行はありません）。': 'Ran {0} of {1} statements (no rows returned).',
         // {2} には i18nPlural が組んだ「エラー 1 件」/「1 error」がそのまま入る。
         // 助数詞をテンプレート側に書くと英語で "(1 errors)" になる
-        '{0} / {1} 文が成功（{2}）。タブで結果とエラーを切り替えられます。':
-            '{0} of {1} statements succeeded ({2}). Use the tabs to switch between results and errors.',
 
         // ---- v1.39: 表が 1 つも無いとき ----
         '表がまだありません。': 'No tables yet.',
-        'CREATE TABLE で作るか、CSV / SQL を取り込むと、ここに一覧が出ます。':
-            'Create one with CREATE TABLE, or import CSV / SQL, and it will be listed here.',
         'データを取り込む': 'Import data',
 
         // ---- v1.39: 編集可否バッジ（理由を画面に出す） ----
         '編集可: {0}': 'Editable: {0}',
         '読み取り専用': 'Read-only',
-        '読み取り専用 — {0}': 'Read-only — {0}',
         '複数表の結合や集約は、行を元の表に対応付けられません':
             'joins and aggregates cannot be mapped back to a single base table',
         '複数の表を読んでいるため、更新先を決められません':
@@ -357,8 +414,6 @@
         // ---- v1.39: 実行中の表示 ----
         '実行中…': 'Running…',
         '{0} ms かかりました': 'took {0} ms',
-        'Run ⧉（Ctrl+Alt+Enter）で実行すると画面が固まらず、途中で止められます。':
-            'Run ⧉ (Ctrl+Alt+Enter) keeps the page responsive and lets you cancel.',
 
 
         // ---- v1.39: スキーマ編集の破壊的変更の予告 ----
@@ -370,6 +425,8 @@
         '列名を変えます: {0}。この名前を使っているビュー・トリガーは追随しません。':
             'Columns will be renamed: {0}. Views and triggers that use these names will not follow.',
         'クリックまたは Enter で並べ替え': 'Click or press Enter to sort',
+        'クリックまたは Enter で並べ替え · Alt+↓ で列の要約 · Shift+←→ で列幅（Shift+Home で戻す）':
+            'Click or press Enter to sort · Alt+↓ for a column summary · Shift+←→ to resize (Shift+Home resets)',
 
         'ワーカーで実行（画面が固まらない・途中で止められる）':
             'Run on a worker (keeps the page responsive, can be cancelled)',
@@ -412,7 +469,6 @@
 
         // ---- v1.40: 処理中の表示と、編集内容の保護 ----
         '生成中…': 'Generating…',
-        '取り込み中…': 'Importing…',
         '書き出し中…': 'Exporting…',
         '保存中…': 'Saving…',
         '読み込み中…': 'Loading…',
@@ -423,8 +479,6 @@
 
         '絞り込み後の全行を書き出します（表示件数の設定は影響しません）':
             'Exports every filtered row (the display limit does not apply)',
-        '画面に描く件数の上限です。書き出し・コピーは常に絞り込み後の全行が対象になります':
-            'How many rows to draw. Export and copy always cover every filtered row.',
 
         'エディタタブ': 'Editor tabs',
         '{0}{1} — ダブルクリック（または F2）で名前を変更': '{0}{1} — double-click (or F2) to rename',
@@ -470,12 +524,337 @@
         'このブラウザに保存したデータを完全に削除し、初期状態へ戻します。この操作は取り消せません。':
             'Permanently deletes the data saved in this browser and returns to the initial state. This cannot be undone.',
 
+        // ---- 表示テーマ（明るい / 暗い / OS に従う） ----
+        '自動（OS の設定に従う）': 'Auto (follow the OS setting)',
+        '明るい配色': 'Light',
+        '暗い配色': 'Dark',
+        '表示テーマ: {0} — 押すと{1}へ': 'Theme: {0} — click to switch to {1}',
+
+        // ---- コマンドパレット ----
+        'コマンドパレット': 'Command palette',
+        '表・操作・保存済み・履歴・例文をまとめて探す': 'Search tables, actions, saved queries, history and examples',
+        '候補': 'Suggestions',
+        '選ぶ': 'Select',
+        '操作コマンドだけ': 'Actions only',
+        '操作': 'Actions',
+        '保存済み': 'Saved',
+        '例文': 'Examples',
+        '一致するものがありません。': 'Nothing matches.',
+        '実行できませんでした: {0}': 'Could not run it: {0}',
+        'ワーカーで実行（画面が固まらない）': 'Run in a worker (keeps the page responsive)',
+        '実行計画を見る': 'Show the query plan',
+        'クエリに名前を付けて残す': 'Save this query under a name',
+        '共有リンクをコピー': 'Copy a share link',
+        'データ辞書を開く': 'Open the data dictionary',
+        'ER 図を開く': 'Open the schema diagram',
+        'コマンドリファレンスを開く': 'Open the command reference',
+        'クエリ履歴を開く': 'Open the query history',
+        'ファイルへ保存': 'Save to a file',
+        '結果を表で見る': 'Show the result as a grid',
+        '結果をグラフで見る': 'Show the result as a chart',
+        '結果を CSV で書き出す': 'Export the result as CSV',
+        '結果を Markdown でコピー': 'Copy the result as Markdown',
+        '表示テーマを切り替える': 'Switch the theme',
+        '表示テーマ: 自動（OS の設定に従う）': 'Theme: auto (follow the OS setting)',
+        '表示テーマ: 明るい配色': 'Theme: light',
+        '表示テーマ: 暗い配色': 'Theme: dark',
+        '表示言語: 日本語': 'Language: Japanese',
+        '表示言語: English': 'Language: English',
+        '{0} 行 — 先頭 100 行を見る': '{0} rows — show the first 100',
+        '{0} の列プロファイル': 'Column profile for {0}',
+        '{0} のスキーマを編集': 'Edit the schema of {0}',
+        '{0} の DDL': 'DDL for {0}',
+        'ビュー': 'View',
+
+        // ---- 保存済みクエリ ----
+        '保存済みクエリ': 'Saved queries',
+        '★ 保存': '★ Save',
+        'このクエリに名前を付けて残す (Ctrl+Shift+K)': 'Save this query under a name (Ctrl+Shift+K)',
+        '保存するクエリがありません。': 'There is no query to save.',
+        '保存する名前': 'Name for this query',
+        '「{0}」の名前を変えました（同じ SQL は二重に保存しません）。': 'Renamed it to "{0}" (the same SQL is never saved twice).',
+        '「{0}」を保存しました。左の一覧から呼び出せます。': 'Saved "{0}". You can open it again from the list on the left.',
+        '「{0}」を削除しました。': 'Deleted "{0}".',
+        '「{0}」を実行': 'Run "{0}"',
+        '「{0}」を削除': 'Delete "{0}"',
+
+        // ---- 共有リンク ----
+        '共有するクエリがありません。': 'There is no query to share.',
+        'リンクが長すぎます（{0} 文字）。途中で折られる恐れがあるので、SQL ファイルとして渡してください。':
+            'The link is too long ({0} characters). It may be broken across lines on the way, so send the SQL as a file instead.',
+        '共有リンクをコピーしました（{0} 文字）。開くとエディタに入ります（自動では実行しません）。':
+            'Share link copied ({0} characters). Opening it loads the SQL into the editor; it is never run automatically.',
+        'クリップボードへコピーできませんでした。': 'Could not copy to the clipboard.',
+        '共有リンクを読めませんでした（壊れているようです）。': 'Could not read the share link (it looks corrupted).',
+        '共有リンクの SQL をエディタへ入れました。中身を確かめてから実行してください。':
+            'The shared SQL is now in the editor. Read it before you run it.',
+        '共有リンクから読み込み': 'Loaded from a share link',
+
+        // ---- 結果のグラフ ----
+        '結果の見せ方': 'Result view',
+        'グリッド': 'Grid',
+        'グラフ': 'Chart',
+        '表で見る': 'Show as a grid',
+        'グラフで見る（棒 / 折れ線 / 円）': 'Show as a chart (bar / line / pie)',
+        'この結果はグラフにできません（数値の列がありません）。': 'This result cannot be charted (there is no numeric column).',
+        '正の値が無いため円グラフにできません。': 'A pie chart needs positive values.',
+        '{0} を横軸、{1} を縦軸にしたグラフ': 'Chart with {0} on the x axis and {1} on the y axis',
+        '{0} 件のうち先頭 {1} 件を描いています（並べ替えや絞り込みで対象を変えられます）。':
+            'Drawing the first {1} of {0} rows (sort or filter to change what is drawn).',
+        '{0} 件を描いています。': 'Drawing {0} rows.',
+        '種類': 'Type',
+        '棒': 'Bar',
+        '折れ線': 'Line',
+        '円': 'Pie',
+        '横軸': 'X axis',
+        '横軸の列': 'Column for the x axis',
+        '縦軸': 'Y axis',
+        '数値の列がありません': 'No numeric column',
+        // 「書き出し」はデータ画面のタブ名として上で訳してある（同じ語なので足さない）
+        'グラフを SVG として書き出しました。': 'Exported the chart as SVG.',
+        'グラフを PNG として書き出しました。': 'Exported the chart as PNG.',
+        'PNG に変換できませんでした。': 'Could not convert it to PNG.',
+        'PNG に変換できませんでした: {0}': 'Could not convert it to PNG: {0}',
+
+        // ---- 結果グリッド: 列の要約 / 幅 / セルのメニュー ----
+        '{0} の要約と絞り込み': 'Summary and filters for {0}',
+        'ドラッグで列幅を変える（ダブルクリックで既定へ戻す）': 'Drag to resize the column (double-click to reset)',
+        '(空文字)': '(empty)',
+        '一意': 'unique',
+        '多い値（押すと絞り込み）': 'Most common values (click to filter)',
+        '昇順': 'Ascending',
+        '降順': 'Descending',
+        'この値だけ見る（{0}）': 'Keep only this value ({0})',
+        'この値を除く': 'Exclude this value',
+        '画面だけで絞り込む': 'Filter on screen only',
+        '{0} で並べ替え': 'Sort by {0}',
+        '値をコピー': 'Copy the value',
+        '条件をコピー（{0}）': 'Copy the condition ({0})',
+        '条件をコピーしました。': 'Copied the condition.',
+        '値の詳細': 'Value details',
+        'この結果は SQL で絞り込めません（元が SELECT ではありません）。画面上の絞り込みを使ってください。':
+            'This result cannot be narrowed with SQL (the query was not a SELECT). Use the on-screen filter instead.',
+
+        // ---- エラーの位置 ----
+        'エラー箇所へ移動': 'Go to the error',
+
+        // ---- データ辞書 ----
+        '辞書': 'Dictionary',
+        '全部の表と列を 1 枚で見る（データ辞書）': 'See every table and column on one page (data dictionary)',
+        'データ辞書': 'Data dictionary',
+        '表・列・型・説明で検索': 'Search by table, column, type or description',
+        'NULL 率と相異なり数を数える（行数が多いと少し待ちます）': 'Count NULLs and distinct values (takes a moment on large tables)',
+        'いま見えている内容を Markdown の表としてコピー': 'Copy what is on screen as a Markdown table',
+        '表名をクリックすると、その表の先頭 100 行を見に行きます。': 'Click a table name to go and see its first 100 rows.',
+        '（{0} 表 / {1} 列 — 全 {2} 列から絞り込み）': '({0} tables / {1} columns — filtered from {2})',
+        '（{0} 表 / {1} 列）': '({0} tables / {1} columns)',
+        '一致する列がありません。': 'No column matches.',
+        '制約': 'Constraints',
+        '参照先': 'References',
+        '既定値': 'Default',
+        '説明（COMMENT ON）': 'Description (COMMENT ON)',
+        '説明': 'Description',
+        '統計も出す': 'Show statistics',
+        '統計を隠す': 'Hide statistics',
+        'NULL 率と相異なり数は、いま表に入っている値を数えたものです。':
+            'NULL% and distinct counts are measured from the values currently in each table.',
+        '「統計も出す」を押すと NULL 率と相異なり数を数えます（全 {0} 行）。':
+            'Press "Show statistics" to count NULLs and distinct values ({0} rows in total).',
+        'データ辞書を Markdown としてコピーしました。': 'Copied the data dictionary as Markdown.',
+
+        // ---- CSV の取り込み（読む前に見せる） ----
+        'CSV ファイル (.csv / .tsv)': 'CSV file (.csv / .tsv)',
+        'CSV の取り込み': 'Import a CSV',
+        '文字コード': 'Encoding',
+        '自動判定': 'Detect automatically',
+        'Shift_JIS（Excel の既定）': 'Shift_JIS (what Excel writes)',
+        '区切り文字': 'Delimiter',
+        'カンマ ,': 'Comma ,',
+        'タブ': 'Tab',
+        'セミコロン ;': 'Semicolon ;',
+        '縦棒 |': 'Pipe |',
+        '1 行目は見出し': 'First row is a header',
+        'やめる': 'Cancel',
+        'この内容で取り込む': 'Import with these settings',
+        '新しい表を作る': 'Create a new table',
+        '読めない文字が {0} 個あります。文字コードが合っていません（Excel の CSV なら Shift_JIS）。':
+            'There are {0} unreadable characters — the encoding does not match (a CSV from Excel is usually Shift_JIS).',
+        '列名に使えない見出しが {0} 件あるので別名を当てました。元の見出しは列の説明として残します。':
+            '{0} headers cannot be used as column names, so substitutes were assigned. The original headers are kept as column descriptions.',
+        '読み取れる列がありません。区切り文字を確かめてください。': 'No columns could be read. Check the delimiter.',
+        '{0} 列目の列名': 'Name for column {0}',
+        '{0} 列目の型': 'Type for column {0}',
+        '{0} 行 / {1} 列。先頭 {2} 行を表示しています。列名と型はここで直せます。':
+            '{0} rows / {1} columns. Showing the first {2} rows. Names and types can be edited here.',
+        'ファイルを読めませんでした。': 'The file could not be read.',
+        '{0} 列目の列名「{1}」が使えません。英数字とアンダースコアで入力してください。':
+            'Column {0} is named "{1}", which cannot be used. Use letters, digits and underscores.',
+        'CSV 取り込み: {0}': 'CSV import: {0}',
+        '{0} 行 / {1} 列 · {2} · 区切り「{3}」{4}': '{0} rows / {1} columns · {2} · delimiter "{3}"{4}',
+        '· 元の見出し {0} 件を説明として保存': ' · {0} original headers saved as descriptions',
+        '取り込む前に<span class="font-medium">先頭 20 行を表示</span>します。文字コード（Excel の CSV は Shift_JIS）・区切り文字・ 列名・型をそこで確かめてから取り込めます。日本語の見出しには使える列名を自動で割り当て、元の見出しは列の説明として残します。':
+            'The <span class="font-medium">first 20 rows are shown before anything is imported</span>, so you can check the encoding (a CSV from Excel is Shift_JIS), the delimiter, the column names and the types first. Headers that cannot be used as column names get usable substitutes, and the originals are kept as column descriptions.',
+
+        // ---- 新しい表を作る ----
+        '＋表': '+ Table',
+        '列と型を決めて新しい表を作る': 'Create a table by choosing its columns and types',
+        '新しい表:': 'New table:',
+        '表を作る': 'Create the table',
+        '表を作成': 'Table created',
+        '表名「{0}」は使えません。英数字とアンダースコアで入力してください（先頭は英字か _）。':
+            'The table name "{0}" cannot be used. Use letters, digits and underscores (starting with a letter or _).',
+        '列を決めて作るか、CSV / SQL を取り込むと、ここに一覧が出ます。':
+            'Define some columns, or import a CSV / SQL file, and your tables appear here.',
+
+        // ---- 下見（書き込む文を実行せずに確かめる） ----
+        '下見': 'Preview',
+        '実行せずに確かめる (Ctrl+Shift+E) — SELECT は実行計画、UPDATE / DELETE は対象になる行':
+            'Check without running (Ctrl+Shift+E) — a query plan for SELECT, the affected rows for UPDATE / DELETE',
+        '実行せずに確かめる（SELECT は実行計画、UPDATE / DELETE は対象になる行）':
+            'Check without running (query plan for SELECT, affected rows for UPDATE / DELETE)',
+        '下見 — まだ実行していません': 'Preview — nothing has been run',
+        'この {0} が対象にする行はありません。': 'This {0} would affect no rows.',
+        'この {0} を実行すると、下の {1} 行が対象になります。': 'Running this {0} would affect the {1} rows below.',
+        '下見: {0}': 'Preview: {0}',
+        '{0} 行が対象（実行はしていません）': '{0} rows would be affected (nothing was run)',
+        '複数の表にまたがる文は下見できません（対象を 1 つの表に絞れないため）。':
+            'A statement spanning several tables cannot be previewed (the target cannot be narrowed to one table).',
+        'この文は下見できません（対象になる行を数えられる形ではありません）。':
+            'This statement cannot be previewed (there is no way to count the rows it would affect).',
+
+        // ---- 結果グリッド: 行番号・範囲選択 ----
+        '行番号': 'Row number',
+        '選択': 'Selected',
+        "空欄で NULL、'' で空文字になります。": "Leave it empty for NULL; type '' for an empty string.",
+        '{0} の値。{1}': 'Value of {0}. {1}',
+        '{0} セル': '{0} cells',
+        '合計 {0}': 'Sum {0}',
+        '平均 {0}': 'Mean {0}',
+        '数値 {0}': 'Numeric {0}',
+        '選択範囲。Ctrl+C でコピーできます（TSV なので表計算へそのまま貼れます）。':
+            'The selected range. Ctrl+C copies it as TSV, ready to paste into a spreadsheet.',
+        '{0} セルをコピーしました。': 'Copied {0} cells.',
+
+        // ---- クエリのパラメータ ----
+        'パラメータ': 'Parameters',
+        'パラメータ {0} の値': 'Value for parameter {0}',
+        '空欄は NULL。数値・TRUE / FALSE はそのまま、他は文字列として埋めます。':
+            'Empty means NULL. Numbers and TRUE / FALSE go in as-is; anything else is treated as text.',
+        '名前付き（:name）と番号（?）のプレースホルダは混ぜられません。':
+            'Named (:name) and positional (?) placeholders cannot be mixed.',
+
+        // ---- エディタ: 検索と置換 / 補完 ----
+        'エディタ内を検索': 'Find in the editor',
+        'エディタ内を置換': 'Replace in the editor',
+        '前の一致 (Shift+Enter)': 'Previous match (Shift+Enter)',
+        '次の一致 (Enter)': 'Next match (Enter)',
+        '前の一致': 'Previous match',
+        '次の一致': 'Next match',
+        '大文字と小文字を区別する': 'Match case',
+        '置換欄の表示を切り替える': 'Show or hide the replace field',
+        '閉じる (Esc)': 'Close (Esc)',
+        '検索を閉じる': 'Close the search',
+        '置き換える文字列': 'Replace with',
+        '置換': 'Replace',
+        'すべて置換': 'Replace all',
+        '置換…': 'Replace…',
+        '見つかりません': 'No matches',
+        '{0} 件を置き換えました。': 'Replaced {0} occurrences.',
+        '関数': 'Function',
+        '語': 'Keyword',
+
+        // ---- 結果の比較 ----
+        '比較': 'Compare',
+        '留めておく結果がありません。': 'There is no result to keep.',
+        'この結果は比較できません（SELECT の結果ではありません）。':
+            'This result cannot be compared (it is not the result of a SELECT).',
+        'この結果を留めました（{0} 行）。次の実行と比べられます。':
+            'Kept this result ({0} rows). You can compare it with the next one.',
+        '列の並びが違うので比べられません（留めた側: {0} / いまの側: {1}）。':
+            'The columns do not line up, so they cannot be compared (kept: {0} / current: {1}).',
+        '先に結果を留めてください。': 'Keep a result first.',
+        '比べる相手の結果がありません。': 'There is no current result to compare against.',
+        '差分はありません（{0} 行が一致）。': 'No differences ({0} rows match).',
+        '結果の比較': 'Result comparison',
+        '追加 {0} · 削除 {1} · 変更 {2} · 一致 {3}': 'Added {0} · removed {1} · changed {2} · unchanged {3}',
+        '留めた結果（{0}）との差分': 'Differences from the result kept at {0}',
+        '{0} を鍵にして突き合わせました。': 'Matched on {0}.',
+        '鍵になる列が無いので、行まるごとの一致で見ています（変更は追加と削除に分かれます）。':
+            'No column is unique on both sides, so whole rows are matched (a change shows up as an addition plus a removal).',
+        '留めてある結果（{0} 行 / {1}）。もう一度押すと今の結果に置き換えます。':
+            'A result is kept ({0} rows, {1}). Press again to replace it with the current one.',
+        'いまの結果を留める（あとで次の結果と比べる）': 'Keep this result (to compare with the next one)',
+        'いまの結果を留める': 'Keep this result',
+        '留めた結果と比べる': 'Compare with the kept result',
+        '留めた結果といまの結果を比べる': 'Compare the kept result with the current one',
+        '先に 📌 で結果を留めてください': 'Use 📌 to keep a result first',
+
+        // ---- 実行時間（遅いクエリ） ----
+        '実行時間の記録': 'Query timings',
+        '実行時間を見る（遅いクエリ）': 'Show query times (slow queries)',
+        '遅いと見なす閾値': 'Treat as slow above',
+        'ミリ秒': 'ms',
+        '走査行': 'Rows scanned',
+        '更新': 'Refresh',
+        '記録を消す': 'Clear the log',
+        'まだ何も実行していません。': 'Nothing has been run yet.',
+        '遅かったクエリ': 'Slow queries',
+        '{0} ミリ秒を超えたものが新しい順に並びます。': 'Anything over {0} ms, newest first.',
+        '閾値を超えたクエリはまだありません。': 'No query has crossed the threshold yet.',
+        '遅いクエリの閾値を {0} ミリ秒にしました。': 'Slow-query threshold set to {0} ms.',
+        '遅いクエリの記録を消しました。': 'Cleared the slow-query log.',
+        'SQL をクリックすると、その文をエディタへ戻します。': 'Click a statement to put it back in the editor.',
+
+        // ---- レポート（1 枚の HTML） ----
+        'レポート (HTML) 書き出し': 'Export a report (HTML)',
+        'レポート (HTML) を書き出す': 'Export a report (HTML)',
+        'SQL・結果の表・グラフを 1 枚の HTML にまとめて書き出します（外部への参照なし）':
+            'Writes the SQL, the result table and the chart into one self-contained HTML file (no external references)',
+        '書き出す結果がありません。': 'There is no result to export.',
+        'LuminaDB の実行結果': 'LuminaDB query result',
+        '{0} 行のうち先頭 {1} 行を載せています。全件は CSV で書き出してください。':
+            'Showing the first {1} of {0} rows. Export to CSV for the complete set.',
+        '{0} 行 / {1} 列': '{0} rows / {1} columns',
+        '結果': 'Result',
+        'LuminaDB で書き出しました。この HTML は自己完結していて、外部への通信はありません。':
+            'Exported from LuminaDB. This HTML is self-contained and makes no network requests.',
+        'レポート（HTML）を書き出しました（{0} 行）。': 'Exported a report as HTML ({0} rows).',
+
+        // ---- クロス集計 ----
+        '集計': 'Pivot',
+        'SQL を書かずにクロス集計する': 'Cross-tabulate without writing SQL',
+        'クロス集計': 'Cross-tabulation',
+        'クロス集計を開く': 'Open cross-tabulation',
+        'CSV を取り込む': 'Import a CSV',
+        '行・列・値を選ぶと SQL を組み立てます。<span class="font-medium">組み立てた SQL はエディタに入る</span>ので、 そこから手で書き足せます。列に広げる分類は、実際の値から作ります。':
+            'Choose rows, columns and values and the SQL is written for you. <span class="font-medium">The generated SQL lands in the editor</span>, so you can keep building on it by hand. The columns come from the values actually in the table.',
+        '組み立てた SQL': 'Generated SQL',
+        'SQL をコピー': 'Copy the SQL',
+        '実行する': 'Run it',
+        '表を選んでください。': 'Choose a table.',
+        '行にする列を 1 つ以上選んでください。': 'Choose at least one column for the rows.',
+        '値にする列を選んでください（件数を数えるだけなら「件数」を選びます）。':
+            'Choose the column to aggregate (pick "Count" if you only want row counts).',
+        '列に展開する値がありません。': 'There are no values to spread across columns.',
+        '{0} には {1} 種類の値があります（上限 {2}）。絞り込むか、行の側へ回してください。':
+            '{0} has {1} distinct values (the limit is {2}). Narrow it down, or move it to the rows.',
+        '絞り込み（WHERE。任意）': 'Filter (WHERE, optional)',
+        '例: amount > 0': 'e.g. amount > 0',
+        '行にする列（縦に並ぶ分類）': 'Rows (the categories going down)',
+        '列にする分類（横に広がる。任意）': 'Columns (the categories going across, optional)',
+        '（なし）': '(none)',
+        '集計方法': 'Aggregate',
+        '値にする列': 'Value column',
+        '（選んでください）': '(choose one)',
+        '合計': 'Sum',
+        '相異なり数': 'Distinct count',
+        'SQL をコピーしました。': 'Copied the SQL.',
+
         // ---- 結果グリッド ----
         '「{0}」に一致する行がありません（全 {1} 件）。': 'No rows match "{0}" (out of {1}).',
         '結果セルをダブルクリックすると {0} を直接更新します（キー: {1}）':
             'Double-click a result cell to update {0} directly (key: {1})',
         '直接編集できません: {0}': 'Cannot edit in place: {0}',
-        'キー列は直接編集できません。': 'Key columns cannot be edited in place.',
         '列 \'{0}\' は基底表の列ではないため編集できません。':
             'Column \'{0}\' is not a column of the underlying table, so it cannot be edited.',
         '{0}.{1} を更新しました。': 'Updated {0}.{1}.',
@@ -488,8 +867,6 @@
         // ---- 表一覧 / メニュー ----
         'クリックで列名をエディタへ挿入': 'Click to insert the column name into the editor',
         '列を表示': 'Show columns',
-        '列プロファイル（中身の要約）': 'Column profile (a summary of the contents)',
-        '＋ 新しい表を作る': '+ Create a new table',
         '「{0}」に一致する表・列はありません（全 {1} 表）。': 'No tables or columns match "{0}" (out of {1} tables).',
         '{0} / {1} 表を表示中': 'Showing {0} of {1} tables',
         'データを見る（先頭 100 行）': 'View data (first 100 rows)',
@@ -500,8 +877,6 @@
         'スキーマを編集': 'Edit the schema',
         '表名をコピー': 'Copy the table name',
         '表を削除': 'Drop the table',
-        'DROP 文をエディタへ入れました。実行すると {0} は消えます。':
-            'Put a DROP statement in the editor. Running it deletes {0}.',
 
         // ---- スキーマ / プロファイル / ER ----
         'PRIMARY KEY に指定できる列は 1 つだけです。': 'Only one column can be the PRIMARY KEY.',
@@ -517,7 +892,6 @@
         '図がありません。': 'There is no diagram.',
 
         // ---- エディタタブ / 履歴 ----
-        'このタブを閉じる': 'Close this tab',
         'タブは最大 {0} 枚までです。': 'You can have at most {0} tabs.',
         'タブ名': 'Tab name',
         '履歴はまだありません。': 'No history yet.',
@@ -654,7 +1028,7 @@
             '-- shared keys become an array (MERGE_PATCH overwrites)\nSELECT JSON_MERGE_PRESERVE(\'{"a": 1}\', \'{"a": 2, "b": 3}\')',
         '-- 単一スキーマなので名前を記録するだけ\nCREATE DATABASE shop; USE shop; USE main; DROP DATABASE shop':
             '-- one schema only, so the name is merely recorded\nCREATE DATABASE shop; USE shop; USE main; DROP DATABASE shop',
-        '-- 保存・エクスポート対象外（セッション限り）\nCREATE TEMPORARY VIEW v_session AS SELECT id FROM {table}':
+        '-- 保存・書き出しの対象外（セッション限り）\nCREATE TEMPORARY VIEW v_session AS SELECT id FROM {table}':
             '-- never saved or exported (session only)\nCREATE TEMPORARY VIEW v_session AS SELECT id FROM {table}',
         '-- USING > は DESC、USING < は ASC\nSELECT id, age FROM {table} ORDER BY age USING >, id':
             '-- USING > means DESC, USING < means ASC\nSELECT id, age FROM {table} ORDER BY age USING >, id',
@@ -678,5 +1052,332 @@
         '// LuminaDB.cacheStats()   // { hits, misses, size, hitRate } — 同じ形のクエリの再コンパイルを省けているか':
             '// LuminaDB.cacheStats()   // { hits, misses, size, hitRate } — are same-shape queries avoiding recompilation?',
         '// const h = LuminaDB.onLeader(() => startBackgroundSync());\n// h.release();   // 別タブが自動的に昇格する':
-            '// const h = LuminaDB.onLeader(() => startBackgroundSync());\n// h.release();   // another tab is promoted automatically'
+            '// const h = LuminaDB.onLeader(() => startBackgroundSync());\n// h.release();   // another tab is promoted automatically',
+
+        // --- v1.48 ---
+        'SHOW PROFILE   -- SHOW PROFILE 10 で直近 10 本':
+            'SHOW PROFILE   -- SHOW PROFILE 10 for the last ten',
+        '読み取り専用（固定）':
+            'Read-only (fixed)',
+        'このページを組み込んだ側が固定しています。SQL からは解除できません。':
+            'Fixed by the host application. SQL cannot turn it off.',
+        '読み取り専用のあいだ、ワーカーでも書き込みは通りません。':
+            'While read-only, writes are refused in the worker too.',
+        '別スレッドで実行する（画面を止めない）':
+            'Run on another thread (keeps the page responsive)',
+        'WHERE の無い UPDATE / DELETE が {0} 件ありました（コンソールに残しています）。':
+            '{0} UPDATE/DELETE statements had no WHERE clause (kept in the console).',
+        '{0} 行を CSV にしています…':
+            'Building CSV from {0} rows…',
+        '{0} 行を CSV へ書き出しました。':
+            'Exported {0} rows to CSV.',
+        '共有リンクをコピーしました（{0} 文字）。SQL に書いた値もリンクに含まれます — 配る相手を確かめてください。':
+            'Share link copied ({0} characters). The values written in the SQL travel with it — check who you are sending it to.',
+        '表・列を検索':
+            'Search tables and columns',
+        '結果を絞り込み':
+            'Filter the results',
+        '直近に実行したクエリ':
+            'Recently executed queries',
+        '新しい順に 10 本まで。':
+            'Up to 10, newest first.',
+        // --- v1.47 ---
+        'CREATE TABLE IF NOT EXISTS ref_defaults (id INTEGER DEFAULT 1, memo TEXT DEFAULT \'-\');\nINSERT INTO ref_defaults DEFAULT VALUES -- 既定値だけで 1 行作る（{table} は id が NOT NULL なので通らない）':
+            'CREATE TABLE IF NOT EXISTS ref_defaults (id INTEGER DEFAULT 1, memo TEXT DEFAULT \'-\');\nINSERT INTO ref_defaults DEFAULT VALUES -- one row from defaults alone ({table} will not take it: id is NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS ref_repl (id INTEGER PRIMARY KEY, name TEXT);\nREPLACE INTO ref_repl (id, name) VALUES (1, \'Replaced\') -- 消してから入れ直すので、参照されている行には使えない':
+            'CREATE TABLE IF NOT EXISTS ref_repl (id INTEGER PRIMARY KEY, name TEXT);\nREPLACE INTO ref_repl (id, name) VALUES (1, \'Replaced\') -- deletes then inserts, so it cannot touch a referenced row',
+        'CREATE TABLE IF NOT EXISTS ref_chg (id INTEGER, name TEXT);\nALTER TABLE ref_chg CHANGE COLUMN name full_name TEXT -- 名前と型を同時に変える（MySQL）':
+            'CREATE TABLE IF NOT EXISTS ref_chg (id INTEGER, name TEXT);\nALTER TABLE ref_chg CHANGE COLUMN name full_name TEXT -- rename and retype in one step (MySQL)',
+        'CREATE TABLE IF NOT EXISTS ref_rencol (id INTEGER, memo TEXT);\nALTER TABLE ref_rencol RENAME COLUMN id TO new_id -- この名前を使うビューやトリガーは追随しない':
+            'CREATE TABLE IF NOT EXISTS ref_rencol (id INTEGER, memo TEXT);\nALTER TABLE ref_rencol RENAME COLUMN id TO new_id -- views and triggers using the old name do not follow',
+        'CREATE TABLE IF NOT EXISTS ref_old (id INTEGER);\nRENAME TABLE ref_old TO ref_new -- 見本の表を消さないよう、使い捨ての表で試す':
+            'CREATE TABLE IF NOT EXISTS ref_old (id INTEGER);\nRENAME TABLE ref_old TO ref_new -- on a throwaway table, so the sample tables survive',
+        'CREATE TABLE IF NOT EXISTS ref_drop (id INTEGER, memo TEXT);\nALTER TABLE ref_drop DROP COLUMN memo -- 列の値は戻らない。見本の表では試さない':
+            'CREATE TABLE IF NOT EXISTS ref_drop (id INTEGER, memo TEXT);\nALTER TABLE ref_drop DROP COLUMN memo -- the values are gone for good; not on the sample tables',
+        'CREATE TABLE IF NOT EXISTS ref_trunc (id INTEGER);\nTRUNCATE TABLE ref_trunc -- 全行を消す。参照されている表は CASCADE が要る':
+            'CREATE TABLE IF NOT EXISTS ref_trunc (id INTEGER);\nTRUNCATE TABLE ref_trunc -- empties the table; a referenced table needs CASCADE',
+        'CREATE TABLE IF NOT EXISTS ref_type (name TEXT);\nALTER TABLE ref_type ALTER COLUMN name TYPE INTEGER USING LENGTH(name) -- 変換できない値は失われる':
+            'CREATE TABLE IF NOT EXISTS ref_type (name TEXT);\nALTER TABLE ref_type ALTER COLUMN name TYPE INTEGER USING LENGTH(name) -- values that will not convert are lost',
+        '-- 生成列・CHECK・索引名・列順すべて追随する\nCREATE TABLE IF NOT EXISTS ref_ren2 (id INTEGER, name TEXT);\nALTER TABLE ref_ren2 RENAME COLUMN name TO nm':
+            '-- generated columns, CHECKs, index names and column order all follow\nCREATE TABLE IF NOT EXISTS ref_ren2 (id INTEGER, name TEXT);\nALTER TABLE ref_ren2 RENAME COLUMN name TO nm',
+        '説明': 'Description',
+        '例: 店舗名（日本語で書けます）': 'e.g. Store name (any language)',
+        '列の説明': 'Column description',
+        '合計': 'Total',
+        '保存しています…（{0} 列）': 'Saving… ({0} columns)',
+        'このブラウザ（IndexedDB）へ書き込んでいます。大きい表では少し時間が掛かります。':
+            'Writing to this browser (IndexedDB). Large tables take a moment.',
+        'トランザクション中（自動保存は止まっています）': 'In a transaction (auto-save is paused)',
+        'COMMIT または ROLLBACK までは、このブラウザへ書き込みません。未コミットの状態を残さないためです。':
+            'Nothing is written to this browser until COMMIT or ROLLBACK, so an uncommitted state is never persisted.',
+        '先頭 {0} 行の標本です（全 {1} 行。全数を数えると画面が止まるため）':
+            'Sampled from the first {0} rows (of {1}); counting them all would freeze the page',
+        '全角の記号が混ざっています: {0}。SQL の記号は半角で書きます（文字列の中はそのままで構いません）。':
+            'Full-width punctuation found: {0}. SQL punctuation must be half-width (inside string literals it is fine).',
+        '半角に直す': 'Convert to half-width',
+        '記号を半角に直しました。もう一度実行してください。': 'Punctuation converted. Run it again.',
+        '文が 2 つ以上あります。画面の実行（Ctrl+Enter）はまとめて流せますが、JS API から 1 本ずつ渡すときは LuminaDB.exec(script) を使ってください。':
+            'There is more than one statement. Ctrl+Enter runs them all, but from the JS API use LuminaDB.exec(script) rather than a single-statement call.',
+
+        // ---- v1.49: 画面の言葉づかいを見直したぶん ----
+        // 結果の帯
+        '取得した行': 'Rows returned',
+        '変えた行': 'Rows changed',
+        'この結果の元': 'From',
+        'この結果を出した文': 'The statement behind this result',
+        '画面に出す件数': 'Rows to draw',
+        '画面に描く件数の上限です。クエリには手を加えないので、取得した行数は変わりません。書き出し・コピーも常に絞り込み後の全行が対象です':
+            'How many rows to draw. It does not touch the query, so the number of rows returned is unchanged, and export and copy always cover every filtered row.',
+        '全件': 'All',
+        '📌 留める': '📌 Pin',
+        '? キー操作': '? Keys',
+        'コマンド': 'Commands',
+        '操作を名前で探して実行する (Ctrl + K)': 'Find a command by name and run it (Ctrl + K)',
+        // 「クリア」が別々のものを指していたぶん
+        '表・列の検索を消す': 'Clear the table and column search',
+        '結果の絞り込みを消す': 'Clear the result filter',
+        'リファレンスの検索を消す': 'Clear the reference search',
+        '辞書の検索を消す': 'Clear the dictionary search',
+        'エディタの内容を空にする': 'Empty the editor',
+        'いまのエディタの内容を実行 (Ctrl + Enter)': 'Run what is in the editor (Ctrl + Enter)',
+        '消す': 'Clear',
+        // データ画面のタブ（置き場所と向きが混ざっていたぶん）
+        'DB ファイル': 'DB file',
+        '書き出し（CSV / JSON / SQL）': 'Export (CSV / JSON / SQL)',
+        '読み込み（CSV / SQL）': 'Import (CSV / SQL)',
+        'データベース全体を 1 つのファイルとして開く／上書き保存する':
+            'Open and save the whole database as a single file',
+        '他のツールで読める形へ出す': 'Write it out in a form other tools can read',
+        '他のツールが作ったファイルを取り込む': 'Take in a file another tool produced',
+        '保存先と、消える条件について': 'Where it is kept, and when it disappears',
+        '中身について': 'What is inside',
+        '現在の状態をこのブラウザへ書き込みます。自動保存があるので普段は不要です。':
+            'Writes the current state to this browser. Auto-save covers this most of the time.',
+        '保存先はこのブラウザのこのサイト（IndexedDB）だけです。<span class=\"font-medium\">閲覧データを削除すると消え、他の端末やブラウザからは見えません</span>。 持ち出す・バックアップを取るなら <span class=\"font-medium\">DB ファイル</span> タブか <span class=\"font-medium\">書き出し</span> タブを使ってください。':
+            'It is kept only in this browser, for this site (IndexedDB). <span class=\"font-medium\">Clearing your browsing data deletes it, and no other device or browser can see it</span>. To carry it elsewhere or keep a backup, use the <span class=\"font-medium\">DB file</span> or <span class=\"font-medium\">Export</span> tab.',
+        '表・ビュー・トリガーなどを含む復元用のテキストです。SQL として読みたいだけなら <span class=\"font-medium\">書き出し</span> タブの SQL ダンプを使ってください。':
+            'It is restore text covering tables, views, triggers and the rest. If you only want readable SQL, use the SQL dump on the <span class=\"font-medium\">Export</span> tab.',
+        // CSV 取り込み
+        'ファイルを選ぶ…': 'Choose a file…',
+        '先に CSV ファイルを選んでください。': 'Choose a CSV file first.',
+        'CSV ファイルを選ぶと、ここに中身と列の割り当てが出ます。':
+            'Choose a CSV file and its contents and column mapping appear here.',
+        ' · 元の見出し {0} 件を説明として保存': ' · kept {0} original headings as column descriptions',
+        // コンソールの印
+        '未読のエラー {0} 件': '{0} unread errors',
+        '未読の警告 {0} 件': '{0} unread warnings',
+        'ログ {0} 行': '{0} log lines',
+        // サイドバーの列と表
+        '下見の結果です（元の文はまだ走っていません）': 'This is a preview; the statement itself has not run',
+        '2 つの結果を突き合わせた表です': 'This is a comparison of two results',
+        // ---- v1.50: 二巡目の UI/UX で足した文言 ----
+        // 結果の帯・メトリクス
+        '絞り込み後': 'After filter',
+        'この文はエラーで終わりました。書き出せる表がありません。':
+            'The statement ended in an error, so there is no table to export.',
+        '返ってきた行が 0 件です。': 'It returned no rows.',
+        'この文は表を返しません（実行の結末だけです）。': 'This statement returns no table — only an outcome.',
+        '対象になる行がありません。': 'No rows are affected.',
+        '差分の表は書き出しの対象外です。': 'A comparison table cannot be exported.',
+        '書き出せる表がありません。SELECT を実行すると押せるようになります。':
+            'There is no table to export. Run a SELECT and this becomes available.',
+        '絞り込み後の全行が対象です（画面に出す件数の設定は影響しません）':
+            'Covers every filtered row; the rows-to-draw setting does not affect it',
+        '実行できませんでした': 'It did not run',
+        '📌 留めた': '📌 Pinned',
+        // 編集欄まわり
+        '編集欄と結果の境界。上下キーで高さを変えられます':
+            'Boundary between the editor and the results. Up and down arrows change the height',
+        'ドラッグ、または上下キーで編集欄の高さを変える（ダブルクリックで既定へ戻す）':
+            'Drag, or use the up and down arrows, to change the editor height (double-click resets it)',
+        '編集欄の高さ {0} ピクセル': 'Editor height {0} pixels',
+        // 名前を尋ねるダイアログ
+        '決定': 'OK',
+        // 起動と保存
+        '用意しています…': 'Getting ready…',
+        '前回の続きを読み込みました': 'Loaded where you left off',
+        '{0} 表 · {1} 行': '{0} tables · {1} rows',
+        'このブラウザへ自動保存 · {0}': 'Auto-saved to this browser · {0}',
+        // 初期化の確認
+        '表 {0} 個 · 行 {1} 件': '{0} tables · {1} rows',
+        'ビュー {0} 個': '{0} views',
+        '保存済みクエリ {0} 本 · 履歴 {1} 本': '{0} saved queries · {1} history entries',
+        // コンソール
+        'ログ {0} 行を消しました。': 'Cleared {0} log lines.',
+        // 読み取り専用
+        '読み取り専用にする（書き込みを断る）': 'Make it read-only (refuse writes)',
+        '読み取り専用を解除する': 'Lift read-only',
+        '読み取り専用にしました。書き込む文は断ります。': 'Now read-only. Statements that write are refused.',
+        '読み取り専用を解除しました。': 'Read-only lifted.',
+        '切り替えられませんでした: {0}': 'Could not switch: {0}',
+        // 表の作成
+        '列が 1 つもありません。「＋ 列を追加」で少なくとも 1 つ足してください。':
+            'There are no columns. Add at least one with "+ Add column".',
+        '列 {0} の位置。上下キーで前後へ動かせます': 'Position of column {0}. Up and down arrows move it',
+        'ドラッグ、または上下キーで並べ替え': 'Drag, or use the up and down arrows, to reorder',
+        // 実行経路
+        '読む対象が {0} 行あるので、画面を止めないようワーカーで実行します（中止できます）。':
+            'It reads {0} rows, so it runs in the worker to keep the page responsive (you can stop it).',
+        // 見出しの説明（並べ替えができないとき）
+        'Alt+↓ で列の要約 · Shift+←→ で列幅（Shift+Home で戻す）':
+            'Alt+Down for the column summary · Shift+Left/Right to resize (Shift+Home resets)',
+        // ---- v1.51: 三巡目の UI/UX で足した文言 ----
+        // 画面の道具
+        '新しいタブ': 'New tab',
+        '「{0}」を閉じる': 'Close “{0}”',
+        '自動確定（AUTOCOMMIT）': 'Auto-commit',
+        'トランザクション中 · {0} 件の変更': 'In a transaction · {0} changes',
+        'トランザクションを開始しました。COMMIT するまで、このブラウザへは書き込みません。':
+            'Transaction started. Nothing is written to this browser until COMMIT.',
+        'トランザクションを確定しました。': 'Transaction committed.',
+        'トランザクションを取り消しました。開始時点へ戻しています。':
+            'Transaction rolled back. Restored to where it began.',
+        'クリックでエディタへ読み込み · 「実行」でそのまま実行':
+            'Click to load into the editor · “Run” runs it as it is',
+        // スキーマ図
+        '全体を見る': 'Fit',
+        '図全体が見えるように縮める': 'Shrink it until the whole diagram fits',
+        '拡大': 'Zoom in',
+        '縮小': 'Zoom out',
+        // ショートカット一覧
+        '編集を取り消す / やり直す': 'Undo / redo an edit',
+        '結果グリッド: 行頭 / 行末へ': 'Result grid: to the start / end of the row',
+        '結果グリッド: 表の先頭 / 末尾へ': 'Result grid: to the first / last cell',
+        '結果グリッド: 20 行ずつ移動': 'Result grid: move 20 rows at a time',
+        '結果グリッド: 見えている範囲を全選択': 'Result grid: select everything drawn',
+        // 結果の脚注
+        '（画面に出す件数 {0} まで）': '(drawing up to {0})',
+        '{0} / {1} 件を表示{2}{3}': 'Showing {0} of {1}{2}{3}',
+        '{0} / {1} 件を表示{2}{3} — 下へスクロールすると続きを読み込みます':
+            'Showing {0} of {1}{2}{3} — scroll down to load more',
+        '{0} / {1} 件を表示{2} — 画面に並べるのは {3} 行までです。全件は CSV / レポートで書き出してください':
+            'Showing {0} of {1}{2} — at most {3} rows are drawn; export to CSV or a report for all of them',
+        // 行の操作
+        'クリックでこの行を選ぶ': 'Click to select this row',
+        '{0} は「{1}」を自分で決める表なので、空の行は足せません。INSERT 文をエディタに用意しました。':
+            '{0} needs you to supply “{1}”, so an empty row cannot be added. An INSERT statement is ready in the editor.',
+        'エディタへ': 'To the editor',
+        '削除した行を戻しました。': 'Put the deleted row back.',
+        '戻せませんでした: {0}': 'Could not undo it: {0}',
+        'キー列（{0}）は直接編集できません。行を見分ける鍵だからです。':
+            'The key column ({0}) cannot be edited here — it is what identifies the row.',
+        "{0} の値。{1}": '{0} value. {1}',
+        "Enter で確定 · Esc で取り消し。空欄で NULL、'' で空文字になります。":
+            "Enter commits · Esc cancels. Leave it blank for NULL, or type '' for an empty string.",
+        'Enter で確定 · Esc で取り消し': 'Enter commits · Esc cancels',
+        // ダミー行
+        '{0} 行のデータを {1} に追加しました（{2} → {3} 行）。':
+            'Added {0} rows to {1} ({2} → {3} rows).',
+        '足したダミー行を取り消しました。': 'Removed the dummy rows that were added.',
+        // 別のタブ
+        '別のタブがこのブラウザのデータを更新しました（v{0}）。いま画面に出ているのは古い写しです。':
+            'Another tab updated this browser’s data (v{0}). What you see here is an older copy.',
+        '最新を読み込む': 'Load the latest',
+        'このまま続ける': 'Carry on anyway',
+        '読み込まずに続けます。この先の書き込みは、別のタブの変更を含まない状態の上に積まれます。':
+            'Continue without loading. Anything you write from here sits on a state that does not include the other tab’s changes.',
+        '別のタブの更新をまだ取り込んでいません。このまま書くと、2 つのタブの内容が分かれます。':
+            'The other tab’s update has not been taken in. Writing now makes the two tabs diverge.',
+        'このまま実行': 'Run it anyway',
+        // 表の一覧
+        '表を削除する SQL を用意': 'Draft the SQL that drops this table',
+        'DROP 文をエディタへ入れました。実行するまで {0} は消えません。':
+            'A DROP statement is in the editor. {0} is not gone until you run it.',
+        // コンソール
+        '古い {0} 行は上限（{1} 行）を超えたため捨てました。':
+            'The oldest {0} lines were dropped for exceeding the {1}-line limit.',
+        'この種別のログはありません。': 'No log lines of this kind.',
+        'ログの種別で絞り込む': 'Filter the log by kind',
+        'すべて': 'All',
+        'エラー': 'Errors',
+        '警告': 'Warnings',
+        'クエリ': 'Queries',
+        // パラメータ
+        'パラメータ {0} が空のままです（NULL として比較されるので、条件に合う行はありません）。':
+            'Parameter {0} is still empty, so it compares as NULL and nothing can match.',
+        // エラーの助言
+        'この文に FROM がありません。どの表から読むのかを FROM で指定してください（例: SELECT {0} FROM 表名）。':
+            'This statement has no FROM. Say which table to read from (e.g. SELECT {0} FROM your_table).',
+        // 辞書・プロファイル
+        '列 {0}（{1}）— この列の分布を出すクエリをエディタへ':
+            'Column {0} ({1}) — put a query for this column’s distribution in the editor',
+        '索引': 'Index',
+        // ---- v1.52: 四巡目の UI/UX で足した文言 ----
+        // 画面の骨組み
+        'アプリの見出しと表示の設定': 'App title and display settings',
+        'スキーマの一覧': 'Schema list',
+        '結果': 'Results',
+        '＋ 表': '+ Table',
+        // 読み取り専用
+        '読み取り専用にしています（解除はコマンドから）': 'The database is read-only (lift it from the command palette)',
+        '読み取り専用にしているので、行は足せません。': 'The database is read-only, so no rows can be added.',
+        '読み取り専用にしているので、行は消せません。': 'The database is read-only, so no rows can be removed.',
+        'この結果は基底表の行に対応付けられないので、行は足せません。':
+            'This result cannot be mapped back to rows in a table, so no rows can be added.',
+        'この結果は基底表の行に対応付けられないので、行は消せません。':
+            'This result cannot be mapped back to rows in a table, so no rows can be removed.',
+        '先に行を選んでください（行番号かセルをクリック）。': 'Select a row first (click its number or a cell).',
+        // トランザクション
+        'すでにトランザクション中です。': 'A transaction is already open.',
+        '確定する変更がありません。先に Begin でトランザクションを開始してください。':
+            'There is nothing to commit. Start a transaction with Begin first.',
+        '破棄する変更がありません。先に Begin でトランザクションを開始してください。':
+            'There is nothing to roll back. Start a transaction with Begin first.',
+        // ワーカー
+        'ワーカーで実行中… {0} 秒（「中止」で止められます）': 'Running in the worker… {0}s (Stop cancels it)',
+        // スクリプト
+        'タブで結果とエラーを切り替えられます。': 'The tabs switch between the results and the errors.',
+        '成功した {0} 文はすでに反映されています。': 'The {0} statements that succeeded are already applied.',
+        '実行前へ戻す': 'Back to before the run',
+        // 表の一覧
+        'ビュー': 'Views',
+        'トリガー': 'Triggers',
+        'シーケンス': 'Sequences',
+        '手続き': 'Procedures',
+        '関数': 'Functions',
+        'プリペアド文': 'Prepared statements',
+        '未採番': 'not yet drawn',
+        // スキーマ図
+        '{0}（ビュー）— クリックで中身を新しいタブに開く': '{0} (view) — click to open its contents in a new tab',
+        // 数の見せ方
+        '倍精度で表せる範囲を超えたため、丸めた値です。':
+            'Beyond what a double can hold exactly, so this is a rounded value.',
+        '表示は 15 桁で切っています（実際の値: {0}）': 'Shown to 15 digits (actual value: {0})',
+        'JSON らしい値です。クリックすると整形して読めます。': 'Looks like JSON. Click to read it formatted.',
+        // 実行時間
+        '{0} ms': '{0} ms',
+        '{0} 秒': '{0}s',
+        '{0} 分 {1} 秒': '{0}m {1}s',
+        // レポート
+        '{0} の結果 — {1}': '{0} results — {1}',
+        // 絞り込み
+        '大文字と小文字を区別する': 'Match case',
+        // コンソール
+        '情報': 'Info',
+        '成功': 'Success',
+        '主キー': 'Primary key',
+        '外部キー': 'Foreign key',
+        '一意': 'Unique',
+        'NULL 不可': 'Not null',
+        '自動採番': 'Auto-increment',
+        '生成列': 'Generated',
+        '列 {0}（{1}、{2}）— クリックで列名をエディタへ挿入':
+            'Column {0} ({1}, {2}) — click to insert the column name into the editor',
+        '列 {0}（{1}）— クリックで列名をエディタへ挿入':
+            'Column {0} ({1}) — click to insert the column name into the editor',
+        '{0}（{1} 行）— クリックで中身を新しいタブに開く':
+            '{0} ({1} rows) — click to open its contents in a new tab',
+        // 結果グリッドの直接編集
+        'ダブルクリック（または F2）で編集': 'Double-click (or F2) to edit',
+        '直接編集不可': 'Not directly editable',
+        '直接編集不可 — {0}': 'Not directly editable — {0}',
+        'この結果はセルを直接編集できません: {0}': 'Cells in this result cannot be edited directly: {0}',
+        '{0}.{1} を元に戻しました。': 'Reverted {0}.{1}.',
+        "空欄で NULL、'' で空文字になります。": "Leave it blank for NULL, or type '' for an empty string.",
+        '同じ名前があったので「{0}」として保存しました。': 'That name was taken, so it was saved as \'{0}\'.',
+        "表 '{0}' はすでにあります。": "Table '{0}' already exists.",
+        "表 '{0}' を作りました。": "Created table '{0}'.",
+        // 時間切れの助言。まず試すべき手を先に置く
+        '時間の上限に達しました。WHERE で絞る / LIMIT を付ける / 対象の列に索引を作る / ⧉ ワーカーで実行する、のいずれかを試してください。どうしても最後まで走らせたいときだけ SET statement_timeout = 0 で上限を外せます（外すと止める手段がありません）。':
+            'The statement hit its time limit. Try narrowing it with WHERE, adding a LIMIT, indexing the column it filters on, or running it with ⧉ Worker. Only if it truly has to run to the end, lift the limit with SET statement_timeout = 0 — after which nothing can stop it.'
     });

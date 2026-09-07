@@ -40,7 +40,7 @@
         { name: "XCplx: Join Group Having Order", sql: "SELECT d.dname, SUM(e.salary) AS s FROM cq_emp e JOIN cq_dept d ON e.dept_id = d.id GROUP BY d.dname HAVING s > 600 ORDER BY s DESC", check: r => r.data.length === 2 && r.data[0].dname === 'Dev' && r.data[0].s === 2300 && r.data[1].dname === 'Sales' && r.data[1].s === 1100 },
         { name: "XCplx: Join Group Having Limit", sql: "SELECT d.dname, SUM(e.salary) AS s FROM cq_emp e JOIN cq_dept d ON e.dept_id = d.id GROUP BY d.dname ORDER BY s DESC LIMIT 2", check: r => r.data.length === 2 && r.data[0].dname === 'Dev' && r.data[1].dname === 'Sales' },
         { name: "XCplx: Dept Left Join Counts (Zero Incl)", sql: "SELECT d.dname, COUNT(e.id) AS c FROM cq_dept d LEFT JOIN cq_emp e ON d.id = e.dept_id GROUP BY d.dname ORDER BY d.dname ASC", check: r => r.data.length === 4 && r.data[0].dname === 'Dev' && r.data[0].c === 4 && r.data[1].c === 2 && r.data[2].dname === 'Lab' && r.data[2].c === 0 && r.data[3].c === 3 },
-        { name: "XCplx: Triple Left Join Dept Sales", sql: "SELECT d.dname, SUM(s.amt) AS total FROM cq_dept d LEFT JOIN cq_emp e ON d.id = e.dept_id LEFT JOIN cq_sale s ON e.id = s.emp_id GROUP BY d.dname ORDER BY d.dname ASC", check: r => r.data.length === 4 && r.data[0].total === 540 && r.data[1].total === 120 && r.data[2].total === 0 && r.data[3].total === 510 },
+        { name: "XCplx: Triple Left Join Dept Sales", sql: "SELECT d.dname, SUM(s.amt) AS total FROM cq_dept d LEFT JOIN cq_emp e ON d.id = e.dept_id LEFT JOIN cq_sale s ON e.id = s.emp_id GROUP BY d.dname ORDER BY d.dname ASC", check: r => r.data.length === 4 && r.data[0].total === 540 && r.data[1].total === 120 && r.data[2].total === null && r.data[3].total === 510 },
         { name: "XCplx: Hash Join Reverse Direction", sql: "SELECT COUNT(*) AS c FROM cq_dept d JOIN cq_emp e ON d.id = e.dept_id", check: r => r.data[0].c === 9 },
 
         // --- サブクエリ複合 ---
@@ -384,7 +384,8 @@
         errCase("XNeg: Call Syntax With Args", "CALL some_proc(1)"),
         errCase("XNeg: Create Procedure Empty Body", "CREATE PROCEDURE nx_p AS"),
         // v1.2: 相関サブクエリは行単位評価でサポートされた（旧: 明示エラー）
-        { name: "XNeg: Correlated Scalar Subquery Now Works", sql: "SELECT * FROM users u WHERE age > (SELECT AVG(amount) FROM orders o WHERE o.user_id = u.id)", check: r => !r.error && r.data.length === 10 },
+        // 注文のないユーザーは AVG が NULL になり、age > NULL は不明なので落ちる
+        { name: "XNeg: Correlated Scalar Subquery Now Works", sql: "SELECT * FROM users u WHERE age > (SELECT AVG(amount) FROM orders o WHERE o.user_id = u.id)", check: r => !r.error && r.data.length === 4 },
         { name: "XNeg: Correlated IN Subquery Now Works", sql: "SELECT * FROM users u WHERE id IN (SELECT user_id FROM orders WHERE user_id = u.id)", check: r => !r.error && r.data.length === 4 },
         errCase("XNeg: CTE Missing Main Statement", "WITH a AS (SELECT id FROM users)"),
         errCase("XNeg: CTE Body Error", "WITH a AS (SELECT * FROM zz_nothing) SELECT * FROM a"),
@@ -454,7 +455,9 @@
             ["i", "'abc'"], ["i", "1.5"], ["i", "true"], ["i", "'1.5'"],
             ["f", "'xyz'"], ["f", "false"], ["f", "'1.2.3'"],
             ["b", "'yes'"], ["b", "2"], ["b", "'10'"],
-            ["d", "'2026/01/01'"], ["d", "'not-a-date'"],
+            // `2026/01/01` は Excel が書き出す形。DATE 列でも受けるようにしたので、
+            // ここで弾く対象からは外す（弾くのは日付として読めないものだけ）
+            ["d", "'not-a-date'"], ["d", "'2026-13-01'"],
         ].map(([col, val], i) => (errCase(`XNeg Gen: Type Mismatch ${i + 1} [${col} <- ${val}]`, `INSERT INTO nx_types (${col}) VALUES (${val})`, 'Type mismatch'))),
         { name: "XNeg: Types No Rows Leaked", sql: "SELECT COUNT(*) AS c FROM nx_types", check: r => r.data[0].c === 0 },
         { name: "XNeg: Types Cleanup", sql: "DROP TABLE nx_types", check: r => r.data[0].Result === "Success" },
@@ -501,7 +504,7 @@
         { name: "XBnd: Limit Comma Tail", sql: "SELECT id FROM bx_t ORDER BY id ASC LIMIT 5, 5", check: r => r.data.length === 2 && r.data[0].id === 6 },
 
         // --- 空テーブル境界 ---
-        { name: "XBnd: Empty Aggregates", sql: "SELECT COUNT(*) AS c, COUNT(v) AS cv, SUM(v) AS s, AVG(v) AS a, MAX(v) AS mx, MIN(v) AS mn FROM bx_empty", check: r => r.data[0].c === 0 && r.data[0].cv === 0 && r.data[0].s === 0 && r.data[0].a === 0 && r.data[0].mx === null && r.data[0].mn === null },
+        { name: "XBnd: Empty Aggregates", sql: "SELECT COUNT(*) AS c, COUNT(v) AS cv, SUM(v) AS s, AVG(v) AS a, MAX(v) AS mx, MIN(v) AS mn FROM bx_empty", check: r => r.data[0].c === 0 && r.data[0].cv === 0 && r.data[0].s === null && r.data[0].a === null && r.data[0].mx === null && r.data[0].mn === null },
         { name: "XBnd: Empty Statistical Aggregates", sql: "SELECT STDDEV(v) AS sd, VARIANCE(v) AS va, MEDIAN(v) AS md, GROUP_CONCAT(v) AS gc FROM bx_empty", check: r => r.data[0].sd === null && r.data[0].va === null && r.data[0].md === null && r.data[0].gc === null },
         { name: "XBnd: Empty Count Distinct", sql: "SELECT COUNT(DISTINCT v) AS c FROM bx_empty", check: r => r.data[0].c === 0 },
         { name: "XBnd: Empty Select Star", sql: "SELECT * FROM bx_empty", check: r => r.data.length === 0 },
@@ -628,7 +631,9 @@
         { name: "XBnd: Regexp Exact Match", sql: "SELECT COUNT(*) AS c FROM bx_str WHERE s REGEXP '^ABC$'", check: r => r.data[0].c === 1 },
         { name: "XBnd: Japanese Length", sql: "SELECT LENGTH(s) AS l FROM bx_str WHERE id = 11", check: r => r.data[0].l === 5 },
         { name: "XBnd: Japanese Like Prefix", sql: "SELECT COUNT(*) AS c FROM bx_str WHERE s LIKE 'こん%'", check: r => r.data[0].c === 1 },
-        { name: "XBnd: Emoji Surrogate Length", sql: "SELECT LENGTH(s) AS l FROM bx_str WHERE id = 12", check: r => r.data[0].l === 4 },
+        // LENGTH はコードポイント数（絵文字 2 個 = 2）。以前は UTF-16 単位で 4 を返していた
+        { name: "XBnd: Emoji Surrogate Length", sql: "SELECT LENGTH(s) AS l FROM bx_str WHERE id = 12", check: r => r.data[0].l === 2 },
+        { name: "XBnd: Substr Meets Instr", sql: "SELECT SUBSTR('😀ab', INSTR('😀ab', 'a')) AS s", check: r => r.data[0].s === 'ab' },
         { name: "XBnd: Long String 5000 Roundtrip", fn: () => {
             const big = 'x'.repeat(5000);
             const r = db.executeQuery("INSERT INTO bx_str (id, s) VALUES (100, '" + big + "')");
@@ -896,7 +901,9 @@
             const elapsed = performance.now() - start;
             const stmts = splitSqlStatements(sql);
             db.executeQuery("DROP TABLE px_exp");
-            return elapsed < 3000 && stmts.length === 51 && sql.includes('txt_5000');
+            // 先頭の DROP TABLE IF EXISTS ぶん 1 文増える（読み戻せるようにするため）
+            return elapsed < 3000 && stmts.length === 52 && stmts[0].startsWith('DROP TABLE IF EXISTS')
+                && sql.includes('txt_5000');
         }},
         { name: "XPerf: Generate Dummy Constrained 20k", fn: () => {
             db.executeQuery("CREATE TABLE px_gen (id INTEGER PRIMARY KEY AUTO_INCREMENT, nm TEXT NOT NULL, gid INTEGER, FOREIGN KEY (gid) REFERENCES px_dim(gid))");
@@ -1082,7 +1089,7 @@
             const bku = currentResultData;
             currentResultData = [{ p: payload }];
             renderDisplay(true);
-            const cell = els.resArea.querySelector('#resultsTbody td');
+            const cell = els.resArea.querySelector('#resultsTbody td[data-r]');
             const ok = cell && cell.children.length === 0 && cell.textContent === payload && window[flag] === undefined;
             currentResultData = bku;
             renderDisplay(true);

@@ -1,14 +1,47 @@
 # LuminaDB テスト実行
 
-LuminaDB は 52,600 件超の自己完結テスト（`js/tests/test-suite*.js`）を持つ。実行経路は 3 つ。
+LuminaDB は 53,413 件の自己完結テスト（`js/tests/test-suite*.js`）を持つ。実行経路は 3 つ。
 
 | 経路 | コマンド | 何を見るか | 速さ |
 |------|----------|-----------|------|
 | 1. 実ブラウザ（推奨） | `bun test/browser-test.mjs` | 全件。DOM・IndexedDB・暗号化まで本物 | 数分 |
 | 2. スイート単体 | `bun test/run-suite.mjs v51` | SQL だけで完結するスイート 1 本 | 1 秒前後 |
 | 3. ブラウザ UI | クエリ欄に `runtest` | 全件（手元で目視） | 数分 |
+| 4. 乱択 | `bun test/fuzz.mjs` | 参照実装との突き合わせ 8,500 通り | 十数秒 |
+| 5. 他ブラウザ | `bun test/cross-browser.mjs` | Firefox / WebKit で全件 | 数分 |
 
 開発中は **2 で素早く潰し、最後に 1 で確認する**。
+
+どこで何を守っているかは [INDEX.md](INDEX.md)（生成物）から引ける。
+
+生成物のずれ（`dist` / `css` / `?v=` / `INDEX.md`）は `bun run check`、
+このリポジトリ固有の検査は `bun run lint` で見る。CI はこの並びで回す。
+
+### 4. 乱択（`bun test/fuzz.mjs`）
+
+上の 53,413 件は**書いた形**を守るもので、書いていない形は守らない。
+結合の押し下げ・相関 EXISTS の脱相関のように「速くするために書き換える」変更は、
+書いていない形でだけ答えが変わるので、素直な参照実装（総当たりの JavaScript）と
+突き合わせる。値の 15% は NULL（三値論理はそこで壊れる）。
+
+```
+bun test/fuzz.mjs             # 既定の試行回数
+bun test/fuzz.mjs 1000        # 増やす
+bun test/fuzz.mjs 300 42      # 種を固定して同じ並びを再現する
+```
+
+### 5. 他ブラウザ（`bun test/cross-browser.mjs`）
+
+`browser-test.mjs` は Chrome DevTools Protocol を直に叩くので Chromium 系専用。
+README は Firefox / Safari 対応を謳っているので、そちらは Playwright に任せる。
+
+```
+bunx playwright install firefox webkit    # 一度だけ
+bun test/cross-browser.mjs                # firefox と webkit
+bun test/cross-browser.mjs firefox        # 1 つだけ
+```
+
+実体が入っていなければ「未実行」として飛ばす（失敗にはしない）。
 
 ## 1. 実ブラウザ・ヘッドレステスト（推奨・高信頼）
 

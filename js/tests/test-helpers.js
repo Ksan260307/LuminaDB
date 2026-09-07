@@ -110,7 +110,14 @@
       // ------------------------------------------------------------
       // 模型（JavaScript 側で組む期待値）を作るための小道具
       // ------------------------------------------------------------
-      const sum = (arr, f) => arr.reduce((s, x) => s + f(x), 0);
+      // SQL の SUM の模型。足す値が 1 つも無ければ NULL（v2.0 で標準へ戻した）。
+      // 0 を期待する場所は COALESCE(SUM(x), 0) と書いた側だけ
+      const sum = (arr, f) => {
+        const vals = arr.map(f).filter(v => v !== null && v !== undefined);
+        return vals.length === 0 ? null : vals.reduce((s, v) => s + v, 0);
+      };
+      // COALESCE(SUM(x), 0) と書いたクエリの相手
+      const sum0 = (arr, f) => { const s = sum(arr, f); return s === null ? 0 : s; };
       const cnt = (arr, f) => arr.filter(f).length;
       const uniq = (arr, f) => new Set(arr.map(f)).size;
       const byKey = (arr, keyf) => {
@@ -222,7 +229,7 @@
       return { T, q, t, check, ok, err, rowsOf, valsOf, oneOf, canon, same, differs, val,
                oneSafe, colSafe, idsSafe, keysSafe,
                eq, numEq, expect, expectNear, expectDeep, valNear, approx, mround,
-               sum, cnt, uniq, byKey, canaryClean,
+               sum, sum0, cnt, uniq, byKey, canaryClean,
                outside, upper, lower, alternating, spaced, wsPos, swap, tag,
                lit, insertRows, drop, cleanup };
     }

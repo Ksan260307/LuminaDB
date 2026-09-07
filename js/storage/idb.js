@@ -13,6 +13,18 @@
     const IDB_KEY_STORE = 'keys';
     const IDB_LEGACY_NAME = 'JSLiteDB'; // 旧ブランド名のDB（初回ロード時に移行）
 
+    // ここで投げるエラーは、そのまま画面（トーストと結果欄）に出る。
+    //
+    // 以前は日本語の直書きだったので、英語表示にしていても保存まわりだけ
+    // 日本語が出ていた。エンジンのエラーが常に英語なのとちょうど逆向きのねじれで、
+    // どちらの言語で使っていても、どこかで読めないメッセージに当たる状態だった。
+    //
+    // i18n.js はこのファイルより後に読まれるが、投げるのは実行時なので
+    // そのときには居る。居ない環境（ヘッドレスの SQL ランナー等）では
+    // 原文の日本語がそのまま出る — 訳が無いより読めるほうがよい、という
+    // i18nT() 自体の方針と同じ
+    const idbT = (ja, ...args) => (typeof i18nT === 'function') ? i18nT(ja, ...args) : ja;
+
     function initDB() {
         return new Promise((resolve, reject) => {
             const req = indexedDB.open(IDB_NAME, 2);
@@ -27,6 +39,13 @@
     }
 
     // --- 暗号化ヘルパー ---
+    // 保存を暗号化できるか。crypto.subtle はセキュアコンテキスト
+    // （https:// / localhost / file://）でしか生えない。
+    //
+    // 「古い環境では」と説明していたが、実際にいちばん多いのは
+    // **README が案内している python -m http.server に、同僚が LAN の IP で
+    // 繋いだとき**（http://192.168.x.x はセキュアコンテキストではない）。
+    // そのとき保存は黙って平文に落ちる。画面から見えるようにしておく
     const hasSubtleCrypto = typeof crypto !== 'undefined' && !!crypto.subtle;
     let cachedCryptoKey = null;
 
@@ -34,13 +53,25 @@
     // 行い、複数タブが同時に初期化しても鍵がひとつに定まるようにする
     async function getCryptoKey(idb) {
         if (cachedCryptoKey) return cachedCryptoKey;
+        // まず読む。以前はここへ来るたび**先に**鍵を生成してから
+        // 「既にあれば捨てる」をやっていた。起動のたびに要らない鍵を 1 本
+        // 作っていたことになる（生成そのものは安いが、順番として逆）。
+        const existing = await new Promise((resolve, reject) => {
+            const tx = idb.transaction(IDB_KEY_STORE, 'readonly');
+            const req = tx.objectStore(IDB_KEY_STORE).get('aes-key');
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+        if (existing) { cachedCryptoKey = existing; return cachedCryptoKey; }
+        // 無かったときだけ作る。ここは「読んで無ければ書く」を 1 つの
+        // トランザクションで行う（複数タブが同時に初期化しても鍵が 1 つに定まる）
         const fresh = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
         cachedCryptoKey = await new Promise((resolve, reject) => {
             const tx = idb.transaction(IDB_KEY_STORE, 'readwrite');
             const store = tx.objectStore(IDB_KEY_STORE);
             const req = store.get('aes-key');
             req.onsuccess = () => {
-                if (req.result) { resolve(req.result); }
+                if (req.result) { resolve(req.result); }        // 別タブに先を越された
                 else { store.put(fresh, 'aes-key'); resolve(fresh); }
             };
             req.onerror = () => reject(req.error);
@@ -156,14 +187,26 @@
     async function decryptRecord(idb, rec) {
         if (!rec) return undefined;
         if (!rec.__encrypted__) return rec.plain !== undefined ? rec.plain : rec;
-        if (!hasSubtleCrypto) throw new Error("暗号化されたスナップショットの復号には Web Crypto API（セキュアコンテキスト）が必要です。");
+        if (!hasSubtleCrypto) throw new Error(idbT('暗号化されたスナップショットの復号には Web Crypto API（セキュアコンテキスト）が必要です。'));
         const key = await getCryptoKey(idb);
         try {
             const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, key, rec.data);
             return deserializeDump(new TextDecoder().decode(plain));
         } catch (e) {
-            throw new Error("保存データの復号に失敗しました（データ破損または鍵の不一致）。'Clear DB' で初期化できます。");
+            throw new Error(idbT("保存データの復号に失敗しました（データ破損または鍵の不一致）。'Clear DB' で初期化できます。"));
         }
+    }
+
+    // 保存の途中経過を知りたい画面がいれば呼ぶ（無ければ何もしない）。
+    // luminaOnSaveProgress(done, total) を差し替えて使う
+    let saveProgressHook = null;
+    function setSaveProgressHook(fn) { saveProgressHook = typeof fn === 'function' ? fn : null; }
+
+    // 1 列ぶん進むごとに、イベントループへ 1 度手を離す。
+    // これが無いと保存中はクリックも再描画も通らない（実測で応答 2%）
+    async function saveYield(done, total) {
+        if (saveProgressHook) { try { saveProgressHook(done, total); } catch (e) { /* 表示の失敗で保存を止めない */ } }
+        await new Promise(r => setTimeout(r, 0));
     }
 
     async function saveDBLocked(dataObj) {
@@ -172,7 +215,7 @@
         // Web Locks が使える環境では、この読み取りから書き込みまでが直列化される
         const stored = await readStoredVersion(idb);
         if (stored !== dbSnapshotVersion) {
-            throw new Error("保存を中止しました: 別のタブ/ウィンドウがデータベースを更新しています。ページを再読み込みして最新の状態を取得してください。");
+            throw new Error(idbT('保存を中止しました: 別のタブ/ウィンドウがデータベースを更新しています。ページを再読み込みして最新の状態を取得してください。'));
         }
         const version = stored + 1;
         dataObj.__version__ = version;
@@ -195,7 +238,8 @@
         // 変更のあった列だけ暗号化する（暗号化は保存コストの大半を占める）。
         // 表のレコードには列データ以外（スキーマ・制約・文字列プール）を入れ、
         // 列データは 1 列 1 レコードに分ける
-        const records = [];
+        // [キー, 暗号文の約束] を集めて、最後にまとめて待つ
+        const pending = [];
         const colFps = Object.create(null);
         const writtenCols = [];
         for (const n of tableNames) {
@@ -212,9 +256,19 @@
                     writtenCols.push([n, c]);
                     wroteAnyCol = true;
                     // 文字列プールも列に属するので一緒に置く。表側に残すと
-                    // テキスト列のある表で毎回プール全体を書き直すことになる
-                    records.push([colKey(n, c), await encryptRecord(idb,
+                    // テキスト列のある表で毎回プール全体を書き直すことになる。
+                    //
+                    // 暗号化は 1 列ずつ await していた。crypto.subtle は非同期で
+                    // 別スレッドへ渡る仕組みなので、直列に待つと列数ぶん往復する。
+                    // 約束だけ集めておいて、あとでまとめて待つ
+                    pending.push([colKey(n, c), encryptRecord(idb,
                         { num: t.cols[c].num, meta: t.cols[c].meta, pool: (t.strPools || {})[c] || [] }, version)]);
+                    // 暗号化そのものは非同期でも、その手前の直列化
+                    // （JSON.stringify + 型付き配列の base64 化）は同期処理。
+                    // 42 万行の保存を実測すると 617ms のあいだ画面の応答は 2% で、
+                    // 事実上フリーズしていた。列ごとに 1 度手を離して、
+                    // 描画とクリックを通す（合計時間はほぼ変わらない）
+                    await saveYield(writtenCols.length, null);
                 }
             }
             // 表そのものの記述（列データ以外）を書く条件。
@@ -228,9 +282,13 @@
                 const shell = Object.create(null);
                 for (const k of Object.keys(t)) { if (k !== 'cols' && k !== 'strPools' && k !== 'strMaps') shell[k] = t[k]; }
                 shell.__cols__ = cols;
-                records.push([tableKey(n), await encryptRecord(idb, shell, version)]);
+                pending.push([tableKey(n), encryptRecord(idb, shell, version)]);
             }
         }
+        // ここで初めて待つ。列数が多いほど、直列に await していたときとの差が開く
+        const encrypted = await Promise.all(pending.map(([, p]) => p));
+        const records = pending.map(([k], i) => [k, encrypted[i]]);
+
         const metaRecord = await encryptRecord(idb, { __format__: CHUNK_FORMAT_V2, tables: fps, cols: colFps, catalog }, version);
         metaRecord.__format__ = CHUNK_FORMAT_V2;   // 復号せずに形式を判別できるよう外側にも置く
 
@@ -251,7 +309,7 @@
             tx.onerror = () => {
                 const err = tx.error;
                 if (err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''))) {
-                    reject(new Error("ブラウザのストレージ上限に達したため保存できません。不要な表を削除するか、SQL として書き出してください。"));
+                    reject(new Error(idbT('ブラウザのストレージ上限に達したため保存できません。不要な表を削除するか、SQL として書き出してください。')));
                 } else {
                     reject(err);
                 }
@@ -383,6 +441,44 @@
         }
     }
 
+    // このブラウザに残る LuminaDB の痕跡。「初期化」で消す対象の一覧。
+    //
+    // 表のデータは IndexedDB に AES-GCM で入っているが、
+    // **クエリの履歴・エディタのタブの中身・保存済みクエリ・パラメータの値**は
+    // localStorage に平文で入る。パラメータは「クエリに差し込む実データ」
+    // そのものなので、氏名や識別子がいちばん入りやすい場所でもある。
+    //
+    // clearDB() は以前スナップショットのストアだけを消していた。それでいて
+    // 画面には「このブラウザの保存データを削除し、初期状態へ戻しました」と
+    // 出していたので、端末を渡す前に押した人を裏切る形になっていた。
+    //
+    // 追加したキーの入れ忘れは tools/lint.mjs が見つける（js/ui/* に出てくる
+    // 'luminadb_*' が、この表か LOCAL_KEYS_KEEP のどちらかに載っていること）
+    // 下の 4 つは v1.48 から IndexedDB へ暗号化して置く（SQL には値がそのまま
+    // 書かれるので、表より素通しで残るという逆転が起きていた）。
+    // 旧版が残した平文を掃除するため、消す対象としては残しておく
+    const LOCAL_KEYS_CLEARED = [
+        'luminadb_query_history',   // 実行したクエリの履歴（editor.js。旧・平文）
+        'luminadb_editor_tabs',     // 開いていたタブと、その中の SQL（editor.js。旧・平文）
+        'luminadb_saved_queries',   // 名前を付けて残したクエリ（saved.js。旧・平文）
+        'luminadb_param_values',    // パラメータの値（params.js。旧・平文）
+        'luminadb_stmt_timeout'     // 文の時間上限（query-runner.js）
+    ];
+    // 暗号化した置き場（'secret:<名前>'）は IDB_STORE の中に居るので、
+    // clearDB の objectStore.clear() で一緒に消える。消し忘れが起きないよう、
+    // 別の入れ物へ移すときはここのコメントも一緒に直すこと
+    // 「データ」ではなく画面の設定なので、初期化しても残すもの。
+    // ここを消すと、データを消したい人が毎回 表示言語・配色・レイアウトを
+    // やり直すことになる（消したいのはそこではない）
+    const LOCAL_KEYS_KEEP = [
+        'luminadb_lang',            // 表示言語（i18n.js）
+        'luminadb_theme',           // 配色（theme.js）
+        'luminadb_editor_height',   // エディタの高さ（editor.js）
+        'luminadb_console_visible', // コンソールの開閉（console.js）
+        'luminadb_display_limit',   // 画面に出す件数（results.js）
+        'luminadb_er_zoom'          // スキーマ図の倍率（schema-insight.js）
+    ];
+
     async function clearDB() {
          const idb = await initDB();
          await new Promise((resolve, reject) => {
@@ -392,11 +488,87 @@
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
         });
+        // 暗号鍵も捨てる。残しても新しいデータを暗号化できるだけだが、
+        // 「消した」と言った以上、古いスナップショットを復号できる鍵を
+        // 置いていく理由が無い（次の保存で作り直される）
+        try {
+            await new Promise((resolve, reject) => {
+                const tx = idb.transaction(IDB_KEY_STORE, 'readwrite');
+                tx.objectStore(IDB_KEY_STORE).clear();
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+            cachedCryptoKey = null;
+        } catch (e) { /* 鍵ストアが無い古い形なら何もしなくてよい */ }
+        // localStorage 側（旧版が残した平文の履歴・タブ・保存済みクエリ・パラメータ）
+        try { LOCAL_KEYS_CLEARED.forEach(k => localStorage.removeItem(k)); }
+        catch (e) { /* プライベートモード等では元から書けていない */ }
+        // 画面が手元に持っている写しも捨てる。IndexedDB から消しても、
+        // 開いたままのページはメモリ上の履歴・タブを持ち続けてしまう
+        try { if (typeof window !== 'undefined' && typeof window.luminaSecretForget === 'function') window.luminaSecretForget(); }
+        catch (e) { /* 画面がまだ無ければ何もしなくてよい */ }
         dbSnapshotVersion = 0;
         storedFingerprints = Object.create(null);
         storedColFingerprints = Object.create(null);   // 表側と必ず一緒に捨てる
         lastSaveStats = { tables: 0, written: 0, skipped: 0, removed: 0, full: true };
     }
+
+    // 保存が暗号化されているか。画面（データ画面）が読んで、そのまま出す。
+    // ここが false になるのは「古い環境」ではなく、たいてい
+    // http:// の LAN アドレスで開いたとき。黙って平文になるのがいちばん困る
+    // ------------------------------------------------------------------
+    // 小さな値を、表と同じ鍵で暗号化して置く
+    //
+    //   表のデータは AES-GCM で保存しているのに、画面が覚えておく値は
+    //   localStorage に平文で入っていた。中でも**パラメータの値**は
+    //   「クエリに差し込む実データ」そのもので、氏名や識別子がいちばん
+    //   入りやすい場所なのに、いちばん無防備という逆転が起きていた。
+    //
+    //   スナップショットと同じストア・同じ鍵を使う（`secret:` を前置）。
+    //   初期化がストアごと消すので、消し忘れも起きない。
+    //   非同期になるが、これらは最初の描画に要らない値なので後から差し込める。
+    // ------------------------------------------------------------------
+    const secretKey = (name) => 'secret:' + name;
+
+    async function saveSecret(name, value) {
+        const idb = await initDB();
+        const rec = await encryptRecord(idb, value, 0);
+        await new Promise((resolve, reject) => {
+            const tx = idb.transaction(IDB_STORE, 'readwrite');
+            tx.objectStore(IDB_STORE).put(rec, secretKey(name));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    }
+
+    async function loadSecret(name) {
+        const idb = await initDB();
+        const rec = await new Promise((resolve, reject) => {
+            const tx = idb.transaction(IDB_STORE, 'readonly');
+            const req = tx.objectStore(IDB_STORE).get(secretKey(name));
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+        if (rec === undefined) return undefined;
+        // 鍵が変わっている・壊れている場合は「無かった」ことにする。
+        // 覚えていた値が読めないだけなので、止める理由が無い
+        try { return await decryptRecord(idb, rec); } catch (e) { return undefined; }
+    }
+
+    window.luminaSaveSecret = saveSecret;
+    window.luminaLoadSecret = loadSecret;
+    // 保存の途中経過を受け取る差し込み口（data-io.js が「保存中…」を出すのに使う）
+    window.luminaSetSaveProgressHook = setSaveProgressHook;
+
+    window.luminaStorageEncrypted = () => hasSubtleCrypto;
+    // 使用量・上限・永続化の状態を画面から読めるようにする。
+    // これまで LuminaDB.status() 経由でしか取れず、UI は一度も出していなかった。
+    // ブラウザDBがいちばん多く失敗するのは容量なので、壁に当たる前に見せる
+    window.luminaStorageInfo = getStorageInfo;
+    window.luminaRequestPersistence = requestPersistence;
+
+    window.luminaLocalKeysCleared = LOCAL_KEYS_CLEARED;
+    window.luminaLocalKeysKept = LOCAL_KEYS_KEEP;
 
     // --- Auto Save ---
     let autoSaveTimer = null;
@@ -412,6 +584,8 @@
                 await saveDB(db.exportForIDB());
                 if (typeof window.refreshStorageState === 'function') window.refreshStorageState();
                 console.log("Database auto-saved.");
+                // 画面の状態表示へ「いつ書けたか」を渡す（時刻が出る）
+                if (typeof luminaNoteSaved === 'function') luminaNoteSaved();
             } catch (e) {
                 console.error("Auto-save error:", e);
                 if (typeof showToast === 'function') showToast(`自動保存に失敗しました: ${e.message}`, true);
@@ -430,7 +604,10 @@
         autoSaveTimer = null;
         if (isTesting || db.inTransaction) return false;
         saveDB(db.exportForIDB())
-            .then(() => console.log("Database auto-saved (flush)."))
+            .then(() => {
+                console.log("Database auto-saved (flush).");
+                if (typeof luminaNoteSaved === 'function') luminaNoteSaved();
+            })
             .catch(e => console.error("Auto-save flush error:", e));
         return true;
     }
@@ -475,7 +652,12 @@
     // ========================================================================
     const BACKUP_FORMAT = 'luminadb-backup';
 
-    // 現在のDBをバックアップ用の JSON 文字列にする
+    // 現在のDBをバックアップ用の JSON 文字列にする。
+    //
+    // 保存済みクエリ（画面側の資産）も一緒に入れる。ファイルは「別の端末で
+    // 開き直す」ための持ち運び手段なので、データだけ運べてクエリが置き去りに
+    // なると、移った先で作り直す羽目になる。エンジンのダンプ（payload）とは
+    // 別の階層に置くので、古いファイルを読んでも新しいファイルを古い版で読んでも壊れない
     function serializeBackup(dump) {
         const meta = {
             __format__: BACKUP_FORMAT,
@@ -483,6 +665,11 @@
             __created_at__: new Date().toISOString(),
             payload: dump
         };
+        try {
+            const saved = (typeof window !== 'undefined' && typeof window.luminaExportSavedQueries === 'function')
+                ? window.luminaExportSavedQueries() : null;
+            if (saved) meta.__saved_queries__ = saved;
+        } catch (e) { /* 画面側が無い（ライブラリ利用・テスト）ならデータだけ書く */ }
         return serializeDump(meta);
     }
 
@@ -490,10 +677,19 @@
     function parseBackup(text) {
         let obj;
         try { obj = deserializeDump(String(text)); }
-        catch (e) { throw new Error("バックアップの解析に失敗しました（JSON として読めません）。"); }
+        catch (e) { throw new Error(idbT('バックアップの解析に失敗しました（JSON として読めません）。')); }
         if (!obj || obj.__format__ !== BACKUP_FORMAT || !obj.payload) {
-            throw new Error("LuminaDB のバックアップファイルではありません。");
+            throw new Error(idbT('LuminaDB のバックアップファイルではありません。'));
         }
+        // 同梱された保存済みクエリは**足す**（手元のものを消さない）。
+        // ここで失敗しても表の復元は続ける — データの復元がクエリの都合で
+        // 止まるのは本末転倒なので、握り潰してよい唯一の場所
+        try {
+            if (obj.__saved_queries__ && typeof window !== 'undefined'
+                && typeof window.luminaImportSavedQueries === 'function') {
+                window.luminaImportSavedQueries(obj.__saved_queries__);
+            }
+        } catch (e) { /* 画面側が無い環境では何もしない */ }
         return obj.payload;
     }
 
@@ -573,12 +769,19 @@
                             .catch(e => console.error('Auto-reload failed:', e));
                         return;
                     }
+                    // 直し方は「データ ▸ このブラウザ ▸ 読み込む」。
+                    // 以前は 'Load DB' と案内していたが、その名前のボタンは
+                    // v1.34 で無くなっており、画面のどこを探しても見つからなかった。
+                    //
+                    // それに、消えるトーストで消えない状態を伝えていたのも誤りだった。
+                    // 3 秒後には「自分が古い写しを見ている」ことを示すものが
+                    // 画面から消え、そのまま書き込むと 2 つのタブが黙って分かれる。
+                    // 状態は帯として出しっぱなしにし、書き込みの前に一度止める
                     if (typeof logConsole === 'function') {
-                        logConsole('info', `別のタブがデータベースを更新しました (v${msg.version})`, 'Load DB で最新の状態を取得できます');
+                        logConsole('warn', `別のタブがデータベースを更新しました (v${msg.version})`,
+                            'データ画面の「読み込む」で最新を取り込めます');
                     }
-                    if (typeof showToast === 'function') {
-                        showToast('別のタブがデータベースを更新しました。Load DB で最新を取得してください。', true);
-                    }
+                    if (typeof luminaSetStaleState === 'function') luminaSetStaleState(msg.version);
                 }
             };
         } catch (e) { syncChannel = null; }

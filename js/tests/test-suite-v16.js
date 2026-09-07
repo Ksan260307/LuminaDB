@@ -296,9 +296,9 @@
       T.push({ name: 'XL-C groupby region×tier full', fn: () => {
           const r = db.executeQuery("SELECT c.region AS region, c.tier AS tier, COUNT(*) AS n FROM xl_item i JOIN xl_ord o ON i.oid = o.id JOIN xl_cust c ON o.cid = c.id GROUP BY c.region, c.tier ORDER BY c.region, c.tier");
           if (r.error) return false;
-          const g = groupBy(FLAT, x => x.region + '' + x.tier);
+          const g = groupBy(FLAT, x => x.region + '\u0001' + x.tier);
           const exp = [...g.keys()].sort().map(k => `${k}:${g.get(k).length}`).join('|');
-          return r.data.map(x => `${x.region}${x.tier}:${x.n}`).join('|') === exp;
+          return r.data.map(x => `${x.region}\u0001${x.tier}:${x.n}`).join('|') === exp;
       }});
       // C4. LEFT / FULL OUTER を絡めた結合（未発注顧客を含む）
       push('XL-C left join all cust', "SELECT COUNT(*) AS c FROM xl_cust c LEFT JOIN xl_ord o ON c.id = o.cid",
@@ -409,7 +409,7 @@
           const r = db.executeQuery("SELECT c.region AS region, c.tier AS tier, COUNT(*) AS n FROM xl_ord o JOIN xl_cust c ON o.cid = c.id GROUP BY ROLLUP(c.region, c.tier)");
           if (r.error) return false;
           const rows = ORD.map(o => custById[o.cid]);
-          const pairs = new Set(rows.map(c => c.region + '' + c.tier)).size;
+          const pairs = new Set(rows.map(c => c.region + '\u0001' + c.tier)).size;
           const regs = new Set(rows.map(c => c.region)).size;
           return r.data.length === pairs + regs + 1 && r.data.some(x => x.region === null && x.tier === null && x.n === ORD.length);
       }});
@@ -417,7 +417,7 @@
           const r = db.executeQuery("SELECT c.region AS region, c.tier AS tier, COUNT(*) AS n FROM xl_ord o JOIN xl_cust c ON o.cid = c.id GROUP BY CUBE(c.region, c.tier)");
           if (r.error) return false;
           const rows = ORD.map(o => custById[o.cid]);
-          const pairs = new Set(rows.map(c => c.region + '' + c.tier)).size;
+          const pairs = new Set(rows.map(c => c.region + '\u0001' + c.tier)).size;
           const regs = new Set(rows.map(c => c.region)).size;
           const tiers = new Set(rows.map(c => c.tier)).size;
           return r.data.length === pairs + regs + tiers + 1;

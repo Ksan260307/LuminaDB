@@ -111,19 +111,184 @@
     // サイドバーの 1 行。保存待ちがあるかどうかで色と文言を変える。
     // 保存ボタンをモーダルへ移したので、「まだ書けていない変更があるか」は
     // ここだけが伝える情報になる
+    // 「いま何列目を書いているか」。保存中だけ数字が入る
+    let saveProgressCols = 0;
+    let saveInFlight = false;
+    // 最後に書き終えた時刻。「自動保存されている」ことは書いてあったが、
+    // **いつ**書けたのかはどこにも出ていなかった。
+    // 30 分作業したあと「最後に保存されたのはいつか」を知る手立てが無い
+    let lastSavedAt = null;
+    window.luminaNoteSaved = function () { lastSavedAt = new Date(); refreshStorageState(); };
+
     function refreshStorageState() {
         const line = document.getElementById('storageStateLine');
         if (!line) return;
         const pending = (typeof hasUnsavedChanges === 'function') && hasUnsavedChanges();
         const dot = line.querySelector('span');
         const text = line.querySelector('span:last-child');
-        if (dot) dot.className = `inline-block w-1.5 h-1.5 rounded-full shrink-0 ${pending ? 'bg-amber-500' : 'bg-green-500'}`;
-        if (text) text.textContent = pending ? i18nT('このブラウザへ保存中…') : i18nT('このブラウザへ自動保存');
-        line.title = pending
+        // トランザクションを開いているあいだ、自動保存は**完全に止まる**
+        // （未コミットの状態を永続化しないため）。それは正しいのだが、
+        // 画面には何も出ていなかったので、BEGIN のまま何時間か作業して
+        // 「自動保存だと思っていたのに何も保存されていない」が起こり得た
+        if (db.inTransaction) {
+            if (dot) dot.className = 'inline-block w-1.5 h-1.5 rounded-full shrink-0 bg-amber-500';
+            if (text) text.textContent = i18nT('トランザクション中（自動保存は止まっています）');
+            line.title = i18nT('COMMIT または ROLLBACK までは、このブラウザへ書き込みません。未コミットの状態を残さないためです。');
+            return;
+        }
+        // 実際に書いている最中は、そう出す。
+        // 大きい表では 1 秒近く掛かるので、「止まった」と「書いている」を区別できないと困る
+        const busy = saveInFlight;
+        if (dot) dot.className = `inline-block w-1.5 h-1.5 rounded-full shrink-0 ${busy ? 'bg-blue-500 animate-pulse' : pending ? 'bg-amber-500' : 'bg-green-500'}`;
+        if (text) {
+            text.textContent = busy
+                ? i18nT('保存しています…（{0} 列）', saveProgressCols.toLocaleString())
+                : pending ? i18nT('このブラウザへ保存中…')
+                : lastSavedAt ? i18nT('このブラウザへ自動保存 · {0}', lastSavedAt.toLocaleTimeString())
+                : i18nT('このブラウザへ自動保存');
+        }
+        line.title = busy
+            ? i18nT('このブラウザ（IndexedDB）へ書き込んでいます。大きい表では少し時間が掛かります。')
+            : pending
             ? i18nT('変更を検知しました。まもなくこのブラウザ（IndexedDB）へ書き込みます。Ctrl + S で今すぐ保存できます。')
             : i18nT('変更は 1 秒後にこのブラウザ（IndexedDB）へ自動保存されます。Ctrl + S で今すぐ保存できます。');
     }
     window.refreshStorageState = refreshStorageState;
+
+    // ------------------------------------------------------------------
+    // 別のタブが先に保存したときの状態。
+    //
+    // 消えるトーストで消えない状態を伝えていたので、3 秒後には手掛かりが
+    // 画面から消え、そのまま書き込むと 2 つのタブが黙って分かれていた
+    // （実測: tab-2 が id 99 を入れた直後に tab-1 が id 98 を入れて、
+    //   tab-1 は 98 だけを持つ状態になった）。
+    // 帯で出し続け、書き込む前に一度止める
+    // ------------------------------------------------------------------
+    let staleVersion = null;
+    function luminaIsStale() { return staleVersion !== null; }
+    window.luminaIsStale = luminaIsStale;
+
+    function renderStaleBar() {
+        const bar = document.getElementById('staleBar');
+        if (!bar) return;
+        if (staleVersion === null) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
+        bar.innerHTML = '';
+        const msg = document.createElement('span');
+        msg.textContent = i18nT('別のタブがこのブラウザのデータを更新しました（v{0}）。いま画面に出ているのは古い写しです。', staleVersion);
+        const load = document.createElement('button');
+        load.type = 'button';
+        load.className = 'shrink-0 border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 px-2 py-1 rounded';
+        load.textContent = i18nT('最新を読み込む');
+        load.addEventListener('click', () => { const b = document.getElementById('loadIdbBtn'); if (b) b.click(); });
+        const keep = document.createElement('button');
+        keep.type = 'button';
+        keep.className = 'shrink-0 text-amber-800 underline hover:no-underline';
+        keep.textContent = i18nT('このまま続ける');
+        keep.title = i18nT('読み込まずに続けます。この先の書き込みは、別のタブの変更を含まない状態の上に積まれます。');
+        keep.addEventListener('click', () => luminaSetStaleState(null));
+        bar.append(msg, load, keep);
+        bar.classList.remove('hidden');
+    }
+
+    function luminaSetStaleState(version) {
+        staleVersion = (typeof version === 'number') ? version : null;
+        renderStaleBar();
+    }
+    window.luminaSetStaleState = luminaSetStaleState;
+    window.renderStaleBar = renderStaleBar;
+
+    // 読み込み直したら解消する
+    const _loadBtn = document.getElementById('loadIdbBtn');
+    if (_loadBtn) _loadBtn.addEventListener('click', () => setTimeout(() => luminaSetStaleState(null), 0));
+
+    // 保存前の変更を抱えたまま閉じようとしたら引き止める。
+    //
+    // 自動保存は 1 秒後なので、書いた直後に閉じるとその 1 秒が落ちる。
+    // トランザクション中は自動保存が**完全に止まる**ので、
+    // BEGIN のまま閉じると、その間の作業はまるごと消える。
+    // ブラウザは文面を選べない（既定の確認文になる）が、
+    // 「本当に閉じるか」を訊くこと自体に意味がある
+    window.addEventListener('beforeunload', (e) => {
+        if (typeof isTesting !== 'undefined' && isTesting) return;
+        const risky = db.inTransaction
+            || ((typeof hasUnsavedChanges === 'function') && hasUnsavedChanges());
+        if (!risky) return;
+        e.preventDefault();
+        e.returnValue = '';
+    });
+
+    // ストレージ層から進捗を受け取る。列を 1 つ書き終えるごとに呼ばれる
+    if (typeof luminaSetSaveProgressHook === 'function') {
+        luminaSetSaveProgressHook((done) => {
+            saveInFlight = true;
+            saveProgressCols = done;
+            refreshStorageState();
+            // 書き終えたあと「保存しています…」が残らないよう、少し後に戻す
+            clearTimeout(window.__luminaSaveDoneTimer);
+            window.__luminaSaveDoneTimer = setTimeout(() => {
+                saveInFlight = false; saveProgressCols = 0; refreshStorageState();
+            }, 400);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 保存領域の使用量・上限・永続化の状態。
+    //
+    // getStorageInfo() は前からあったが、読んでいたのは LuminaDB.status() だけで
+    // 画面には一度も出していなかった。ブラウザ内データベースがいちばん多く
+    // 失敗するのは容量なのに、「保存に失敗しました（上限）」で初めて知る形だった。
+    //
+    // 永続化（navigator.storage.persist）も同じで、要求する経路が JS API にしか
+    // 無かった。要求していない領域は、ブラウザが空き容量の都合で**予告なく捨てられる**。
+    // 押せる場所を置いて、いまどちらなのかを常に出す
+    // ------------------------------------------------------------------
+    const fmtBytes = (n) => {
+        if (n === null || n === undefined) return '—';
+        const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+        let i = 0, v = Number(n);
+        while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+        return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${u[i]}`;
+    };
+
+    async function refreshStorageQuota() {
+        const line = document.getElementById('idbQuotaLine');
+        const btn = document.getElementById('persistBtn');
+        if (!line) return;
+        let info = null;
+        try { info = (typeof luminaStorageInfo === 'function') ? await luminaStorageInfo() : null; }
+        catch (e) { info = null; }
+        if (!info || !info.supported) {
+            line.textContent = i18nT('このブラウザは使用量を教えてくれません。');
+            if (btn) btn.classList.add('hidden');
+            return;
+        }
+        const pct = info.usagePercent;
+        line.textContent = i18nT('保存領域: {0} / {1} を使用（{2}%）。{3}',
+            fmtBytes(info.usage), fmtBytes(info.quota), pct === null ? '—' : pct,
+            info.persisted ? i18nT('この領域は保持されます。') : i18nT('空き容量が減ると、ブラウザに消される場合があります。'));
+        // 8 割を超えたら色を変える（数字だけだと気づかない）
+        line.className = (pct !== null && pct >= 80)
+            ? 'text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1'
+            : 'text-xs text-gray-500 mt-1';
+        if (btn) btn.classList.toggle('hidden', !!info.persisted);
+    }
+    window.refreshStorageQuota = refreshStorageQuota;
+
+    (function bindPersistButton() {
+        const btn = document.getElementById('persistBtn');
+        if (!btn) return;
+        btn.addEventListener('click', async () => {
+            try {
+                const granted = (typeof luminaRequestPersistence === 'function') ? await luminaRequestPersistence() : false;
+                showToast(granted
+                    ? i18nT('この保存領域は保持されるようになりました。')
+                    : i18nT('ブラウザが保持を認めませんでした。大事なデータはファイルにも保存してください。'), !granted);
+            } catch (e) {
+                showToast(i18nT('保持を申請できませんでした: {0}', e.message), true);
+            }
+            refreshStorageQuota();
+        });
+    })();
 
     function refreshStorageInfo() {
         refreshStorageState();
@@ -136,6 +301,23 @@
                 : i18nT('このセッションではまだ手動保存していません（自動保存は動いています）');
             line.textContent = i18nT('いまのデータ: {0} 表 / {1} 行 — {2}', tables, rows.toLocaleString(), saved);
         }
+        // 暗号化されているかを必ず出す。
+        //
+        // 保存は Web Crypto が使えないと黙って平文へ落ちる。落ちるのは
+        // 「古い環境」ではなく、README が案内している python -m http.server に
+        // 同僚が LAN の IP（http://192.168.x.x）で繋いだとき — つまり
+        // 社内で配って使う、いちばん普通の形。画面に出ていなければ気づけない
+        const enc = document.getElementById('idbCryptoLine');
+        if (enc) {
+            const on = (typeof luminaStorageEncrypted === 'function') ? luminaStorageEncrypted() : true;
+            enc.textContent = on
+                ? i18nT('このブラウザでは保存データを暗号化しています（AES-GCM）。')
+                : i18nT('暗号化せずに保存しています。https:// か localhost で開くと暗号化されます。');
+            enc.className = on
+                ? 'text-xs text-gray-500 mt-1'
+                : 'text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1';
+        }
+        refreshStorageQuota();
         updateFileLabel();
     }
     window.refreshStorageInfo = refreshStorageInfo;
@@ -168,7 +350,27 @@
       });
     });
 
+    // 消える中身を数で並べる。押す前に「これは消してよい量か」を判断できるように
+    function renderClearSummary() {
+      const box = document.getElementById('clearSummary');
+      if (!box) return;
+      const tables = Object.keys(db.tables).filter(t => !t.startsWith('__tmp_'));
+      const rows = tables.reduce((a, t) => a + (db.tables[t].rowCount || 0), 0);
+      const views = Object.keys(db.views || {}).length;
+      const saved = (typeof loadSavedQueries === 'function' ? loadSavedQueries() : []).length;
+      const hist = (typeof loadQueryHistory === 'function' ? loadQueryHistory() : []).length;
+      const items = [
+          i18nT('表 {0} 個 · 行 {1} 件', tables.length.toLocaleString(), rows.toLocaleString()),
+          i18nT('ビュー {0} 個', views.toLocaleString()),
+          i18nT('保存済みクエリ {0} 本 · 履歴 {1} 本', saved.toLocaleString(), hist.toLocaleString())
+      ];
+      box.innerHTML = '';
+      items.forEach(t => { const li = document.createElement('li'); li.textContent = '· ' + t; box.appendChild(li); });
+    }
+    window.renderClearSummary = renderClearSummary;
+
     document.getElementById('clearIdbBtn').addEventListener('click', () => {
+      renderClearSummary();
       openModal('clearConfirmModal');
     });
 
@@ -180,7 +382,7 @@
       currentResultData = null;
       renderTree();
       els.resArea.innerHTML = `<div class="m-auto text-gray-500 text-sm">${i18nT('クエリを実行すると、ここに結果が出ます。')}</div>`;
-      showToast(i18nT('このブラウザの保存データを削除し、初期状態へ戻しました。'));
+      showToast(i18nT('このブラウザの保存データ・履歴・保存済みクエリ・パラメータをすべて削除し、初期状態へ戻しました。'));
       closeModal('clearConfirmModal');
     });
 
@@ -189,13 +391,32 @@
     // 巨大な 1 本の文字列を作らずに済む（Blob は断片をそのまま連結できる）
     function downloadText(text, filename, mime) {
         const blob = new Blob(Array.isArray(text) ? text : [text], { type: `${mime};charset=utf-8;` });
+        downloadBlob(blob, filename);
+    }
+
+    // Blob を 1 本のファイルとして落とす。書き出しは全部ここを通す。
+    //
+    // 以前は a.click() の直後に URL.revokeObjectURL(url) を呼んでいた。
+    // Chrome は間に合うが、**Firefox は取得が始まる前に URL が失効して
+    // 0 バイトのファイルになる**ことがある。README は Firefox / Safari 対応を
+    // 謳っている一方、テストはヘッドレス Chrome / Edge しか回していないので、
+    // この種の差はテストに映らない。
+    // <a> を DOM へ挿してから押し、次のタスクで外して捨てる
+    function downloadBlob(blob, filename) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
         a.download = filename;
+        a.rel = 'noopener';
+        a.style.display = 'none';
+        document.body.appendChild(a);
         a.click();
-        URL.revokeObjectURL(url);
+        setTimeout(() => {
+            try { a.remove(); } catch (e) { /* 既に外れていれば何もしない */ }
+            URL.revokeObjectURL(url);
+        }, 1000);
     }
+    window.luminaDownloadBlob = downloadBlob;
 
     // ------------------------------------------------------------------
     // ディスク上のファイルとして開く / 保存する（File System Access API）
@@ -304,6 +525,8 @@
             el.classList.toggle('hidden', !currentFileHandle);
         }
         if (saveBtn) saveBtn.disabled = !currentFileHandle;
+        // ブラウザのタブ名にもファイル名を出す（複数タブの見分けが付くように）
+        if (typeof refreshDocumentTitle === 'function') refreshDocumentTitle();
         const name = document.getElementById('openFileName');
         if (name) {
             name.textContent = currentFileHandle
@@ -454,9 +677,27 @@
        const count = isNaN(inputVal) || inputVal < 1 ? 10000 : inputVal;
 
        try {
+           const before = db.tables[tbl] ? db.tables[tbl].rowCount : 0;
            const generatedCount = db.generateDummyData(tbl, count);
            renderTree();
-           showToast(i18nT('{0}行のデータを {1} に追加しました。', generatedCount.toLocaleString(), tbl));
+           // 「{0}行」と詰まっていたので、他の文言に合わせて空ける
+           showToast(i18nT('{0} 行のデータを {1} に追加しました（{2} → {3} 行）。',
+               generatedCount.toLocaleString(), tbl,
+               before.toLocaleString(), (before + generatedCount).toLocaleString()), false, {
+               // 混ぜたダミー行だけを取り消せるようにする。
+               // 既定は「users に 10,000 行」なので、初めて触った人が
+               // 眺めていたサンプルが 1 クリックで埋まっていた
+               label: i18nT('元に戻す'),
+               fn: () => {
+                   const back = db.executeQuery(`DELETE FROM ${tbl} WHERE __rowid__ > ${before}`);
+                   if (back && back.error) {
+                       showToast(i18nT('戻せませんでした: {0}', back.error), true);
+                       return;
+                   }
+                   renderTree(); triggerAutoSave();
+                   showToast(i18nT('足したダミー行を取り消しました。'));
+               }
+           });
            triggerAutoSave();
        } catch (err) {
            showToast(i18nT('データ生成失敗: {0}', err.message), true);
@@ -465,85 +706,21 @@
        });
     });
 
-    // CSV の取り込み先セレクトで「新しい表を作る」を選んだときだけ表名の入力欄を出す
-    const CSV_NEW_TABLE = '__new__';
-    function syncCsvNewTableRow() {
-        const row = document.getElementById('csvNewTableRow');
-        const sel = document.getElementById('csvTableSelect');
-        if (!row || !sel) return;
-        const on = sel.value === CSV_NEW_TABLE;
-        row.classList.toggle('hidden', !on);
-        row.classList.toggle('flex', on);
-    }
-    const csvSelEl = document.getElementById('csvTableSelect');
-    if (csvSelEl) csvSelEl.addEventListener('change', syncCsvNewTableRow);
-
-    // CSV テキストを取り込む。ファイル選択とドラッグ&ドロップの共通経路。
-    // パーサは LuminaDB.importCSV（RFC 4180 準拠。引用符内のカンマ・改行を正しく扱い、
-    // 列ごとに型を推定する）へ委ねる。従来この画面は独自の簡易パーサを持っており、
-    // 引用符の中に改行があると行が壊れていた
-    function runCsvImport(text, label, forcedTable) {
-        const sel = document.getElementById('csvTableSelect');
-        const chosen = forcedTable || (sel ? sel.value : '');
-        const replace = !!(document.getElementById('csvReplaceChk') || {}).checked;
-        let table = chosen, create = false;
-        if (chosen === CSV_NEW_TABLE) {
-            const nameEl = document.getElementById('csvNewTableName');
-            table = (nameEl ? nameEl.value : '').trim();
-            create = true;
-            if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) {
-                showImportLog([i18nT('新しい表の名前を英数字とアンダースコアで入力してください（先頭は英字か _）。')], true);
-                showToast(i18nT('新しい表の名前が不正です。'), true);
-                return { error: 'invalid table name' };
-            }
-            if (db.tables[table.toLowerCase()]) {
-                showImportLog([i18nT('表 \'{0}\' はすでにあります。取り込み先から選ぶか、別の名前にしてください。', table)], true);
-                showToast(i18nT('表 \'{0}\' はすでに存在します。', table), true);
-                return { error: 'table exists' };
-            }
-        }
-        if (!table) {
-            showImportLog([i18nT('取り込み先の表が選ばれていません。')], true);
-            showToast(i18nT('取り込み先の表が選ばれていません。'), true);
-            return { error: 'no table' };
-        }
-
-        const res = LuminaDB.importCSV(text, table, { create, replace });
-        renderTree();
-        if (res && res.error) {
-            showImportLog([i18nT('{0}: 取り込みに失敗しました。', label), `→ ${res.error}`], true);
-            showToast(i18nT('取り込みに失敗しました: {0}', res.error), true);
-            return res;
-        }
-        const n = (res && res.rows) || 0;
-        const cols = (res && res.columns) ? res.columns.join(', ') : '';
-        showImportLog([
-            i18nT('{0}: {1} 行を {2} に取り込みました{3}。', label, n.toLocaleString(), table, create ? '（表を新規作成）' : ''),
-            cols ? i18nT('列: {0}', cols) : ''
-        ].filter(Boolean), false);
-        showToast(i18nT('{0} 行を {1} に取り込みました。', n.toLocaleString(), table));
-        if (n > 0) triggerAutoSave();
-        return res;
-    }
-
-    document.getElementById('execCsvImportBtn').addEventListener('click', (e) => {
-        const fileInput = document.getElementById('csvFileInput');
-        const file = fileInput.files[0];
-        clearImportLog();
-        if (!file) {
-            showImportLog([i18nT('CSV ファイルが選ばれていません。')], true);
-            return showToast(i18nT('CSVファイルが選択されていません。'), true);
-        }
-        const btn = e.currentTarget;
-        const reader = new FileReader();
-        reader.onload = (event) => {
-            runWithBusy(btn, i18nT('取り込み中…'), () => {
-                runCsvImport(event.target.result, file.name);
-                fileInput.value = '';
-            });
-        };
-        reader.readAsText(file);
-    });
+    // CSV の取り込みは csv-import.js（取り込み画面）が受け持つ。
+    // ここには入口だけを置く: ファイルを選んだら、読まずにそのまま渡す。
+    // 以前はこの画面が readAsText で直接読んでいたが、符号化を指定できないので
+    // Excel が書く Shift_JIS の CSV が黙って文字化けしたまま表になっていた
+    (function initCsvEntry() {
+        const btn = document.getElementById('csvChooseBtn');
+        const input = document.getElementById('csvFileInput');
+        if (!btn || !input) return;
+        btn.addEventListener('click', () => { clearImportLog(); input.click(); });
+        input.addEventListener('change', () => {
+            const file = input.files && input.files[0];
+            input.value = '';   // 同じファイルを続けて選び直せるように
+            if (file && typeof openCsvImport === 'function') openCsvImport(file);
+        });
+    })();
 
     // ============================================================================
     // ドラッグ&ドロップ取り込み（.sql / .csv）
@@ -566,11 +743,15 @@
             const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
             if (!file) return;
             clearImportLog();
+            // CSV は取り込み画面（プレビュー）へ回す。ここで直接読むと
+            // 文字コードを UTF-8 に決め打ちすることになり、Shift_JIS の
+            // ファイルが黙って文字化けしたまま表になる
+            if (/\.(csv|tsv|txt)$/i.test(file.name) && typeof openCsvImport === 'function') {
+                openCsvImport(file);
+                return;
+            }
             const reader = new FileReader();
-            reader.onload = (ev) => {
-                if (/\.csv$/i.test(file.name)) runCsvImport(ev.target.result, file.name);
-                else runSqlImport(ev.target.result, file.name);
-            };
+            reader.onload = (ev) => runSqlImport(ev.target.result, file.name);
             reader.readAsText(file);
         });
     })();
@@ -585,27 +766,73 @@
         return currentResultData || [];
     }
 
-    // RFC 4180: 引用符が要るのは 区切り文字 / 引用符 / 改行 を含むときだけ。
-    // NULL は「引用符なしの空欄」、空文字は `""` として書き分ける（往復で区別が付く）
-    function csvCell(v) {
-        if (v === null || v === undefined) return '';
-        const s = String(v);
-        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    // 表計算の数式として実行されうるセルか。
+    //
+    // `=` `+` `-` `@` タブ 復帰 で始まる**文字列**は、Excel / Google スプレッドシート /
+    // LibreOffice が数式として評価する。README は「Excel が書いた CSV を取り込む」用途を
+    // 看板にしている＝**書き出した先も Excel** なので、利用者のデータに `=1+1` や
+    // `=HYPERLINK(...)` が入っていれば、開いた人の環境でそれが走る。
+    //
+    // 数値そのもの（-5 や 0.3）と、数値に見える文字列は**除く**。ここを分けないと
+    // 負数が全部テキスト扱いになり、書き出した表で合計が取れなくなる
+    // ——数式を止めるつもりでデータを壊しては本末転倒
+    function csvNeedsFormulaGuard(v, s) {
+        if (typeof v === 'number' || typeof v === 'boolean') return false;
+        if (!/^[=+\-@\t\r]/.test(s)) return false;
+        // '-5' '+3.5' '-1e10' のような素の数値表記は数式ではない
+        if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) return false;
+        return true;
     }
 
-    document.getElementById('exportCsvBtn').addEventListener('click', () => {
+    // RFC 4180: 引用符が要るのは 区切り文字 / 引用符 / 改行 を含むときだけ。
+    // NULL は「引用符なしの空欄」、空文字は `""` として書き分ける（往復で区別が付く）
+    // タブ・CR・LF 以外の C0 制御文字。CHAR(0) や CHAR(7) で作れてしまい、
+    // CSV へ出すと Excel は NUL でそのセルを切り、ほかの道具は行ごと落とす。
+    // 値は書き換えず（勝手に直すほうが危ない）、書き出したあとに何件あったかを言う
+    // eslint-disable-next-line no-control-regex
+    const CSV_CTRL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+    let csvCtrlCells = 0;
+    function csvCell(v) {
+        if (v === null || v === undefined) return '';
+        let s = String(v);
+        if (CSV_CTRL.test(s)) csvCtrlCells++;
+        if (csvNeedsFormulaGuard(v, s)) s = '\t' + s;
+        return /[",\r\n\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    }
+
+    // CSV の組み立ては行数に比例した同期処理。20 万行 60 列で 6.2MB / 674ms かかり、
+    // そのあいだ画面は止まる（保存側は v1.47 で刻んだが、書き出しは手つかずだった）。
+    // 5,000 行ごとに一度手を離して、描画とクリックを通す。
+    // Blob へ渡す配列は最後にまとめるので、文字列の連結は 1 回で済む
+    const CSV_CHUNK_ROWS = 5000;
+    async function buildCsvChunks(rows, headers, onProgress) {
+        csvCtrlCells = 0;
+        const out = [headers.map(csvCell).join(',')];
+        for (let i = 0; i < rows.length; i++) {
+            out.push(headers.map(h => csvCell(rows[i][h])).join(','));
+            if ((i + 1) % CSV_CHUNK_ROWS === 0) {
+                if (onProgress) onProgress(i + 1, rows.length);
+                await new Promise(r => setTimeout(r, 0));
+            }
+        }
+        return out;
+    }
+
+    document.getElementById('exportCsvBtn').addEventListener('click', async () => {
         const rows = exportRows();
         if (!rows || rows.length === 0) return;
         const headers = Object.keys(rows[0]);
-        const csvRows = [headers.map(csvCell).join(',')];
-        for (const row of rows) csvRows.push(headers.map(h => csvCell(row[h])).join(','));
+        const big = rows.length > CSV_CHUNK_ROWS;
+        if (big) showToast(i18nT('{0} 行を CSV にしています…', rows.length.toLocaleString()));
+        const csvRows = await buildCsvChunks(rows, headers,
+            (done, total) => { if (typeof setProgress === 'function') setProgress(done, total); });
         const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csvRows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `luminadb_export.csv`;
-        a.click();
-        URL.revokeObjectURL(url);
+        downloadBlob(blob, `luminadb_export.csv`);
+        if (big) showToast(i18nT('{0} 行を CSV へ書き出しました。', rows.length.toLocaleString()));
+        if (csvCtrlCells > 0) {
+            showToast(i18nT('{0} 個のセルに制御文字（CHAR(0) など）が入っています。Excel はそこでセルを切ります。',
+                            csvCtrlCells.toLocaleString()), true);
+        }
     });
 
     // ============================================================================
@@ -686,10 +913,5 @@
         if (!rows || rows.length === 0) return;
         const json = JSON.stringify(rows, null, 2);
         const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `luminadb_export.json`;
-        a.click();
-        URL.revokeObjectURL(url);
+        downloadBlob(blob, `luminadb_export.json`);
     });

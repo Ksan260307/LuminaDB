@@ -186,7 +186,7 @@
           // EVERY は BOOL_AND の別名（SQL標準 / PostgreSQL）
           if (func === 'EVERY') func = 'BOOL_AND';
           // FILTER (WHERE cond): 集計対象をこの条件が真の行に限定する（SQL標準）
-          const filterFunc = filterExpr ? this.compileCondition(filterExpr, strMap) : null;
+          const filterFunc = filterExpr ? this._compileCondition(filterExpr, strMap) : null;
           // GROUPING(col): ROLLUP の小計行で 1、通常行で 0 を返す。引数は GROUP BY 項目との
           // テキスト照合に使うため、コンパイルせず原文のまま保持する
           if (func === 'GROUPING') {
@@ -194,7 +194,7 @@
           }
           // GROUPING_ID(a, b, ...): 各引数の GROUPING() をビットに詰めた整数（左端が最上位ビット）
           if (func === 'GROUPING_ID') {
-              const exprs = this.splitSelectClause(argExpr).map(x => x.trim()).filter(x => x !== '');
+              const exprs = this._splitSelectClause(argExpr).map(x => x.trim()).filter(x => x !== '');
               if (exprs.length === 0) throw new Error("GROUPING_ID requires at least one grouping expression.");
               if (exprs.length > 30) throw new Error("GROUPING_ID supports up to 30 grouping expressions.");
               return { type: 'agg', func, argFunc: null, groupingExprs: exprs, alias };
@@ -229,12 +229,12 @@
                   // 'ORDER BY' の語間は空白でも改行でもよいので、実際の長さで切る
                   const ordText = argExpr.slice(obAt + this._keywordLenAt(argExpr, obAt, 'order by')).trim();
                   argExpr = argExpr.slice(0, obAt).trim();
-                  orderSpecs = this.splitSelectClause(ordText).map(s => {
+                  orderSpecs = this._splitSelectClause(ordText).map(s => {
                       let e = s.trim();
                       let desc = false;
                       const dm = e.match(/\s+(asc|desc)$/i);
                       if (dm) { desc = dm[1].toLowerCase() === 'desc'; e = e.slice(0, dm.index).trim(); }
-                      return { fn: this.compileCondition(e, strMap), desc };
+                      return { fn: this._compileCondition(e, strMap), desc };
                   });
               }
           }
@@ -242,50 +242,50 @@
           if (argExpr && argExpr !== '*') {
               if (func === 'LISTAGG') {
                   // Oracle LISTAGG(expr [, 'sep']): GROUP_CONCAT の別名（WITHIN GROUP は非対応、既定はカンマ）
-                  const pp = this.splitSelectClause(argExpr);
+                  const pp = this._splitSelectClause(argExpr);
                   if (pp.length < 1 || pp.length > 2) throw new Error("LISTAGG requires 1 or 2 arguments (expr [, separator]).");
-                  argFunc = this.compileCondition(pp[0], strMap);
+                  argFunc = this._compileCondition(pp[0], strMap);
                   if (pp.length === 2) {
                       const sepTok = pp[1].trim().match(/^__STR_(\d+)__$/);
                       separator = sepTok
                           ? this._unquoteLiteral(strMap[Number(sepTok[1])])
-                          : String(this.compileCondition(pp[1], strMap)({}, {}, {}));
+                          : String(this._compileCondition(pp[1], strMap)({}, {}, {}));
                   }
                   func = 'GROUP_CONCAT';
               } else if (func === 'GROUP_CONCAT') {
                   // GROUP_CONCAT(expr [, 'sep']): SQLite 形の第2引数も区切り文字として受ける
                   // （MySQL の SEPARATOR 構文は上で切り出し済み）。素通しすると
                   // 「a, '|'」がカンマ式として評価され、区切り文字そのものが連結されてしまう
-                  const pp = this.splitSelectClause(argExpr);
+                  const pp = this._splitSelectClause(argExpr);
                   if (pp.length > 2) throw new Error("GROUP_CONCAT takes 1 or 2 arguments (expr [, separator]).");
-                  argFunc = this.compileCondition(pp[0], strMap);
+                  argFunc = this._compileCondition(pp[0], strMap);
                   if (pp.length === 2) {
                       const sepTok = pp[1].trim().match(/^__STR_(\d+)__$/);
                       separator = sepTok
                           ? this._unquoteLiteral(strMap[Number(sepTok[1])])
-                          : String(this.compileCondition(pp[1], strMap)({}, {}, {}));
+                          : String(this._compileCondition(pp[1], strMap)({}, {}, {}));
                   }
               } else if (func === 'STRING_AGG') {
                   // STRING_AGG(expr, 'sep'): 区切り文字を第2引数で受ける GROUP_CONCAT の別名
-                  const pp = this.splitSelectClause(argExpr);
+                  const pp = this._splitSelectClause(argExpr);
                   if (pp.length !== 2) throw new Error("STRING_AGG requires exactly 2 arguments (expr, separator).");
-                  argFunc = this.compileCondition(pp[0], strMap);
+                  argFunc = this._compileCondition(pp[0], strMap);
                   const sepTok = pp[1].trim().match(/^__STR_(\d+)__$/);
                   separator = sepTok
                       ? this._unquoteLiteral(strMap[Number(sepTok[1])])
-                      : String(this.compileCondition(pp[1], strMap)({}, {}, {}));
+                      : String(this._compileCondition(pp[1], strMap)({}, {}, {}));
                   func = 'GROUP_CONCAT';
               } else if (func === 'JSON_OBJECTAGG' || func === 'MIN_BY' || func === 'MAX_BY' || func === 'PERCENTILE_CONT' || func === 'PERCENTILE_DISC'
                          || func === 'CORR' || func === 'COVAR_POP' || func === 'COVAR_SAMP' || func.indexOf('REGR_') === 0) {
                   // 2引数集計: JSON_OBJECTAGG(key, value) / MIN_BY・MAX_BY(戻り値, 比較キー) /
                   //            PERCENTILE_CONT・DISC(値, 分位 0〜1) / CORR・COVAR_*(x, y)
-                  const pp = this.splitSelectClause(argExpr);
+                  const pp = this._splitSelectClause(argExpr);
                   if (pp.length !== 2) throw new Error(`${func} requires exactly 2 arguments.`);
-                  argFunc = this.compileCondition(pp[0], strMap);
-                  argFunc2 = this.compileCondition(pp[1], strMap);
+                  argFunc = this._compileCondition(pp[0], strMap);
+                  argFunc2 = this._compileCondition(pp[1], strMap);
               } else if (func === 'COUNT' && isDistinctAgg) {
                   // COUNT(DISTINCT a, b): 複数列の組で重複判定
-                  argFuncs = this.splitSelectClause(argExpr).map(p => this.compileCondition(p, strMap));
+                  argFuncs = this._splitSelectClause(argExpr).map(p => this._compileCondition(p, strMap));
                   argFunc = argFuncs[0];
               } else {
                   // 1 引数しか取らない集計に余分な引数を渡したら止める。
@@ -293,12 +293,12 @@
                   // COUNT は DISTINCT 付きのときだけ複数列を取れる。DISTINCT 無しの
                   // COUNT(a, b) は余分な引数が黙って捨てられていた
                   if (LUMINA_ONE_ARG_AGGS.has(func) || func === 'COUNT') {
-                      const pp = this.splitSelectClause(argExpr);
+                      const pp = this._splitSelectClause(argExpr);
                       if (pp.length > 1) {
                           throw new Error(`${func} takes exactly 1 argument but ${pp.length} were given.`);
                       }
                   }
-                  argFunc = this.compileCondition(argExpr, strMap);
+                  argFunc = this._compileCondition(argExpr, strMap);
               }
           }
           return { type: 'agg', func, argFunc, argFunc2, argFuncs, distinct: isDistinctAgg, separator, orderSpecs, alias, filterFunc, keep: keepSpec || null };
@@ -499,10 +499,10 @@
           };
 
           specs.forEach(w => {
-            const argFn = w.argExpr ? this.compileCondition(w.argExpr, strMap) : null;
-            const defFn = w.argDefaultExpr ? this.compileCondition(w.argDefaultExpr, strMap) : null;
-            const partFns = w.partExprs.map(e => this.compileCondition(e, strMap));
-            const ordFns = w.orderSpecs.map(o => ({ fn: this.compileCondition(o.expr, strMap), desc: o.desc }));
+            const argFn = w.argExpr ? this._compileCondition(w.argExpr, strMap) : null;
+            const defFn = w.argDefaultExpr ? this._compileCondition(w.argDefaultExpr, strMap) : null;
+            const partFns = w.partExprs.map(e => this._compileCondition(e, strMap));
+            const ordFns = w.orderSpecs.map(o => ({ fn: this._compileCondition(o.expr, strMap), desc: o.desc }));
 
             // パーティションへ分ける（行の元順序は保つ）
             const parts = new Map();
@@ -675,7 +675,7 @@
                       const isDesc = !!(dm && dm[1].toLowerCase() === 'desc');
                       const ordExpr = (dm ? ord.slice(0, dm.index) : ord).trim();
                       if (F === 'LISTAGG') {
-                          const parts = this.splitSelectClause(args);
+                          const parts = this._splitSelectClause(args);
                           const expr = (parts[0] || '').trim();
                           const sep = parts.length > 1 ? parts[1].trim() : null;
                           return `GROUP_CONCAT(${expr} ORDER BY ${ordExpr}${isDesc ? ' DESC' : ''}${sep ? ' SEPARATOR ' + sep : ''})`;
@@ -786,7 +786,7 @@
 
           // EXTRACT(unit FROM expr) / TRIM(... FROM s) / SUBSTRING(s FROM n) の FROM が
           // FROM 句と誤認されるため、カンマ形式へ正規化する
-          // （compileCondition は FROM / カンマの両形式を受理する）
+          // （_compileCondition は FROM / カンマの両形式を受理する）
           tempSql = tempSql.replace(/\bEXTRACT\s*\(\s*(YEAR|QUARTER|MONTH|WEEK|DAY|HOUR|MINUTE|SECOND|EPOCH|DOW|DOY)\s+FROM\b/gi, 'EXTRACT($1,');
           tempSql = tempSql.replace(/\b(TRIM|SUBSTRING)\s*\(((?:[^()]|\([^()]*\))*?)\s+FROM\s+/gi, (m, fn, pre) => `${fn}(${pre}, `);
           // OVERLAY(s PLACING r FROM n [FOR len]) の FROM/FOR が FROM 句と誤認されるためカンマ形式へ正規化
@@ -813,6 +813,14 @@
                   limitVal = limitCommaMatch[2];
                   tempSql = tempSql.replace(limitCommaMatch[0], '');
               } else {
+                  // 負の LIMIT は受け付けない（MySQL / PostgreSQL と同じ。SQLite だけが
+                  // 「上限なし」と読む）。ただし従来は数値として認識すらしていなかったので、
+                  // `Syntax error in FROM clause near '-1'` という無関係なエラーが出ていた。
+                  // 弾くのは同じでも、何が悪いかは名指しする
+                  const negLimit = tempSql.match(/\s+limit\s+(-\d+(?:\.\d+)?)/i);
+                  if (negLimit) {
+                      throw new Error(`LIMIT must not be negative (got ${negLimit[1]}). Use LIMIT ALL, or omit LIMIT, to return every row.`);
+                  }
                   const limitMatch = tempSql.match(/\s+limit\s+(\d+(?:\.\d+)?|all)/i);
                   if(limitMatch) { limitVal = limitMatch[1]; tempSql = tempSql.replace(limitMatch[0], ''); }
               }
@@ -906,7 +914,7 @@
                   const open = dm[0].length - 1;
                   const close = this._scanBalanced(tempSql, open);
                   if (close === -1) throw new Error("Syntax Error in DISTINCT ON: unbalanced parentheses.");
-                  distinctOn = this.splitSelectClause(tempSql.slice(open + 1, close)).map(x => x.trim()).filter(x => x !== '');
+                  distinctOn = this._splitSelectClause(tempSql.slice(open + 1, close)).map(x => x.trim()).filter(x => x !== '');
                   if (distinctOn.length === 0) throw new Error("DISTINCT ON requires at least one expression.");
                   tempSql = dm[1] + tempSql.slice(close + 1).replace(/^\s*/, '');
               }
@@ -979,7 +987,7 @@
               // （FILTER (WHERE ...) や IGNORE NULLS の修飾を含んだ形も単独項目とみなす）
               const SOLE_WINDOW = /^[A-Za-z_][A-Za-z0-9_]*\s*\((?:[^()]|\([^()]*\))*\)(?:\s+FILTER\s*\(\s*WHERE\s+(?:[^()]|\([^()]*\))*\))?(?:\s+(?:IGNORE|RESPECT)\s+NULLS)?\s*__OVER_\d+__$/i;
               const AGGCALL = new RegExp('\\b(?:' + LUMINA_AGG_NAMES + ')\\s*\\(', 'i');
-              const items = this.splitSelectClause(selectClause);
+              const items = this._splitSelectClause(selectClause);
               let wi = 0;
               const extra = [];
               const rebuilt = items.map(raw => {
@@ -1036,7 +1044,7 @@
               if (suffix !== '' && !/^(asc|desc)?(\s+nulls\s+(first|last))?$/i.test(suffix)) {
                   throw new Error(`Syntax error near 'ORDER BY ALL ${suffix}'. Only ASC / DESC / NULLS FIRST / NULLS LAST may follow ALL.`);
               }
-              const n = this.splitSelectClause(selectClause).filter(p => p.trim() !== '').length;
+              const n = this._splitSelectClause(selectClause).filter(p => p.trim() !== '').length;
               if (selectClause.trim() === '*' || /(^|,)\s*[a-zA-Z0-9_]*\s*\*\s*(,|$)/.test(selectClause)) {
                   throw new Error("ORDER BY ALL requires an explicit select list (not '*').");
               }
@@ -1055,7 +1063,7 @@
       // GROUP BY ALL / ORDER BY ALL の展開元: SELECT 句から非集計・非ウィンドウの項目を集める
       _groupByAllItems(selectClause) {
           const aggRe = new RegExp('\\b(?:' + LUMINA_AGG_NAMES + ')\\s*\\(', 'i');
-          const items = this.splitSelectClause(selectClause).map(p => {
+          const items = this._splitSelectClause(selectClause).map(p => {
               const am = p.match(/^([\s\S]+?)\s+AS\s+[a-zA-Z0-9_]+$/i);
               return (am ? am[1] : p).trim();
           }).filter(e => e !== '' && e !== '*' && !aggRe.test(e) && !/\bOVER\s*\(/i.test(e));
@@ -1064,7 +1072,73 @@
       },
 
       _optimizeSelect(parsed, isExplain, strMap) {
-          const { fromTable, baseAlias, joins, whereStr, groupByStr, havingStr, orderByStr, limitVal } = parsed;
+          let { fromTable, baseAlias, joins, whereStr, groupByStr, havingStr, orderByStr, limitVal } = parsed;
+
+          // ------------------------------------------------------------------
+          // INNER JOIN の ON に混ざった「その表を参照しない条件」を WHERE へ移す。
+          //
+          //   SELECT COUNT(*) FROM t a JOIN t b ON a.g = b.g AND a.id < 200
+          //
+          // これが 20 万行で 8,550ms かかっていた。同じ意味を WHERE で書けば 37ms
+          // なので、書き方だけで 230 倍違っていた。EXPLAIN も
+          // 「probe with a.g = b.g, then verify a.id < 200」と、
+          // 結合してから 20 万行を検算していることを白状していた。
+          // 押し下げ（_splitPushdownWhere）も索引選択も WHERE しか見ないので、
+          // ON に書いた人だけが両方の恩恵から外れる形になっていた。
+          //
+          // INNER JOIN の ON と WHERE は同じ意味なので、ここで一度 WHERE へ寄せる。
+          // **索引を選ぶより前**にやること。後ろでやると全走査してから絞る形にしか
+          // ならず、40ms で済むものが 177ms のままになる。
+          //
+          // 移してよい条件:
+          //   ・その結合が INNER であること。LEFT の ON は「行を消す」のではなく
+          //     「一致させない」なので、WHERE へ移すと保存されるはずの左行が消える
+          //   ・問い合わせ全体に RIGHT / FULL が無いこと。未マッチ行が NULL 補完で
+          //     残る形では、消す順番で結果が変わる
+          //   ・USING / NATURAL ではないこと（ON はこの後で合成されるので、まだ無い）
+          //   ・深さ 0 に OR が無いこと（_splitTopLevelAnd が [] を返す）
+          // ------------------------------------------------------------------
+          if (joins.length > 0 && !joins.some(j => j.type === 'RIGHT' || j.type === 'FULL')) {
+              // parsed をそのまま書き換えない（呼び出し側が同じ木を見ている）
+              joins = joins.map(j => ({ ...j }));
+              const movedFromOn = [];
+              for (const join of joins) {
+                  if (join.type !== 'INNER' || join.usingCols || join.natural || !join.onCond) continue;
+                  const conj = this._splitTopLevelAnd(join.onCond);
+                  if (conj.length < 2) continue;
+                  const own = new Set([String(join.alias || '').toLowerCase(), String(join.table || '').toLowerCase()]);
+                  const ownTbl = this.tables[join.table];
+                  const keep = [], moved = [];
+                  for (const c of conj) {
+                      // 相関サブクエリのトークンは外側の行に依存するので動かさない
+                      if (/__CORR(?:EX|SC|IN)_\d+__/.test(c)) { keep.push(c); continue; }
+                      let touchesOwn = false, mm;
+                      const qre = /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\./g;
+                      while ((mm = qre.exec(c))) { if (own.has(mm[1].toLowerCase())) { touchesOwn = true; break; } }
+                      if (!touchesOwn && ownTbl && ownTbl.cols) {
+                          // 修飾なしの列名がこの表のものなら、やはりこの表を参照している
+                          const ure = /(^|[^a-zA-Z0-9_.])([a-zA-Z_][a-zA-Z0-9_]*)\b(\s*\()?/g;
+                          while ((mm = ure.exec(c))) {
+                              if (mm[3]) continue;                      // 関数呼び出し
+                              const nm = mm[2].toLowerCase();
+                              if (nm.startsWith('__')) continue;        // 内部トークン
+                              if (ownTbl.cols[nm]) { touchesOwn = true; break; }
+                          }
+                      }
+                      if (touchesOwn) keep.push(c); else moved.push(c);
+                  }
+                  // 全部が移ると ON が空になる。等値が 1 つも無い ON なので、
+                  // 直積 + WHERE と同じ意味になる（USING の共通列ゼロと同じ扱い）
+                  if (moved.length > 0) {
+                      join.onCond = keep.length > 0 ? keep.join(' AND ') : '1 = 1';
+                      movedFromOn.push(...moved);
+                  }
+              }
+              if (movedFromOn.length > 0) {
+                  whereStr = whereStr ? `${whereStr} AND ${movedFromOn.join(' AND ')}` : movedFromOn.join(' AND ');
+              }
+          }
+
           // FROM 句なし SELECT 用の 1 行ダミーテーブル（クエリ終了時に __tmp_ 掃除で消える）
           if (fromTable === '__tmp_dual' && !this.tables['__tmp_dual']) {
               const dual = new Table(1);
@@ -1078,6 +1152,10 @@
           const baseTbl = this.tables[fromTable];
           let isIndexScan = false;
           let indexScanCol = null;
+          // 索引が効いたかどうかは EXPLAIN を書き直さないと判らなかった。
+          // 「遅いのは索引が無いからか、それとも行が多いからか」は
+          // 結果を見た時点で知りたいことなので、実行した文の結果へ載せる
+          this._lastIndexUsed = null;
           let indexValStr = null;
           let indexValList = null;   // col IN (...) を索引で引くときの値リスト
           // 範囲検索を索引で引くときの両端: { lowV, lowInc, highV, highInc }
@@ -1115,7 +1193,7 @@
                   if (inM) {
                       const inCol = inM[2].toLowerCase();
                       const inAlias = inM[1] ? inM[1].toLowerCase() : null;
-                      const items = this.splitSelectClause(inM[3]).map(x => x.trim()).filter(x => x !== '');
+                      const items = this._splitSelectClause(inM[3]).map(x => x.trim()).filter(x => x !== '');
                       const allLiteral = items.length > 0 && items.every(x =>
                           /^(?:__STR_\d+__|null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/i.test(x));
                       if (!collated(inCol) && (!inAlias || inAlias === baseAlias || inAlias === fromTable) && baseTbl.indices[inCol] && allLiteral) {
@@ -1304,7 +1382,28 @@
           let explainPlan = [];
           // EXPLAIN の Details には内部トークンや内部表名が漏れていたので、
           // 文字列リテラルを書き戻し、一時表は由来の判る名前に言い換える
-          const exDet = (s) => this._restoreStrings(String(s), strMap);
+          // EXPLAIN の Details。長さに上限を置く。
+          //
+          // 非相関の IN サブクエリはリテラルの並びへ展開されるので、ここに
+          // 1,000 個の値がそのまま入っていた（1 セルに 6,000 文字）。
+          // 画面のグリッドでもレポートでも読めないうえ、計画を読む目的にも
+          // 何も足さない。頭だけ見せて、残りは件数で伝える
+          const EX_DETAIL_MAX = 240;
+          const exDet = (s) => {
+              const full = this._restoreStrings(String(s), strMap);
+              if (full.length <= EX_DETAIL_MAX) return full;
+              // 値の並びなら「先頭いくつ … ほか N 件」に畳む。
+              // 途中で切るだけだと括弧が閉じず、SQL として読めない形が残る
+              const listM = full.match(/^([\s\S]*?\()([^()]{200,})(\)[\s\S]*)$/);
+              if (listM) {
+                  const items = listM[2].split(',');
+                  if (items.length > 8) {
+                      const head = items.slice(0, 8).join(',').trim();
+                      return `${listM[1]}${head}, … ほか ${items.length - 8} 件${listM[3]}`;
+                  }
+              }
+              return full.slice(0, EX_DETAIL_MAX - 1) + '…';
+          };
           const exName = (t) => {
               const n = String(t);
               let m2 = n.match(/^__tmp_cte_(.+)$/);
@@ -1389,6 +1488,11 @@
                   // NATURAL JOIN で共通列が無い場合は直積（MySQL互換）
                   join.onCond = cols.length === 0 ? '1 = 1'
                       : cols.map(c => `${findLeftAlias(c)}.${c} = ${join.alias}.${c}`).join(' AND ');
+                  // USING / NATURAL の結合列は「1 本」になるのが標準。
+                  // 右側の同名列を `*` の展開から外す。外していなかったので
+                  // `SELECT * FROM a JOIN b USING (id)` が id と id_1 を返し、
+                  // 「共通列で結ぶと列が 1 本になる」という USING の意味が失われていた
+                  join.usingHidden = new Set(cols.map(c => String(c).toLowerCase()));
               }
               priorOrder.push(join.alias);
 
@@ -1576,8 +1680,40 @@
                   }
               }
               if (groupByStr) {
-                  // グループ数は判らないので「半分に減る」程度の目安に留める
-                  exPush('GROUP BY', `Group by ${groupByStr}`, Math.max(1, exRows / 2));
+                  // グループ数 = まとめる列の相異なり値の数。
+                  //
+                  // 従来は「半分に減る」という当てずっぽうだった。1,000 行を 10 群へ
+                  // まとめるクエリで 500 行と出るので、50 倍ずれた数字を読まされていた。
+                  // 索引があればそのキー数がそのまま相異なり数なので、まずそれを使う。
+                  // 無ければ先頭 1,000 行を見て相異なり数を数え、割合で伸ばす
+                  // （全走査しないのは、EXPLAIN が重くなっては本末転倒なため）。
+                  // 複数列なら積を取り、行数で頭打ちにする
+                  const exDistinct = (colTxt) => {
+                      const col = String(colTxt).trim().replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase();
+                      if (!baseTbl || !baseTbl.cols || !baseTbl.cols[col]) return null;
+                      const idx = baseTbl.indices[col];
+                      if (idx && idx.size > 0) return idx.size;
+                      const n = baseTbl.rowCount;
+                      if (n === 0) return 1;
+                      const look = Math.min(n, 1000);
+                      const seen = new Set();
+                      for (let i = 0; i < look; i++) seen.add(baseTbl.getValue(col, i));
+                      // 見た範囲の相異なり率を全体へ伸ばす（頭打ちは行数）
+                      return Math.min(n, Math.max(1, Math.round(seen.size * (n / look))));
+                  };
+                  let groups = null;
+                  const gCols = this._splitSelectClause(groupByStr).map(s => s.trim()).filter(Boolean);
+                  if (gCols.length > 0) {
+                      let acc = 1, ok = true;
+                      for (const c of gCols) {
+                          const d = exDistinct(c);
+                          if (d === null) { ok = false; break; }
+                          acc *= d;
+                      }
+                      if (ok) groups = Math.min(exRows, Math.max(1, Math.round(acc)));
+                  }
+                  // 数えられない形（式でまとめる等）は従来どおりの目安に落とす
+                  exPush('GROUP BY', `Group by ${groupByStr}`, groups !== null ? groups : Math.max(1, exRows / 2));
               } else if (parsed.selectClause && AGG_ANYWHERE.test(parsed.selectClause)) {
                   // GROUP BY の無い集計は必ず 1 行になる（従来この段は計画に出ていなかった）
                   exPush('AGGREGATE', 'Aggregate over the whole result (no GROUP BY)', 1);
@@ -1665,12 +1801,71 @@
           return { pushed: push.join(' AND '), residual: keep.length > 0 ? keep.join(' AND ') : null };
       },
 
+      // ------------------------------------------------------------------
+      // 並べ替えの後に効く 3 つの変換。
+      //
+      // _executeSelectPlan は 2,192 行ある。全部を割るには内部の状態が絡み合い
+      // すぎているが、この 3 つは「行の配列と、その並び順の情報」しか見ていない
+      // ので、名前の付く単位として外に出せる。読む側は、末尾で何が起きるかを
+      // 本体を追わずに把握できる
+      // ------------------------------------------------------------------
+
+      // DISTINCT ON (expr, ...) — PostgreSQL。並べ替え後の順序で、各キーの最初の 1 行だけ残す
+      _applyDistinctOn(rows, distinctOn) {
+          if (!distinctOn || rows.length === 0) return rows;
+          const keyOf = (row, expr) => {
+              const nm = expr.replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase();
+              const k = Object.keys(row).find(x => x.toLowerCase() === nm);
+              if (k === undefined) throw new Error(`DISTINCT ON expression '${expr}' must appear in the SELECT list.`);
+              return row[k];
+          };
+          const seen = new Set();
+          return rows.filter(row => {
+              const sig = JSON.stringify(distinctOn.map(e => keyOf(row, e)));
+              if (seen.has(sig)) return false;
+              seen.add(sig);
+              return true;
+          });
+      },
+
+      // WITH TIES — 打ち切り位置の行と ORDER BY キーが等しい行を、その後ろに何行含めるか
+      _countTieExtra(rows, sortCols, limitVal, offsetVal) {
+          if (limitVal === null || rows.length === 0) return 0;
+          if (!sortCols || sortCols.length === 0) throw new Error("WITH TIES requires an ORDER BY clause.");
+          const off = offsetVal !== null ? Math.max(0, parseInt(offsetVal, 10)) : 0;
+          const lim = /%$/.test(String(limitVal))
+              ? Math.max(1, Math.ceil(rows.length * parseFloat(limitVal) / 100))
+              : parseInt(limitVal, 10);
+          const lastIdx = off + lim - 1;
+          if (lastIdx < 0 || lastIdx >= rows.length - 1) return 0;
+          const same = (a, b) => sortCols.every(oc => a[oc.col] === b[oc.col]);
+          let j = lastIdx + 1;
+          while (j < rows.length && same(rows[lastIdx], rows[j])) j++;
+          return j - (lastIdx + 1);
+      },
+
+      // 並べ替え・HAVING のために足した隠し列（__ob_ / __oba_ / __obv_ / __hv_）を出力から外す
+      _stripHiddenSortKeys(rows) {
+          if (rows.length === 0) return;
+          const hasHidden = Object.keys(rows[0]).some(k => /^__(ob|oba|obv|hv)_/.test(k));
+          if (!hasHidden) return;
+          rows.forEach(row => {
+              for (const k in row) if (/^__(ob|oba|obv|hv)_/.test(k)) delete row[k];
+          });
+      },
+
       _executeSelectPlan(plan, strMap) {
           if (plan.isExplain) {
               return { data: plan.explainPlan, affectedRows: plan.explainPlan.length };
           }
 
           const { parsed, isIndexScan, indexScanCol, indexValStr, indexValList, indexRange, ftRows, residualWhere, aliases, joinPlans } = plan;
+          // 別名 -> `*` の展開から外す列。
+          // USING / NATURAL で結んだ列は標準では 1 本になるので、右側を隠す
+          const usingHiddenByAlias = Object.create(null);
+          (joinPlans || []).forEach(j => {
+              if (j.usingHidden && j.usingHidden.size) usingHiddenByAlias[String(j.alias).toLowerCase()] = j.usingHidden;
+          });
           const { isDistinct, distinctOn, withTies, selectClause, fromTable, baseAlias, groupByStr, havingStr, qualifyStr, orderByStr, limitVal, offsetVal } = parsed;
 
           let rowPtrs = [];
@@ -1796,7 +1991,7 @@
           const residualAfterJoin = split.residual;
           if (pushedWhere) {
               const baseAliases = { [baseAlias]: fromTable, [fromTable]: fromTable };
-              const pf = this.compileCondition(
+              const pf = this._compileCondition(
                   this._applyDateColumns(this._applyColumnCollations(pushedWhere, baseAliases), baseAliases), strMap);
               const tickP = this._mkTick();
               rowPtrs = rowPtrs.filter(ptr => { tickP(); return pf(ptr, this.tables, baseAliases); });
@@ -1817,10 +2012,12 @@
                   // 完全に再現するのは難しいので、_joinKeysOf は寄せの候補を多めに
                   // 出しておき（取り落としが無い側に倒す）、拾った候補は ON 式そのもので
                   // 検算する。入れ子ループと同じ onFunc を使うので答えは一致する
-                  const onFunc = this.compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(join.onCond, aliases), aliases), aliases), strMap);
+                  const onFunc = this._compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(join.onCond, aliases), aliases), aliases), strMap);
                   const keySpecs = join.hashKeys;
                   const rightMap = new Map();
+                  const tickBC = this._mkTick();
                   for (let j = 0; j < jTbl.rowCount; j++) {
+                      tickBC();
                       const perCol = [];
                       let hasNull = false;
                       for (const k of keySpecs) {
@@ -1837,6 +2034,7 @@
                   }
                   const tickH = this._mkTick();
                   rowPtrs.forEach(ptr => {
+                      tickH();
                       const perCol = [];
                       let hasNull = false;
                       for (const k of keySpecs) {
@@ -1876,11 +2074,20 @@
                       }
                   });
               } else if (join.isHashJoin) {
+                  // ここだけ期限を見ていなかった。
+                  //
+                  // 入れ子ループと CROSS JOIN は上限どおり止まるのに、ハッシュ結合は
+                  // 走り出すと最後まで行く。実測: `SET statement_timeout = 500` を
+                  // 掛けたうえで 6 万行の自己結合が **23.1 秒**（4 万行で 1,991ms）。
+                  // 速くするために足した経路が、唯一止められない経路になっていた。
+                  // 組み立てと突き合わせの両方で刻む（片側だけでは 1 表が巨大な場合に効かない）
+                  const tickB = this._mkTick();
                   let rightMap = new Map();
                   if (jTbl.indices[join.rightColMatch]) {
                       rightMap = jTbl.indices[join.rightColMatch];
                   } else {
                       for(let j=0; j<jTbl.rowCount; j++) {
+                          tickB();
                           let v = jTbl.getValue(join.rightColMatch, j);
                           if(v !== null && v !== undefined) {
                               let arr = rightMap.get(v);
@@ -1890,13 +2097,18 @@
                       }
                   }
 
+                  const tickHJ = this._mkTick();
                   rowPtrs.forEach(ptr => {
+                      tickHJ();
                       let leftActualTbl = aliases[join.leftAliasMatch];
                       let leftVal = this.tables[leftActualTbl].getValue(join.leftColMatch, ptr[join.leftAliasMatch]);
 
                       let matchedIndices = (leftVal !== null && leftVal !== undefined) ? rightMap.get(leftVal) : null;
                       if (matchedIndices) {
                           for(let j of matchedIndices) {
+                              // 出力が増える側でも刻む。同じ値が偏っている列で結ぶと
+                              // 1 行の左に対して右が数万件返り、ここだけで時間が溶ける
+                              tickHJ();
                               newPtrs.push({ ...ptr, [join.table]: j, [join.alias]: j });
                               if (matchedRight) matchedRight.add(j);
                           }
@@ -1905,7 +2117,7 @@
                       }
                   });
               } else {
-                  let onFunc = this.compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(join.onCond, aliases), aliases), aliases), strMap);
+                  let onFunc = this._compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(join.onCond, aliases), aliases), aliases), strMap);
                   // 入れ子ループ結合は最も暴走しやすいので、内側ループで期限を見る
                   const tickJ = this._mkTick();
                   rowPtrs.forEach(ptr => {
@@ -1942,7 +2154,7 @@
 
           // 押し下げた分は既に適用済みなので、残りだけを結合後に評価する
           if (residualAfterJoin) {
-              let whereFunc = this.compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(residualAfterJoin, aliases), aliases), aliases), strMap);
+              let whereFunc = this._compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(residualAfterJoin, aliases), aliases), aliases), strMap);
               const tickW = this._mkTick();
               rowPtrs = rowPtrs.filter(ptr => { tickW(); return whereFunc(ptr, this.tables, aliases); });
           }
@@ -1952,7 +2164,7 @@
           //   SELECT a.id AS id FROM a JOIN b ... ORDER BY id
           // のように、結合先と同名の別名を付けただけで「曖昧」と言われていた
           const selOutNames = new Set();
-          const selExprsOnly = this.splitSelectClause(selectClause).map(p => {
+          const selExprsOnly = this._splitSelectClause(selectClause).map(p => {
               const item = p.trim();
               const am = item.match(/^([\s\S]+?)\s+AS\s+([a-zA-Z0-9_]+|__STR_\d+__)$/i);
               if (am) { selOutNames.add(am[2].toLowerCase()); return am[1]; }
@@ -1970,7 +2182,7 @@
 
           this._assertNoAmbiguousColumns(selExprsOnly.join(', '), aliases);
           // SELECT 句の日付列にも目印を付ける（`hire + 30` を日数加算として畳むため）
-          let selectParts = this.splitSelectClause(this._applyDateColumns(selectClause, aliases));
+          let selectParts = this._splitSelectClause(this._applyDateColumns(selectClause, aliases));
           let windowFuncs = [];
 
           const compileSelectPart = (part, partIdx) => {
@@ -2020,13 +2232,13 @@
               const starM = expr.match(/^\*\s*(EXCLUDE|REPLACE)\s*\(([\s\S]*)\)$/i);
               if (starM) {
                   const kind = starM[1].toUpperCase();
-                  const inner = this.splitSelectClause(starM[2]).map(x => x.trim()).filter(x => x !== '');
+                  const inner = this._splitSelectClause(starM[2]).map(x => x.trim()).filter(x => x !== '');
                   if (inner.length === 0) throw new Error(`SELECT * ${kind} requires at least one item.`);
                   if (kind === 'REPLACE') {
                       const repl = inner.map(it => {
                           const rm = it.match(/^([\s\S]+?)\s+AS\s+([a-zA-Z0-9_]+)$/i);
                           if (!rm) throw new Error("SELECT * REPLACE requires '<expression> AS column'.");
-                          return { col: rm[2].toLowerCase(), evalFunc: this.compileCondition(rm[1].trim(), strMap) };
+                          return { col: rm[2].toLowerCase(), evalFunc: this._compileCondition(rm[1].trim(), strMap) };
                       });
                       return { type: 'star', replace: repl };
                   }
@@ -2065,7 +2277,7 @@
                   keepSpec = {
                       last: keepM[1].toUpperCase() === 'LAST',
                       desc: !!(dm && dm[1].toLowerCase() === 'desc'),
-                      fn: this.compileCondition(dm ? ordTxt.slice(0, dm.index).trim() : ordTxt, strMap)
+                      fn: this._compileCondition(dm ? ordTxt.slice(0, dm.index).trim() : ordTxt, strMap)
                   };
                   expr = expr.slice(0, keepM.index).trim();
               }
@@ -2125,7 +2337,7 @@
                       throw new Error(`DISTINCT is not supported inside a window function (${funcName}(DISTINCT ...) OVER ()). Aggregate in a subquery first, then apply the window function.`);
                   }
                   // LAG(expr, offset) / LEAD(expr, offset) のようにカンマ区切り引数を許容
-                  let argParts = argStr ? this.splitSelectClause(argStr) : [];
+                  let argParts = argStr ? this._splitSelectClause(argStr) : [];
                   // 引数が要るウィンドウ関数の引数落ちを弾く。NTILE() は黙って
                   // 「全行が第1バケット」という誤りになり、NTH_VALUE(x) は NULL になっていた
                   const WIN_ARITY = { NTILE: [1, 1], NTH_VALUE: [2, 2], LAG: [1, 3], LEAD: [1, 3],
@@ -2143,14 +2355,14 @@
                   // ここでコンパイルしてはいけない（`COUNT(*)` が JS の構文エラーになる）。
                   // 実体は _applyPostAggWindows が srcArg から作り直す
                   const argHasAgg = firstArg && new RegExp('\\b(?:' + LUMINA_AGG_NAMES + ')\\s*\\(', 'i').test(firstArg);
-                  let argFunc = (firstArg && !argHasAgg) ? this.compileCondition(firstArg, strMap) : null;
+                  let argFunc = (firstArg && !argHasAgg) ? this._compileCondition(firstArg, strMap) : null;
                   let argOffset = argParts.length > 1 ? parseInt(argParts[1], 10) : 1;
                   if (isNaN(argOffset)) argOffset = 1;
                   // LAG/LEAD の第3引数は「行が無かったときに返す既定値」。式として評価する
                   // （書かれていなければ NULL）。無視すると範囲外の行が黙って NULL になる
                   const argDefaultExpr = (funcName === 'LAG' || funcName === 'LEAD') && argParts.length > 2
                       ? argParts[2].trim() : null;
-                  const argDefaultFunc = argDefaultExpr ? this.compileCondition(argDefaultExpr, strMap) : null;
+                  const argDefaultFunc = argDefaultExpr ? this._compileCondition(argDefaultExpr, strMap) : null;
                   // PERCENTILE_CONT(e, p) / PERCENTILE_DISC(e, p) は WITHIN GROUP の正規化後の形。
                   // 第2引数が分位点なので、行オフセットではなくそちらとして読む
                   let percentileP = 0.5;
@@ -2159,7 +2371,7 @@
                           if (argParts.length !== 2) {
                               throw new Error(`${funcName} OVER () requires WITHIN GROUP (ORDER BY expr) with a fraction argument.`);
                           }
-                          const pv = this.compileCondition(argParts[1].trim(), strMap)({}, this.tables, {});
+                          const pv = this._compileCondition(argParts[1].trim(), strMap)({}, this.tables, {});
                           percentileP = Number(pv);
                           if (!isFinite(percentileP) || percentileP < 0 || percentileP > 1) {
                               throw new Error(`${funcName} requires a fraction between 0 and 1.`);
@@ -2208,16 +2420,16 @@
                   let partitionCols = [], orderCols = [];
                   // 分割は括弧内カンマを保護する（PARTITION BY CONCAT(a, b) 等）
                   if (pMatch) {
-                      partitionCols = this.splitSelectClause(pMatch[1]).map(s=>s.trim());
-                      if (pMatch[2]) orderCols = this.splitSelectClause(pMatch[2]).map(s=>s.trim());
+                      partitionCols = this._splitSelectClause(pMatch[1]).map(s=>s.trim());
+                      if (pMatch[2]) orderCols = this._splitSelectClause(pMatch[2]).map(s=>s.trim());
                   } else {
                       let oMatch = overStr.match(/ORDER\s+BY\s+([\s\S]+)$/i);
-                      if (oMatch) orderCols = this.splitSelectClause(oMatch[1]).map(s=>s.trim());
+                      if (oMatch) orderCols = this._splitSelectClause(oMatch[1]).map(s=>s.trim());
                   }
 
                   // PARTITION BY / ORDER BY にも集計呼び出しが来得るので、同じ理由で先送りする
                   const hasAggIn = (t) => new RegExp('\\b(?:' + LUMINA_AGG_NAMES + ')\\s*\\(', 'i').test(t);
-                  let pFuncs = partitionCols.map(c => hasAggIn(c) ? null : this.compileCondition(c, strMap));
+                  let pFuncs = partitionCols.map(c => hasAggIn(c) ? null : this._compileCondition(c, strMap));
                   // OVER (ORDER BY ...) の各項目は「式 [ASC|DESC] [NULLS FIRST|LAST]」。
                   // 空白で切って先頭語を式と見なしていたため、空白を含む式
                   // （CAST(x AS TEXT) / CASE ... END / a + b）が途中で切れて
@@ -2227,7 +2439,7 @@
                           /^([\s\S]+?)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?$/i);
                       const body = (m ? m[1] : String(s)).trim();
                       const desc = !!(m && m[2] && m[2].toUpperCase() === 'DESC');
-                      return { eval: hasAggIn(body) ? null : this.compileCondition(body, strMap), desc };
+                      return { eval: hasAggIn(body) ? null : this._compileCondition(body, strMap), desc };
                   });
 
                   // RANGE / GROUPS はピア判定に ORDER BY を要する。数値オフセット指定は
@@ -2262,7 +2474,7 @@
                       if (!['SUM', 'AVG', 'MIN', 'MAX', 'COUNT'].includes(funcName)) {
                           throw new Error(`FILTER (WHERE ...) is not supported for ${funcName}() OVER (). Use it with SUM / AVG / MIN / MAX / COUNT.`);
                       }
-                      const cond = this.compileCondition(wfFilterExpr, strMap);
+                      const cond = this._compileCondition(wfFilterExpr, strMap);
                       const inner = argFunc;
                       argFunc = (ptr, tabs, als) => (cond(ptr, tabs, als) ? (inner ? inner(ptr, tabs, als) : 1) : null);
                   }
@@ -2316,7 +2528,7 @@
               if (AGG_ANYWHERE.test(expr)) {
                   return { type: 'aggexpr', alias, rawExpr: expr };
               }
-              let evalFunc = this.compileCondition(expr, strMap);
+              let evalFunc = this._compileCondition(expr, strMap);
               return { type: 'expr', evalFunc, alias, rawExpr: expr };
           };
           let compiledSelects = selectParts.map(compileSelectPart);
@@ -2348,7 +2560,7 @@
                       outer = outer.split(`__WCALL_${i}__`).join(compiled.wfId);
                   });
                   sel.evalStr = outer;
-                  sel.evalFunc = this.compileCondition(outer, strMap);
+                  sel.evalFunc = this._compileCondition(outer, strMap);
               });
           }
 
@@ -2356,7 +2568,7 @@
           // 集計後の行（__se_N を列として持つ）に対して評価する文字列として保持する
           compiledSelects.filter(s => s.type === 'aggexpr').forEach(sel => {
               sel.evalStr = this._rewriteAggCalls(sel.rawExpr, compiledSelects, strMap, '__se_');
-              sel.evalFunc = this.compileCondition(sel.evalStr, strMap);
+              sel.evalFunc = this._compileCondition(sel.evalStr, strMap);
           });
 
           // HAVING 句に直接書かれた集計呼び出し（HAVING COUNT(*) > 1 等）を
@@ -2439,7 +2651,7 @@
           // ORDER BY の前処理: 括弧内カンマを保護して分割し、方向指定を切り出す
           let orderItems = null;
           if (orderByStr) {
-              orderItems = this.splitSelectClause(orderByStr).map(s => {
+              orderItems = this._splitSelectClause(orderByStr).map(s => {
                   let e = s.trim();
                   // NULLS FIRST / LAST（方向指定の後ろに書く: col DESC NULLS LAST）
                   let nulls = null;
@@ -2900,7 +3112,7 @@
                       rollupMode = true;
                       groupByEff = cbM[1];
                       // CUBE: 全部分集合。項目数 n の 2^n 通り（全項目有効 → ... → 総計）
-                      const items = this.splitSelectClause(cbM[1]).map(s => s.trim());
+                      const items = this._splitSelectClause(cbM[1]).map(s => s.trim());
                       if (items.length > 12) throw new Error("CUBE supports up to 12 grouping items.");
                       groupingSetsSpec = [];
                       for (let mask = (1 << items.length) - 1; mask >= 0; mask--) {
@@ -2928,13 +3140,13 @@
                           if (nest) {
                               const kind = nest[1].toUpperCase().replace(/\s+/g, ' ');
                               if (kind === 'GROUPING SETS') {
-                                  this.splitSelectClause(nest[2]).forEach(x => expandItem(x.trim(), out));
+                                  this._splitSelectClause(nest[2]).forEach(x => expandItem(x.trim(), out));
                                   return;
                               }
                               // ROLLUP(a, b) の要素は「(a,b) をひとかたまりに見なす」書き方も許す
-                              const cols = this.splitSelectClause(nest[2]).map(x => {
+                              const cols = this._splitSelectClause(nest[2]).map(x => {
                                   const g = x.trim().match(/^\(([\s\S]*)\)$/);
-                                  return (g ? this.splitSelectClause(g[1]) : [x]).map(y => y.trim()).filter(y => y !== '');
+                                  return (g ? this._splitSelectClause(g[1]) : [x]).map(y => y.trim()).filter(y => y !== '');
                               });
                               // ROLLUP() / CUBE() のように中身が空の形は無効（GROUPING SETS (()) とは別）
                               if (cols.length === 0 || cols.every(g => g.length === 0)) {
@@ -2961,14 +3173,14 @@
                           if (inner) {
                               const body = inner[1].trim();
                               const act = new Set();
-                              if (body !== '') this.splitSelectClause(body).forEach(c => act.add(idxOf(c.trim())));
+                              if (body !== '') this._splitSelectClause(body).forEach(c => act.add(idxOf(c.trim())));
                               out.push(act);
                           } else {
                               // 括弧なしの単項目も 1 要素集合として受理する
                               out.push(new Set([idxOf(p)]));
                           }
                       };
-                      this.splitSelectClause(gsM[1]).forEach(part => expandItem(part.trim(), sets));
+                      this._splitSelectClause(gsM[1]).forEach(part => expandItem(part.trim(), sets));
                       if (sets.length === 0) throw new Error("GROUPING SETS requires at least one grouping item.");
                       if (allItems.length === 0) {
                           // GROUPING SETS (()) だけ = 空のグループ化キー。
@@ -2990,7 +3202,7 @@
           if (groupByEff) {
               // GROUP BY は 序数 (GROUP BY 1) / SELECT 別名 / 式 を受け付ける。
               // 分割は括弧内カンマを保護する（GROUP BY CONCAT(a, b) 等）
-              groupItems = this.splitSelectClause(groupByEff).map(s => s.trim());
+              groupItems = this._splitSelectClause(groupByEff).map(s => s.trim());
               groupFuncs = groupItems.map(s => {
                   const g = s.trim();
                   if (/^\d+$/.test(g)) {
@@ -3013,7 +3225,7 @@
                           if (byAlias) return byAlias.evalFunc;
                       }
                   }
-                  return this.compileCondition(g, strMap);
+                  return this._compileCondition(g, strMap);
               });
               // 照合順序付きの列でまとめる場合はキーを正規化する（'Apple' と 'APPLE' を同一視）。
               // 序数・SELECT 別名で指定された場合は元の式テキストまで辿って判定する
@@ -3043,7 +3255,7 @@
 
           // HAVING の絞り込み本体。出力行（SELECT 別名・隠し集計列 __hv_ を含む）に対して評価する
           const applyHaving = (rows) => {
-              const hFunc = this.compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(havingStrEff, aliases), aliases), aliases), strMap);
+              const hFunc = this._compileCondition(this._applyDateColumns(this._applyColumnCollations(this._assertNoAmbiguousColumns(havingStrEff, aliases), aliases), aliases), strMap);
               const dummyCols = {};
               if (rows.length > 0) Object.keys(rows[0]).forEach(k => dummyCols[k.toLowerCase()] = true);
               const kept = rows.filter(row => {
@@ -3061,6 +3273,22 @@
           };
 
           let resultSet = [];
+          // 集約と素の列を、GROUP BY 無しで混ぜたとき。
+          //
+          //   SELECT name, COUNT(*) FROM users   →  Alice | 11
+          //
+          // `name` はどの行のものでもよく、実際には最初に当たった行のものが出る。
+          // 多くの DB は拒むが、ここは受け付ける仕様なので**黙って返さない**。
+          // 画面はこの警告をコンソールとトーストへ流す
+          if (isAgg && !groupByStr) {
+              const bare = compiledSelects.filter(s => s.type === 'expr' && !/^\s*\*\s*$/.test(s.rawExpr || ''));
+              if (bare.length > 0) {
+                  const names = bare.map(s => s.alias || (s.rawExpr || '').trim()).slice(0, 3).join(', ');
+                  this._warn('AGG_NO_GROUP',
+                      `${names} is not aggregated and there is no GROUP BY, so its value comes from an arbitrary row.`
+                      + ` Add GROUP BY ${names}, or wrap it in an aggregate such as MIN() / MAX().`);
+              }
+          }
           if (isAgg || groupByStr) {
               // ROLLUP / GROUPING(): SELECT 式が GROUP BY のどの項目に対応するかを事前に対応付ける
               // （小計行で、まとめられた階層の列を NULL 表示・GROUPING()=1 にするため。
@@ -3207,12 +3435,18 @@
                                   const mid = Math.floor(vals.length / 2);
                                   aggRow[sel.alias] = vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
                               } else {
-                                  // STDDEV / VARIANCE / *_POP は母集団定義（MySQL 互換）、*_SAMP は n-1 の標本定義
+                                  // STDDEV / VARIANCE / *_POP は母集団定義（MySQL 互換）、*_SAMP は n-1 の標本定義。
+                                  //
+                                  // v1.53 まではここで小数 4 桁へ丸めていた。標準偏差が 0.00005 の
+                                  // ような分布では答えが 0 になり、品質管理や単価のばらつきを見る
+                                  // 用途では使いものにならない。丸めは呼ぶ側の判断なので
+                                  // ROUND(STDDEV(x), 4) と書いてもらう
                                   const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
                                   const sq = vals.reduce((a, b) => a + (b - mean) * (b - mean), 0);
                                   const variance = sq / (isSamp ? vals.length - 1 : vals.length);
                                   const isVar = sel.func === 'VARIANCE' || sel.func === 'VAR_POP' || sel.func === 'VAR_SAMP';
-                                  aggRow[sel.alias] = Number((isVar ? variance : Math.sqrt(variance)).toFixed(4));
+                                  const stat = isVar ? variance : Math.sqrt(variance);
+                                  aggRow[sel.alias] = isFinite(stat) ? stat : null;
                               }
                           } else if (sel.func === 'BIT_AND' || sel.func === 'BIT_OR' || sel.func === 'BIT_XOR') {
                               let acc = null;
@@ -3301,7 +3535,9 @@
                               [...freq.keys()].sort().forEach(k => { if (freq.get(k) > bestN) { bestN = freq.get(k); best = k; } });
                               aggRow[sel.alias] = best;
                           } else if (sel.func === 'CORR' || sel.func === 'COVAR_POP' || sel.func === 'COVAR_SAMP' || sel.func.indexOf('REGR_') === 0) {
-                              // 両方が数値の行のみ対象。CORR は母集団相関係数（小数4桁へ丸め）
+                              // 両方が数値の行のみ対象。CORR は母集団相関係数。
+                              // v1.53 まで小数 4 桁へ丸めていたが、相関係数も回帰係数も
+                              // 4 桁で足りない場面があるので丸めない（要るなら ROUND を書く）
                               const xs = [], ys = [];
                               groupPtrs.forEach(ptr => {
                                   const x = sel.argFunc ? sel.argFunc(ptr, this.tables, aliases) : null;
@@ -3320,7 +3556,7 @@
                                       sxx += (xs[i] - mx) * (xs[i] - mx);
                                       syy += (ys[i] - my) * (ys[i] - my);
                                   }
-                                  const r4 = (x) => (x === null || !isFinite(x)) ? null : Number(x.toFixed(4));
+                                  const r4 = (x) => (x === null || !isFinite(x)) ? null : x;
                                   if (sel.func === 'COVAR_POP') aggRow[sel.alias] = r4(sxy / n);
                                   else if (sel.func === 'COVAR_SAMP') aggRow[sel.alias] = r4(sxy / (n - 1));
                                   // REGR_*: SQL標準の引数順は REGR_f(Y, X)。ここでの収集は
@@ -3383,7 +3619,14 @@
                               // AVG は倍精度のまま返す。以前は 2 桁へ丸めていたため
                               // 0.000001 台の平均が 0 になり、率や単価が壊れていた。
                               // 2 桁で欲しい場合は ROUND(AVG(x), 2) と書く
-                              aggRow[sel.alias] = sel.func === 'SUM' ? sum : (cnt>0 ? sum/cnt : 0);
+                              //
+                              // 足す値が 1 つも無いとき（0 行／全 NULL）は NULL を返す。
+                              // v1.53 まではここが 0 で、`SUM(x) + 1` が「該当なし」なのに
+                              // 1 という数字になって帳票へ出ていた。0 が要るのは PIVOT の
+                              // 空セルだけなので、そちらは COALESCE で埋める
+                              aggRow[sel.alias] = cnt > 0
+                                  ? (sel.func === 'SUM' ? sum : sum / cnt)
+                                  : null;
                           }
                       } else if (sel.type === 'window') {
                           // 値は集計後の別パス（_applyPostAggWindows）で埋める。
@@ -3504,7 +3747,7 @@
                           if (knownOutputNames.has(nm)) return;
                       }
                       try {
-                          obAttach.push({ item, key: `__ob_${i}`, fn: this.compileCondition(item.expr, strMap) });
+                          obAttach.push({ item, key: `__ob_${i}`, fn: this._compileCondition(item.expr, strMap) });
                       } catch (e) { /* 式としてコンパイル不能: 出力キー解決に委ねる */ }
                   });
               }
@@ -3577,9 +3820,17 @@
                                   // 同じ結果セットの中で行ごとに列が違う（＝グリッドの列が欠ける・
                                   // 書き出した CSV の列数が揃わない）という状態になっていた
                                   const unmatched = ptr[alias] === -1;
+                                  // USING / NATURAL で結んだ列は左側の 1 本だけを出す
+                                  const hidden = usingHiddenByAlias[String(alias).toLowerCase()];
                                   t.getColumnNames().forEach(c => {
-                                      if (sel.exclude && sel.exclude.has(c.toLowerCase())) return;
-                                      put(c, unmatched ? null : t.getValue(c, ptr[alias]));
+                                      const lc = c.toLowerCase();
+                                      if (sel.exclude && sel.exclude.has(lc)) return;
+                                      if (hidden && hidden.has(lc) && !sel.only) return;
+                                      // 値は小文字名で引き、見出しは書かれた綴りで出す。
+                                      // `SELECT OrderID` は綴りが残るのに `SELECT *` だけ
+                                      // 小文字になっていたので、CSV を取り込んで書き出すと
+                                      // 見出しが変わって戻ってきていた
+                                      put(t.label(c), unmatched ? null : t.getValue(c, ptr[alias]));
                                   });
                               }
                           }
@@ -3630,7 +3881,7 @@
           // QUALIFY: 出力行（ウィンドウ関数の別名を含む）に対するフィルタ。
           // HAVING と同じく出力行ベースで評価する（QUALIFY rn = 1 のように別名で参照する）
           if (qualifyStr && resultSet.length > 0) {
-              const qFunc = this.compileCondition(qualifyStr, strMap);
+              const qFunc = this._compileCondition(qualifyStr, strMap);
               const qCols = {};
               Object.keys(resultSet[0]).forEach(k => qCols[k.toLowerCase()] = true);
               resultSet = resultSet.filter(row => {
@@ -3705,8 +3956,13 @@
                   // 出力行に対する式評価（集計書き換え済みの式・SELECT 別名を使った式など）
                   let fn;
                   try {
-                      fn = this.compileCondition(item.expr, strMap);
+                      fn = this._compileCondition(item.expr, strMap);
                   } catch (e) {
+                      // ここへ来る例外の多くは「その名前の列が無い」だが、
+                      // 照合順の綴り違い（ORDER BY s COLLATE ja_JP）まで
+                      // 「Column 's COLLATE ja_JP' not found.」に潰していた。
+                      // 何を直せばよいか判る例外はそのまま通す
+                      if (e && (e.__sqlError || /collation/i.test(e.message || ''))) throw e;
                       throw new Error(`Column '${item.expr}' not found.`);
                   }
                   const key = `__obv_${i}`;
@@ -3762,49 +4018,10 @@
               sortCols = orderCols;
           }
 
-          // DISTINCT ON (expr, ...): 並べ替え後の順序で、各キーの最初の行だけを残す
-          if (distinctOn && resultSet.length > 0) {
-              const keyOf = (row, expr) => {
-                  const nm = expr.replace(/^[a-zA-Z0-9_]+\./, '').toLowerCase();
-                  const k = Object.keys(row).find(x => x.toLowerCase() === nm);
-                  if (k === undefined) throw new Error(`DISTINCT ON expression '${expr}' must appear in the SELECT list.`);
-                  return row[k];
-              };
-              const seenOn = new Set();
-              resultSet = resultSet.filter(row => {
-                  const sig = JSON.stringify(distinctOn.map(e => keyOf(row, e)));
-                  if (seenOn.has(sig)) return false;
-                  seenOn.add(sig);
-                  return true;
-              });
-          }
-
-          // WITH TIES: 境界行と ORDER BY キーが等しい行を打ち切り位置の後ろに含める
-          let tieExtra = 0;
-          if (withTies && limitVal !== null && resultSet.length > 0) {
-              if (!sortCols || sortCols.length === 0) throw new Error("WITH TIES requires an ORDER BY clause.");
-              const off = offsetVal !== null ? Math.max(0, parseInt(offsetVal, 10)) : 0;
-              const lim = /%$/.test(String(limitVal))
-                  ? Math.max(1, Math.ceil(resultSet.length * parseFloat(limitVal) / 100))
-                  : parseInt(limitVal, 10);
-              const lastIdx = off + lim - 1;
-              if (lastIdx >= 0 && lastIdx < resultSet.length - 1) {
-                  const same = (a, b) => sortCols.every(oc => a[oc.col] === b[oc.col]);
-                  let j = lastIdx + 1;
-                  while (j < resultSet.length && same(resultSet[lastIdx], resultSet[j])) j++;
-                  tieExtra = j - (lastIdx + 1);
-              }
-          }
-
-          // ソート用の隠しキーを出力から除去する
-          if (resultSet.length > 0) {
-              const hasHidden = Object.keys(resultSet[0]).some(k => /^__(ob|oba|obv|hv)_/.test(k));
-              if (hasHidden) {
-                  resultSet.forEach(row => {
-                      for (const k in row) if (/^__(ob|oba|obv|hv)_/.test(k)) delete row[k];
-                  });
-              }
-          }
+          // DISTINCT ON / WITH TIES / 隠しキーの除去（詳細は各メソッドの頭注）
+          resultSet = this._applyDistinctOn(resultSet, distinctOn);
+          const tieExtra = withTies ? this._countTieExtra(resultSet, sortCols, limitVal, offsetVal) : 0;
+          this._stripHiddenSortKeys(resultSet);
 
           if (limitVal !== null || offsetVal !== null) {
               // 負の OFFSET は 0 扱い（slice の末尾相対解釈を防ぐ）
@@ -3855,6 +4072,7 @@
                   }
               });
           }
+          if (isIndexScan && indexScanCol) this._lastIndexUsed = `${fromTable}(${indexScanCol})`;
           return { data: resultSet, affectedRows: resultSet.length, columns: outCols };
       }
     });

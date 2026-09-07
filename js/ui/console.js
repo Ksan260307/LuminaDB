@@ -6,6 +6,8 @@
     (function () {
         const STORE_KEY = 'luminadb_console_visible';
         const MAX_ENTRIES = 300;
+        let dropped = 0;          // 上限を超えて捨てた行数（画面に出す）
+        let filterType = 'all';   // 画面に出す種別（すべて / エラー / 警告 / クエリ）
         let entries = [];
         let visible = false;
 
@@ -29,23 +31,45 @@
             const body = $('consoleBody');
             if (!body) return;
             if (entries.length === 0) {
-                body.innerHTML = `<div class="text-gray-600 italic">${i18nT('ログはまだありません。クエリを実行すると記録されます。')}</div>`;
+                body.innerHTML = `<div class="text-gray-400 italic">${i18nT('ログはまだありません。クエリを実行すると記録されます。')}</div>`;
             } else {
-                body.innerHTML = entries.map((e, i) => {
-                    const detail = e.detail ? ` <span class="text-gray-500">— ${escapeHtml(e.detail)}</span>` : '';
+                // 捨てた行があることを先頭に出す（黙って消えると、
+                // 「さっき出ていた警告が無い」が不具合に見える）
+                const head = dropped > 0
+                    ? `<div class="text-gray-500 italic border-b border-gray-700 pb-1 mb-1">`
+                      + `${escapeHtml(i18nT('古い {0} 行は上限（{1} 行）を超えたため捨てました。', dropped.toLocaleString(), MAX_ENTRIES.toLocaleString()))}</div>`
+                    : '';
+                const shown = entries
+                    .map((e, i) => ({ e, i }))
+                    .filter(({ e }) => filterType === 'all' || e.type === filterType);
+                // 絞り込み中は「何件中の何件を見ているか」を見出しへ出す。
+                // 印は未読の数を持つので、そちらとは別の数になる
+                const cntEl = $('consoleCount');
+                if (cntEl) cntEl.textContent = filterType === 'all'
+                    ? String(entries.length)
+                    : `${shown.length} / ${entries.length}`;
+                if (shown.length === 0) {
+                    body.innerHTML = head + `<div class="text-gray-400 italic">`
+                        + escapeHtml(i18nT('この種別のログはありません。')) + `</div>`;
+                    const cnt0 = $('consoleCount');
+                    if (cnt0) cnt0.textContent = String(entries.length);
+                    return;
+                }
+                body.innerHTML = head + shown.map(({ e, i }) => {
+                    const detail = e.detail ? ` <span class="text-gray-400">— ${escapeHtml(e.detail)}</span>` : '';
                     // SQL を持つ行はクリックでエディタへ再読込できる
                     const attrs = e.sql
                         ? ` data-cidx="${i}" title="${i18nT('クリックでエディタに読込')}" class="leading-relaxed whitespace-pre-wrap break-words cursor-pointer hover:bg-gray-800 rounded px-1 -mx-1"`
                         : ` class="leading-relaxed whitespace-pre-wrap break-words"`;
                     return `<div${attrs}>`
-                        + `<span class="text-gray-600">${e.time}</span> `
+                        + `<span class="text-gray-400">${e.time}</span> `
                         + `<span class="${typeClass(e.type)} font-semibold">[${typeLabel(e.type)}]</span> `
                         + `<span class="${typeClass(e.type)}">${escapeHtml(e.msg)}</span>${detail}</div>`;
                 }).join('');
             }
             body.scrollTop = body.scrollHeight;
             const cnt = $('consoleCount');
-            if (cnt) cnt.textContent = String(entries.length);
+            if (cnt && filterType === 'all') cnt.textContent = String(entries.length);
         }
 
         // ランチャーは「何件あるか」ではなく「何が起きたか」を出す。
@@ -69,10 +93,18 @@
             const { errors, warns } = unseen();
             if (badge) {
                 badge.textContent = errors > 0 ? String(errors) : (warns > 0 ? String(warns) : String(entries.length));
+                // 数字だけでは「7」が 7 件のエラーなのか 7 行のログなのか判らない。
+                // 色は付いていたが、色は意味を運ぶ唯一の手段にはできない
+                // （赤緑の見分けが付かない人には同じ丸に見える）。
+                // 読み上げにも触れる形で、何の数なのかを必ず添える
+                badge.title = errors > 0 ? i18nT('未読のエラー {0} 件', errors)
+                    : warns > 0 ? i18nT('未読の警告 {0} 件', warns)
+                    : i18nT('ログ {0} 行', entries.length);
+                badge.setAttribute('aria-label', badge.title);
                 badge.className = 'text-[10px] px-1.5 py-0.5 rounded-full min-w-[1.25rem] text-center '
                     + (errors > 0 ? 'bg-red-500 text-white'
                        : warns > 0 ? 'bg-amber-400 text-amber-900'
-                       : 'bg-gray-700 text-gray-400');
+                       : 'bg-gray-700 text-gray-200');
             }
             if (launcher) {
                 launcher.className = 'fixed bottom-4 left-4 z-40 inline-flex items-center gap-2 text-xs font-medium pl-3 pr-2.5 py-2 rounded-full shadow-lg border transition-colors '
@@ -101,11 +133,25 @@
         // 他モジュールから記録するためのグローバル関数（sql を渡すとクリックで再読込可能に）
         window.logConsole = function (type, msg, detail, sql) {
             entries.push({ time: nowStr(), type: type || 'info', msg: msg == null ? '' : String(msg), detail: detail == null ? '' : String(detail), sql: sql != null ? String(sql) : '' });
-            if (entries.length > MAX_ENTRIES) entries = entries.slice(-MAX_ENTRIES);
+            if (entries.length > MAX_ENTRIES) {
+                // 黙って捨てない。ここは WHERE 無しの警告など、
+                // 他のどこにも残らない記録の置き場でもある
+                dropped += entries.length - MAX_ENTRIES;
+                entries = entries.slice(-MAX_ENTRIES);
+            }
             if (visible) { seenCount = entries.length; render(); }
             updateBadge();
         };
-        window.clearConsole = function () { entries = []; seenCount = 0; render(); updateBadge(); };
+        window.clearConsole = function () { entries = []; seenCount = 0; dropped = 0; render(); updateBadge(); };
+        (function bindConsoleFilter() {
+            const sel = $('consoleFilter');
+            if (!sel) return;
+            sel.addEventListener('change', () => { filterType = sel.value; render(); });
+        })();
+        // コンソールの開閉は Ctrl+` とランチャーのクリックにしか入口が無かった。
+        // コマンドパレットからも呼べるように、外へ出しておく
+        window.toggleConsole = function (v) { setVisible(v === undefined ? !visible : !!v); return visible; };
+        window.isConsoleVisible = function () { return visible; };
 
         // --- ワイヤリング（DOM は本スクリプトより前に定義済み。他UIモジュールと同じ即時初期化） ---
         const launcher = $('consoleLauncher');
@@ -115,7 +161,20 @@
         const bodyEl = $('consoleBody');
         if (launcher) launcher.addEventListener('click', () => setVisible(true));
         if (closeBtn) closeBtn.addEventListener('click', () => setVisible(false));
-        if (clearBtn) clearBtn.addEventListener('click', () => window.clearConsole());
+        if (clearBtn) clearBtn.addEventListener('click', () => {
+            // 消す前に控える。ここは NO_WHERE の警告など
+            // **他のどこにも残っていない記録**の置き場なので、
+            // 1 クリックで取り返しがつかなくなるのは重すぎる
+            const kept = entries.slice();
+            const n = kept.length;
+            window.clearConsole();
+            if (n > 0 && typeof showToast === 'function') {
+                showToast(i18nT('ログ {0} 行を消しました。', n.toLocaleString()), false, {
+                    label: i18nT('元に戻す'),
+                    fn: () => { entries = kept; seenCount = entries.length; render(); updateBadge(); }
+                });
+            }
+        });
 
         // ログ全体をクリップボードへコピー
         if (copyBtn) copyBtn.addEventListener('click', () => {

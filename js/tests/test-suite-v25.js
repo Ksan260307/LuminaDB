@@ -318,7 +318,10 @@
       fn('V25Row selection is highlighted', () => {
         runGrid("SELECT id, name, salary FROM v25_ui ORDER BY id");
         clickCell(1, 1);
-        return els.resArea.querySelectorAll('#resultsTbody tr.bg-blue-50\\/60').length === 1;
+        // v1.51: 印を濃くした（bg-blue-50/60 は白地との差がほぼ無く、
+        // 「－ 行」で消える行の目印として読み取れなかった）
+        return els.resArea.querySelectorAll('#resultsTbody tr[aria-selected="true"]').length === 1
+            && els.resArea.querySelectorAll('#resultsTbody tr.bg-blue-100').length === 1;
       });
       fn('V25Row delete removes the selected row only', () => {
         runGrid("SELECT id, name, salary FROM v25_ui ORDER BY id");
@@ -364,8 +367,9 @@
       // 12. フロントエンド: クエリ履歴パネル
       // ============================================================
       fn('V25Hist panel lists entries', () => {
-        // isTesting 中は pushQueryHistory が抑制されるので、localStorage を直接用意する
-        localStorage.setItem('luminadb_query_history', JSON.stringify([
+        // isTesting 中は pushQueryHistory が抑制されるので、置き場へ直接入れる
+        //（v1.48 から履歴は暗号化した IndexedDB。luminaSecretSave が写しも更新する）
+        luminaSecretSave('query_history', ([
           'SELECT 1 AS one', 'SELECT * FROM v25_ui', 'UPDATE v25_ui SET salary = 1'
         ]));
         document.getElementById('openHistoryBtn').click();
@@ -417,7 +421,7 @@
         db.executeQuery("DROP DOMAIN IF EXISTS v25_code");
         ['v25_ui', 'v25_ti', 'v25_d3', 'v25_d2', 'v25_d1', 'v25_u', 'v25_g', 'v25_tree', 'v25_e']
             .forEach(t => db.executeQuery(`DROP TABLE IF EXISTS ${t}`));
-        try { localStorage.removeItem('luminadb_query_history'); } catch (e) { /* 無効環境 */ }
+        try { luminaSecretSave('query_history', []); } catch (e) { /* 無効環境 */ }
         setQueryValue('');
         renderTree();
         return true;

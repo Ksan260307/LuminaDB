@@ -132,13 +132,123 @@
         return result;
     }
 
-    function updateHighlight() {
-      let text = els.query.value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    // 直近のエラーが指している範囲（{start, end}。無ければ null）。
+    // 打ち始めたら消す ＝ 直したはずの場所に赤い線が残り続けないようにする
+    let sqlErrorRange = null;
+
+    function highlightChunk(src) {
+      let text = src.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       text = text.replace(/('[^']*')|("[^"]*")/g, '<span class="hl-string">$1$2</span>');
       text = text.replace(/\b(\d+(\.\d+)?)\b/g, '<span class="hl-number">$1</span>');
       text = text.replace(new RegExp(`\\b(${keywords.join('|')})\\b`, 'gi'), '<span class="hl-keyword">$&</span>');
+      return text;
+    }
+
+    // 色分けの上に重ねる装飾（エラーの波線・検索の一致・括弧の対応）。
+    // それぞれの持ち主が「いまどこを光らせたいか」を返す関数を登録し、
+    // ここで 1 本にまとめる。装飾ごとに更新経路を持つと、片方の描き直しで
+    // もう片方が消える（実際、検索と波線は同じ層を奪い合う）
+    const hlMarkSources = [];
+    function registerHighlightMarks(fn) { hlMarkSources.push(fn); }
+
+    function collectHighlightMarks(v) {
+      const out = [];
+      if (sqlErrorRange) out.push({ start: sqlErrorRange.start, end: sqlErrorRange.end, cls: 'hl-error' });
+      hlMarkSources.forEach(fn => {
+        try { (fn(v) || []).forEach(m => { if (m && m.end > m.start) out.push(m); }); }
+        catch (e) { /* 装飾が転んでも本文は描く */ }
+      });
+      // 範囲内に収め、重なりは先に来たほうを残す（入れ子の span を作らない）
+      const clean = out
+        .map(m => ({ start: Math.max(0, m.start | 0), end: Math.min(v.length, m.end | 0), cls: m.cls }))
+        .filter(m => m.end > m.start)
+        .sort((a, b) => a.start - b.start || b.end - a.end);
+      const kept = [];
+      let last = -1;
+      for (const m of clean) {
+        if (m.start < last) continue;
+        kept.push(m);
+        last = m.end;
+      }
+      return kept;
+    }
+
+    function updateHighlight() {
+      const v = els.query.value;
+      const marks = collectHighlightMarks(v);
+      let text = '';
+      let at = 0;
+      for (const m of marks) {
+        text += highlightChunk(v.slice(at, m.start));
+        text += `<span class="${m.cls}">${highlightChunk(v.slice(m.start, m.end))}</span>`;
+        at = m.end;
+      }
+      text += highlightChunk(v.slice(at));
       if(text[text.length-1] === '\n') text += ' ';
       els.hl.innerHTML = text;
+      if (typeof renderLineNumbers === 'function') renderLineNumbers();
+    }
+
+    // ------------------------------------------------------------------
+    // エラーが起きた場所を突き止める
+    //
+    // これまでエラーは結果領域に赤い文字で出るだけで、**エディタのどこが悪いのか**は
+    // 自分で探すしかなかった。10 行の SQL でも、';' 区切りの 20 文なら尚更。
+    //
+    // エンジンの例外は文字位置を持っていない。持たせるのはパーサ全体に手を入れる
+    // 話になるので、ここでは伝わっている情報だけで当てにいく:
+    //   1. メッセージが引用している名前（Table 'usrs' not found の 'usrs'）を本文から探す
+    //   2. 見つからなければ、失敗した文そのものの範囲を指す
+    // 当てられなければ何も出さない（見当違いの場所に赤い線を引くほうが有害）
+    // ------------------------------------------------------------------
+    function locateSqlError(text, message, statement) {
+      const src = String(text || '');
+      if (!src) return null;
+      // 文の範囲。複数文スクリプトでは、まずここまで絞る
+      let from = 0, to = src.length;
+      if (statement) {
+        const at = src.indexOf(statement);
+        if (at !== -1) { from = at; to = at + statement.length; }
+      }
+      const msg = String(message || '');
+      // 引用された名前を長い順に試す。'a' のような 1 文字は本文のどこにでも
+      // 当たってしまうので、2 文字以上に限る
+      const names = [...msg.matchAll(/[`'"]([^`'"]{2,})[`'"]/g)].map(m => m[1])
+          .sort((a, b) => b.length - a.length);
+      const hay = src.slice(from, to);
+      for (const name of names) {
+        // 語として現れる位置を探す（部分一致だと 'id' が 'width' に当たる）
+        const re = new RegExp(`(^|[^A-Za-z0-9_])(${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?![A-Za-z0-9_])`, 'i');
+        const m = re.exec(hay);
+        if (m) {
+          const at = from + m.index + m[1].length;
+          return { start: at, end: at + m[2].length };
+        }
+      }
+      // 名前で当てられなくても、文が特定できているならその範囲を指す。
+      // 全文が 1 文しかないときは「全部が赤い」だけで情報が無いので出さない
+      if (statement && (from > 0 || to < src.trimEnd().length)) return { start: from, end: to };
+      return null;
+    }
+
+    // 範囲を立てる / 消す。呼ぶ側（query-runner）は成否にかかわらず必ず通す
+    function setSqlErrorRange(range) {
+      sqlErrorRange = (range && range.end > range.start) ? range : null;
+      updateHighlight();
+      return sqlErrorRange;
+    }
+    function clearSqlErrorRange() { return setSqlErrorRange(null); }
+
+    // エラー箇所へカーソルを送って選択する（結果領域のリンクから呼ぶ）
+    function focusSqlError() {
+      if (!sqlErrorRange) return false;
+      const el = els.query;
+      el.focus();
+      try { el.setSelectionRange(sqlErrorRange.start, sqlErrorRange.end); } catch (e) { /* 範囲外なら何もしない */ }
+      // 折り返しの下の方だと画面外にいることがあるので、行の高さから見当を付けて送る
+      const before = el.value.slice(0, sqlErrorRange.start).split('\n').length - 1;
+      el.scrollTop = Math.max(0, before * 21 - el.clientHeight / 2);
+      return true;
     }
 
     // --- Autocomplete Logic ---
@@ -205,6 +315,10 @@
 
     function hideSuggestions() {
         els.suggestBox.classList.add('hidden');
+        // 中身も捨てる。以前は currentSuggestions が前回の並びを持ったままで、
+        // 「いま何が候補なのか」を外から見ると嘘の答えが返っていた
+        currentSuggestions = [];
+        suggestIndex = -1;
         // 支援技術へ「候補は閉じた」と伝える。付けっぱなしだと開いていると読まれ続ける
         els.query.setAttribute('aria-expanded', 'false');
         els.query.removeAttribute('aria-activedescendant');
@@ -212,18 +326,58 @@
 
     // 候補一覧は listbox / option として組む。role が無いと支援技術には
     // ただの div の山にしか見えず、「何件出ていて、いま何番目を選んでいるか」が届かない
+    // 候補の意味付けに使う文脈（この文で使っている表と列）。
+    // showSuggestions が組み立て、renderSuggestBox が読む
+    let suggestCtx = { tables: new Set(), columns: new Set(), columnType: Object.create(null) };
+
     function renderSuggestBox() {
-        els.suggestBox.innerHTML = currentSuggestions.map((s, i) => `
-            <div id="suggestOpt${i}" role="option" aria-selected="${i === suggestIndex}" class="px-3 py-1.5 cursor-pointer ${i === suggestIndex ? 'bg-blue-100 text-blue-800 font-semibold' : 'hover:bg-gray-50 text-gray-600'}" data-index="${i}">${escapeHtml(s)}</div>
-        `).join('');
+        // 種別（表 / 列 / 関数 / 語）と、関数なら引数の並びを添える。
+        // 以前は素の文字列が並ぶだけで、`FORMAT` が関数なのか列なのかも、
+        // 引数が何個要るのかも判らなかった
+        const describe = (w) => (typeof luminaDescribeSuggestion === 'function')
+            ? luminaDescribeSuggestion(w, suggestCtx) : { kind: '', hint: '' };
+        els.suggestBox.innerHTML = currentSuggestions.map((s, i) => {
+            const d = describe(s);
+            const on = i === suggestIndex;
+            return `<div id="suggestOpt${i}" role="option" aria-selected="${on}"`
+                + ` class="px-3 py-1.5 cursor-pointer flex items-baseline gap-2 ${on ? 'bg-blue-100 text-blue-800 font-semibold' : 'hover:bg-gray-50 text-gray-600'}" data-index="${i}">`
+                + `<span class="shrink-0">${escapeHtml(s)}</span>`
+                + (d.kind ? `<span class="text-[10px] uppercase tracking-wide opacity-80 shrink-0">${escapeHtml(d.kind)}</span>` : '')
+                + (d.hint ? `<span class="text-[11px] opacity-70 truncate ml-auto">${escapeHtml(d.hint)}</span>` : '')
+                + `</div>`;
+        }).join('');
         if (suggestIndex >= 0) els.query.setAttribute('aria-activedescendant', `suggestOpt${suggestIndex}`);
         else els.query.removeAttribute('aria-activedescendant');
     }
 
-    function showSuggestions() {
-        const wordInfo = getCurrentWord();
-        // 修飾子付き（`u.`）は語が空でも候補を出す。素の語は 1 文字以上必要
-        if (!wordInfo || (!wordInfo.qualifier && wordInfo.word.length < 1)) {
+    // force=true は「利用者が明示的に候補を求めた」とき（Ctrl+Space）。
+    // 打ちながらの自動表示は 1 文字以上を要るままにする（毎キーで全件は邪魔）
+    // カーソルの直前が「名前を置く場所」か。
+    // FROM / JOIN / INTO / UPDATE / TABLE の直後は表、
+    // WHERE / AND / OR / ON / SELECT / BY / SET の直後は列が来る
+    const NAME_SLOT_RE = /\b(from|join|into|update|table|where|and|or|on|select|by|set|having|using)\s+$/i;
+    function atNameSlot() {
+        try {
+            const caret = els.query.selectionStart;
+            if (caret !== els.query.selectionEnd) return false;
+            return NAME_SLOT_RE.test(els.query.value.slice(0, caret));
+        } catch (e) { return false; }
+    }
+
+    function showSuggestions(force) {
+        let wordInfo = getCurrentWord();
+        // 語の切れ目（空白の直後）では getCurrentWord() が null を返す。
+        // 明示的に求められたときは、カーソル位置の「空の語」として扱う
+        if (!wordInfo && force) {
+            const caret = els.query.selectionStart;
+            wordInfo = { qualifier: null, word: '', start: caret, end: caret };
+        }
+        // 修飾子付き（`u.`）は語が空でも候補を出す。素の語は 1 文字以上必要。
+        //
+        // ただし **求められたときは空でも出す**。以前はここで必ず隠していたので、
+        // `SELECT ` の直後に「この文でどんな列が使えるのか」を尋ねる手段が無く、
+        // 当たりを付けて 1 文字打つしかなかった（列名を知らないと引けない補完）
+        if (!wordInfo || (!wordInfo.qualifier && wordInfo.word.length < 1 && !force)) {
             hideSuggestions();
             return;
         }
@@ -252,6 +406,17 @@
                 ? tableNames
                 : [...ctxCols, ...tableNames, ...keywords];
         }
+        // 種別を出すための文脈を控える（renderSuggestBox が読む）
+        suggestCtx = { tables: new Set(), columns: new Set(), columnType: Object.create(null) };
+        Object.keys(db.tables).forEach(t => { if (!t.startsWith('__')) suggestCtx.tables.add(t); });
+        Object.keys(tblMap).forEach(a => {
+            const t = db.tables[tblMap[a]];
+            if (!t) return;
+            t.getColumnNames().forEach(c => {
+                suggestCtx.columns.add(c);
+                if (!suggestCtx.columnType[c]) suggestCtx.columnType[c] = (t.colTypes && t.colTypes[c]) || '';
+            });
+        });
         currentSuggestions = [...new Set(pool)]
             .filter(s => s.toLowerCase().startsWith(lowerWord) && s.toLowerCase() !== lowerWord)
             .slice(0, 20);
@@ -295,7 +460,9 @@
     }
 
     els.suggestBox.addEventListener('click', (e) => {
-        const div = e.target.closest('div');
+        // 候補 1 件は span を数個持つようになったので、data-index を持つ祖先まで遡る
+        // （e.target.closest('div') だと中の span で止まって何も起きない）
+        const div = e.target.closest('[data-index]');
         if (div && div.dataset.index !== undefined) {
             insertSuggestion(currentSuggestions[div.dataset.index]);
             els.query.focus();
@@ -305,26 +472,54 @@
     els.query.addEventListener('blur', () => setTimeout(hideSuggestions, 200));
 
     // --- クエリ履歴 (localStorage 永続化 / Ctrl+↑↓ で巡回) ---
-    const HISTORY_KEY = 'luminadb_query_history';
+    // 履歴には SQL がそのまま残る＝値もそのまま残るので、表と同じ扱い
+    // （暗号化した IndexedDB）にする。'luminadb_query_history' は旧版の平文の置き場で、
+    // 起動時に引き取って消す
+    const HISTORY_STORE = 'query_history';
+    const HISTORY_LEGACY_KEY = 'luminadb_query_history';
     const HISTORY_MAX = 50;
     let historyIndex = -1; // -1 = 履歴外（現在の入力）
     let historyDraft = '';
 
-    function loadQueryHistory() {
-        try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch (e) { return []; }
+    // 記録そのもの（{ sql, at }）。旧版が残した文字列の配列も受け取る
+    function loadQueryHistoryEntries() {
+        const v = luminaSecretPeek(HISTORY_STORE);
+        if (!Array.isArray(v)) return [];
+        return v.map(x => (typeof x === 'string' ? { sql: x, at: null } : x))
+                .filter(x => x && typeof x.sql === 'string');
     }
+    // SQL だけの配列。パレットや Ctrl+↑↓ はこちらを使う
+    function loadQueryHistory() {
+        return loadQueryHistoryEntries().map(x => x.sql);
+    }
+    // 読めた時点で履歴パネルを描き直す（開いていなければ何もしない）
+    luminaSecretLoad(HISTORY_STORE, HISTORY_LEGACY_KEY, []).then(() => {
+        try { if (typeof renderHistoryList === 'function') renderHistoryList(); } catch (e) { /* まだ描けない */ }
+    });
 
     // 実行したクエリを履歴へ積む（重複は最新位置へ移動、最大50件）
     function pushQueryHistory(sql) {
         historyIndex = -1;
         if (isTesting) return;
         try {
-            const h = loadQueryHistory().filter(q => q !== sql);
-            h.push(sql);
+            // 「いつ実行したか」も残す。
+            // 文字列だけを積んでいたので、一覧は SQL が並ぶだけで、
+            // どれがさっきのものかを時刻から辿れなかった。
+            // 古い置き場（文字列の配列）はそのまま読めるようにしてある
+            const h = loadQueryHistoryEntries().filter(x => x.sql !== sql);
+            h.push({ sql, at: Date.now() });
             while (h.length > HISTORY_MAX) h.shift();
-            localStorage.setItem(HISTORY_KEY, JSON.stringify(h));
-        } catch (e) { /* localStorage が使えない環境では履歴なしで続行 */ }
+            luminaSecretSave(HISTORY_STORE, h);
+        } catch (e) { /* 置き場が使えない環境では履歴なしで続行 */ }
     }
+
+    // 開くたびに描き直す（起動時の中身が固まって出ていた）
+    (function bindHistoryOpen() {
+        const m = document.getElementById('historyModal');
+        if (m) m.addEventListener('lumina:modalopen', () => {
+            try { renderHistoryList(); } catch (e) { /* まだ描けなければ次回に任せる */ }
+        });
+    })();
 
     // dir: -1 = 過去へ / +1 = 新しい方へ（履歴の先を越えると編集中の下書きに戻る）
     // ============================================================================
@@ -333,10 +528,13 @@
     // ============================================================================
     function renderHistoryList() {
         const list = document.getElementById('historyList');
-        const q = (document.getElementById('historySearch').value || '').trim().toLowerCase();
+        // 全角で打っても当たるようにする。
+        // 大文字小文字だけ畳んでいたので、`ＳＥＬＥＣＴ` では何も出なかった
+        const fold = (s) => String(s).normalize('NFKC').toLowerCase();
+        const q = fold((document.getElementById('historySearch').value || '').trim());
         // 新しいものを上に出す
-        const all = loadQueryHistory().slice().reverse();
-        const items = q === '' ? all : all.filter(s => s.toLowerCase().includes(q));
+        const all = loadQueryHistoryEntries().slice().reverse();
+        const items = q === '' ? all : all.filter(x => fold(x.sql).includes(q));
         document.getElementById('historyCount').textContent = q === ''
             ? `(${all.length})`
             : `(${items.length} / ${all.length})`;
@@ -345,12 +543,23 @@
             list.innerHTML = `<div class="text-sm text-gray-500 text-center py-10">${all.length === 0 ? i18nT('履歴はまだありません。') : i18nT('一致する履歴がありません。')}</div>`;
             return;
         }
-        items.forEach(sql => {
+        items.forEach(rec => {
+            const sql = rec.sql;
             const row = document.createElement('div');
             row.className = 'flex items-start gap-2 py-2 group';
             const btn = document.createElement('button');
-            btn.className = 'flex-1 text-left font-mono text-xs text-gray-700 hover:text-blue-700 whitespace-pre-wrap break-all';
+            // 高さ 16px の帯だったので、行そのものを掴めるようにする
+            btn.className = 'flex-1 text-left font-mono text-xs text-gray-700 hover:text-blue-700 whitespace-pre-wrap break-all py-1 rounded hover:bg-gray-50';
             btn.textContent = sql;   // textContent 経由なのでエスケープ不要
+            // いつ実行したか。記録の無い旧版のぶんは出さない
+            if (rec.at) {
+                const when = document.createElement('span');
+                when.className = 'shrink-0 text-[11px] text-gray-500 font-sans tabular-nums pt-1';
+                const d = new Date(rec.at);
+                when.textContent = d.toLocaleTimeString();
+                when.title = d.toLocaleString();
+                row.appendChild(when);
+            }
             btn.addEventListener('click', () => {
                 setQueryValue(sql);
                 closeModal('historyModal');
@@ -358,7 +567,7 @@
             });
             const run = document.createElement('button');
             run.className = 'shrink-0 text-xs border border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-700 px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity';
-            run.textContent = 'Run';
+            run.textContent = i18nT('実行');
             run.addEventListener('click', () => {
                 setQueryValue(sql);
                 closeModal('historyModal');
@@ -377,7 +586,7 @@
     });
     document.getElementById('historySearch').addEventListener('input', renderHistoryList);
     document.getElementById('historyClearBtn').addEventListener('click', () => {
-        try { localStorage.removeItem(HISTORY_KEY); } catch (e) { /* localStorage 無効環境 */ }
+        try { luminaSecretSave(HISTORY_STORE, []); } catch (e) { /* 置き場が無効な環境 */ }
         historyIndex = -1;
         renderHistoryList();
     });
@@ -406,11 +615,18 @@
     let redoStack = [];
     let saveTimeout;
 
+    // 取り消し履歴の上限。1 段ごとに本文まるごとの写しを持つので、
+    // 上限が無いと長く書き続けたぶんだけ際限なく増える（20KB の SQL を 1 時間
+    // 触り続けると 100MB 規模。タブは 12 枚まで持てるのでそのぶん掛かる）。
+    // 200 段あれば手で戻す範囲は十分に覆う
+    const UNDO_MAX = 200;
+
     function saveQueryState() {
         if (isTesting) return;
         const val = els.query.value;
         if (undoStack.length === 0 || undoStack[undoStack.length - 1] !== val) {
             undoStack.push(val);
+            if (undoStack.length > UNDO_MAX) undoStack.splice(0, undoStack.length - UNDO_MAX);
             redoStack = [];
         }
     }
@@ -437,7 +653,9 @@
         ].join('\n');
     }
 
-    const TABS_KEY = 'luminadb_editor_tabs';
+    // タブの中身は「いま書いている SQL」そのもの。履歴と同じ理由で暗号化する
+    const TABS_STORE = 'editor_tabs';
+    const TABS_LEGACY_KEY = 'luminadb_editor_tabs';
     const TABS_MAX = 12;
     let tabs = [];
     let activeTabId = null;
@@ -465,6 +683,25 @@
 
     const activeTab = () => tabs.find(t => t.id === activeTabId) || null;
 
+    // 同じ名前になった札に連番を振る。
+    // 名前は「動詞＋表名」で作るので、同じ表を 8 枚開くと
+    // 全部「SELECT users」になり、札としての用を成していなかった。
+    // 自分で名前を付けた札（custom）はそのまま
+    function disambiguateTabNames() {
+        const seen = new Map();
+        tabs.forEach(t => {
+            if (t.custom) return;
+            const base = t.name.replace(/\s\(\d+\)$/, '');
+            const n = (seen.get(base) || 0) + 1;
+            seen.set(base, n);
+            t.name = n === 1 ? base : `${base} (${n})`;
+        });
+        // 1 枚しか無い名前からは連番を外す（後ろの札を閉じたとき）
+        const count = new Map();
+        tabs.forEach(t => { if (!t.custom) { const b = t.name.replace(/\s\(\d+\)$/, ''); count.set(b, (count.get(b) || 0) + 1); } });
+        tabs.forEach(t => { if (!t.custom && count.get(t.name.replace(/\s\(\d+\)$/, '')) === 1) t.name = t.name.replace(/\s\(\d+\)$/, ''); });
+    }
+
     // 現在の入力をタブへ反映して保存する（input イベントが飛ばない
     // プログラム由来の書き換え — 履歴読込・整形・Clear などから呼ぶ）
     function touchActiveTab() {
@@ -477,26 +714,51 @@
     function persistTabs() {
         if (isTesting) return;
         try {
-            localStorage.setItem(TABS_KEY, JSON.stringify({
+            luminaSecretSave(TABS_STORE, {
                 activeTabId,
                 tabs: tabs.map(t => ({ id: t.id, name: t.name, custom: !!t.custom, sql: t.sql }))
-            }));
-        } catch (e) { /* localStorage が使えない環境ではセッション限りで続行 */ }
+            });
+        } catch (e) { /* 置き場が使えない環境ではセッション限りで続行 */ }
     }
 
     // 現在の入力内容と undo/redo を、いま開いているタブへ書き戻す
-    function syncActiveTab() {
+    // rename を偽にすると本文だけ書き戻して名前は据え置く。
+    //
+    // 打鍵のたび（400ms ごと）に deriveTabName を当て直していたので、
+    // `SELECT * FROM users` と打つあいだタブ名は
+    // 'S' → 'SE' → … → 'SELECT' → 'SELECT users' と目の前で変わり続けていた。
+    // 名前が動くと、いま何枚目のどれを書いているのかを目で追えなくなる。
+    // 名前を決め直すのは「区切りがついたとき」— 実行・タブ切替・離脱・
+    // プログラムからの流し込み — に限る
+    function syncActiveTab(rename = true) {
         const t = activeTab();
         if (!t) return;
         t.sql = els.query.value;
         t.undoStack = undoStack;
         t.redoStack = redoStack;
-        if (!t.custom) t.name = deriveTabName(t.sql);
+        if (rename && !t.custom) t.name = deriveTabName(t.sql);
     }
+
+    // 区切りのついたところで名前を確定する（実行時に query-runner が呼ぶ）
+    function commitTabName() {
+        const t = activeTab();
+        if (!t || t.custom) return;
+        t.sql = els.query.value;
+        const next = deriveTabName(t.sql);
+        if (next === t.name) return;
+        t.name = next;
+        renderTabs();
+        persistTabs();
+        if (typeof refreshDocumentTitle === 'function') refreshDocumentTitle();
+    }
+    window.luminaCommitTabName = commitTabName;
+    // ブラウザのタブ名に添える見出し（js/ui/state.js が読む）
+    window.luminaActiveTabName = () => { const t = activeTab(); return t ? t.name : ''; };
 
     function renderTabs() {
         const wrap = document.getElementById('editorTabs');
         if (!wrap) return;
+        disambiguateTabNames();
         wrap.setAttribute('role', 'tablist');
         wrap.setAttribute('aria-label', i18nT('エディタタブ'));
         wrap.innerHTML = '';
@@ -522,9 +784,10 @@
             el.appendChild(label);
             if (tabs.length > 1) {
                 const x = document.createElement('button');
-                x.className = 'text-gray-500 hover:text-red-600 leading-none px-0.5';
+                x.className = 'text-gray-500 hover:text-red-600 leading-none w-6 h-6 grid place-items-center rounded hover:bg-gray-200/70 shrink-0';
                 x.textContent = '×';
-                x.title = i18nT('このタブを閉じる');
+                x.title = i18nT('「{0}」を閉じる', tab.name);
+                x.setAttribute('aria-label', x.title);
                 x.dataset.closeId = tab.id;
                 el.appendChild(x);
             }
@@ -546,7 +809,21 @@
         updateHighlight();
         renderTabs();
         persistTabs();
+        if (typeof refreshDocumentTitle === 'function') refreshDocumentTitle();
+        scrollActiveTabIntoView();
         els.query.focus();
+    }
+
+    // 選んだ札を見える位置へ送る。
+    // 12 枚まで開けるのに横スクロールは手で送るしかなく、
+    // Alt+3 で切り替えても画面外のままだった（どれが選ばれているか見えない）
+    function scrollActiveTabIntoView() {
+        const wrap = document.getElementById('editorTabsWrap');
+        const el = wrap && wrap.querySelector(`[data-tab-id="${activeTabId}"]`);
+        if (!wrap || !el) return;
+        const r = el.getBoundingClientRect(), w = wrap.getBoundingClientRect();
+        if (r.left < w.left) wrap.scrollLeft -= (w.left - r.left) + 8;
+        else if (r.right > w.right) wrap.scrollLeft += (r.right - w.right) + 8;
     }
 
     function addTab(sql) {
@@ -586,7 +863,14 @@
     function renameTab(id) {
         const tab = tabs.find(x => x.id === id);
         if (!tab) return;
-        const name = window.prompt(i18nT('タブ名'), tab.name);
+        // 検査は同期で呼ぶので、そのときだけ従来どおり prompt を通す
+        const ask = (typeof isTesting !== 'undefined' && isTesting)
+            ? Promise.resolve(window.prompt(i18nT('タブ名'), tab.name))
+            : luminaAskName(i18nT('タブ名'), tab.name);
+        ask.then((name) => applyTabName(tab, name));
+    }
+
+    function applyTabName(tab, name) {
         if (name === null) return;
         const trimmed = name.trim();
         if (trimmed === '') { tab.custom = false; tab.name = deriveTabName(tab.sql); }
@@ -595,9 +879,10 @@
         persistTabs();
     }
 
-    function initTabs() {
-        let saved = null;
-        try { saved = JSON.parse(localStorage.getItem(TABS_KEY) || 'null'); } catch (e) { saved = null; }
+    // 置き場が非同期になったので、読めるまでは「初回起動と同じ」画面を出し、
+    // 読めた時点で書きかけへ差し替える。差し替えは、利用者がまだ何も打っていない
+    // ときだけ行う（打ち始めていたらそれを消さない）
+    function initTabs(saved) {
         if (saved && Array.isArray(saved.tabs) && saved.tabs.length > 0) {
             tabs = saved.tabs.slice(0, TABS_MAX).map(t => ({
                 id: ++tabSeq,
@@ -671,6 +956,9 @@
         updateHighlight();
         saveQueryState();
         touchActiveTab();
+        // input イベントは飛ばないので、それを待っている表示はここから起こす。
+        // 忘れるとパラメータの帯が前のクエリのまま残る（消えない入力欄が出る）
+        if (typeof renderParamBar === 'function') renderParamBar();
     }
 
     // ------------------------------------------------------------------
@@ -686,21 +974,29 @@
     // 「この仕組みが入れた内容のまま触られていない」場合は同じタブを使い回す
     // ------------------------------------------------------------------
     let editorContentIsGenerated = true;   // 起動直後の空/復元内容は守る対象ではない
-    function loadIntoEditor(sql) {
+    // opts.quiet: 呼んだ側が自前で説明を出すときは、こちらの汎用の知らせを止める
+    // （「新しいタブで開きました。」が先に出て、肝心の説明が後ろへ回っていた）
+    function loadIntoEditor(sql, opts) {
+        const quiet = !!(opts && opts.quiet);
         const cur = els.query.value.trim();
         const mine = editorContentIsGenerated || cur === '';
         if (mine || tabs.length >= TABS_MAX) {
             setQueryValue(sql);
             editorContentIsGenerated = true;
-            if (!mine) showToast(i18nT('エディタの内容を置き換えました（Ctrl+Z で戻せます）。'));
+            if (!mine && !quiet) showToast(i18nT('エディタの内容を置き換えました（Ctrl+Z で戻せます）。'));
             return;
         }
         addTab(sql);
         editorContentIsGenerated = true;
-        showToast(i18nT('新しいタブで開きました。'));
+        if (!quiet) showToast(i18nT('新しいタブで開きました。'));
     }
     // 人が打った瞬間から「守る対象」に変わる
-    els.query.addEventListener('input', () => { editorContentIsGenerated = false; });
+    els.query.addEventListener('input', () => {
+        editorContentIsGenerated = false;
+        // 直したそばから赤い波線が残っていると、直っていないように見える。
+        // 位置は文字数で持っているので、1 文字打っただけでもうずれている
+        if (sqlErrorRange) sqlErrorRange = null;
+    });
 
     // カーソル位置へテキストを挿入する（サイドバーのカラム名クリック等から使う）。
     // 直前が識別子文字なら区切りの空白を足し、挿入後はカーソルを末尾へ送る
@@ -757,22 +1053,38 @@
         return null;
     }
 
-    initTabs();
+    // まずは書きかけ無しで立ち上げ（初回起動と同じ画面）、
+    // 暗号化した置き場が読めた時点で前回の続きへ差し替える。
+    // 読み込みは数 ms だが、そのあいだに打ち始めていたらそれを優先する
+    initTabs(null);
+    luminaSecretLoad(TABS_STORE, TABS_LEGACY_KEY, null).then(saved => {
+        if (!saved || !Array.isArray(saved.tabs) || saved.tabs.length === 0) return;
+        const typed = els.query.value;
+        const untouched = tabs.length === 1 && (typed === '' || typed === firstRunSql());
+        if (!untouched) return;
+        initTabs(saved);
+    }).catch(() => { /* 読めなければ初回起動のままで困らない */ });
     saveQueryState();
     updateHighlight();
 
     els.query.addEventListener('input', () => {
         updateHighlight();
-        showSuggestions();
+        // 名前が来ると決まっている位置では、1 文字打つのを待たずに出す。
+        // `SELECT * FROM ` と打った時点で表の一覧が欲しいのに、
+        // 候補は「語の頭が 1 文字以上」でしか出ていなかった
+        showSuggestions(atNameSlot());
         clearTimeout(saveTimeout);
         saveTimeout = setTimeout(() => {
             saveQueryState();
-            // 入力が落ち着いたところでタブ本文とラベルを更新して保存する
-            syncActiveTab();
-            renderTabs();
+            // 入力が落ち着いたところでタブ本文を書き戻して保存する。
+            // 名前はここでは変えない（打つそばからラベルが動くのを止めた）
+            syncActiveTab(false);
             persistTabs();
         }, 400);
     });
+
+    // 編集欄から離れたら名前を決め直す。区切りがついたと見なせる合図
+    els.query.addEventListener('blur', () => { commitTabName(); });
 
     els.query.addEventListener('scroll', () => {
         els.hl.scrollTop = els.query.scrollTop;
@@ -781,6 +1093,16 @@
     });
 
     els.query.addEventListener('keydown', (e) => {
+        // Ctrl+Space / Alt+Space: いま打っている位置で使える名前を出す。
+        //
+        // 自動表示は 1 文字打たないと出ないので、`SELECT ` の直後に
+        // 「この文でどんな列が使えるのか」を尋ねる手段が無かった。
+        // 編集器なら Ctrl+Space が当たり前にある操作なので、そこへ割り当てる
+        if ((e.ctrlKey || e.altKey) && !e.shiftKey && (e.key === ' ' || e.code === 'Space')) {
+            e.preventDefault();
+            showSuggestions(true);
+            return;
+        }
         // 補完ポップアップが開いている間のキー処理。
         //
         // **修飾キー付きは補完へ渡さない**こと。以前は Enter を無条件に奪っていたため、
@@ -910,7 +1232,22 @@
         const KEY = 'luminadb_editor_height';
         const MIN = 64, MAX_RATIO = 0.7;
         const clamp = (h) => Math.max(MIN, Math.min(Math.round(window.innerHeight * MAX_RATIO), Math.round(h)));
-        const apply = (h) => { box.style.height = clamp(h) + 'px'; };
+        // つまみの名前と値。
+        // role="separator" と tabindex=0 だけが付いていたので、
+        // 読み上げは「セパレーター」とだけ言い、何を動かすものか・
+        // いまどこにあるのかが伝わらなかった（矢印キーは効いていた）
+        const MAXH = () => Math.round(window.innerHeight * MAX_RATIO);
+        const describe = (h) => {
+            splitter.setAttribute('aria-valuemin', String(MIN));
+            splitter.setAttribute('aria-valuemax', String(MAXH()));
+            splitter.setAttribute('aria-valuenow', String(Math.round(h)));
+            splitter.setAttribute('aria-valuetext', i18nT('編集欄の高さ {0} ピクセル', Math.round(h)));
+        };
+        const apply = (h) => { box.style.height = clamp(h) + 'px'; describe(clamp(h)); };
+        splitter.setAttribute('aria-label', i18nT('編集欄と結果の境界。上下キーで高さを変えられます'));
+        splitter.setAttribute('title', i18nT('ドラッグ、または上下キーで編集欄の高さを変える（ダブルクリックで既定へ戻す）'));
+        splitter.setAttribute('aria-controls', 'editorBox');
+        describe(box.getBoundingClientRect().height);
         // 起動時に前回の高さを戻す（localStorage が使えない環境でも落ちないように）
         try {
             const saved = parseInt(localStorage.getItem(KEY) || '', 10);
@@ -945,6 +1282,7 @@
         splitter.addEventListener('dblclick', () => {
             box.style.height = '';
             try { localStorage.removeItem(KEY); } catch (err) { /* 何もしない */ }
+            describe(box.getBoundingClientRect().height);
         });
         // キーボードでも操作できるようにする（矢印で 16px ずつ）
         splitter.addEventListener('keydown', (ev) => {
@@ -955,3 +1293,10 @@
             try { localStorage.setItem(KEY, String(parseInt(box.style.height, 10) || MIN)); } catch (err) { /* 保存できなくても動作は続く */ }
         });
     })();
+
+    // 検査（test-suite-v72）と query-runner から触るための入口。
+    // 範囲そのものは編集で消えるので、読むときは必ずこの関数越しに取る
+    window.luminaSqlErrorRange = () => (sqlErrorRange ? { start: sqlErrorRange.start, end: sqlErrorRange.end } : null);
+    window.luminaLocateSqlError = locateSqlError;
+    window.luminaFocusSqlError = focusSqlError;
+    window.luminaDeriveTabName = deriveTabName;

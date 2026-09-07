@@ -12,6 +12,13 @@
     // renderTree() は毎回作り直すので、状態はここに持つ
     let schemaSearchText = '';
 
+    // 2 文字の略語が何の略なのかは、画面のどこにも書いていなかった。
+    // 印そのものに読み札を付ける（マウスでも読み上げでも辿れる）
+    const BADGE_WORD = {
+        PK: '主キー', FK: '外部キー', UQ: '一意', NN: 'NULL 不可',
+        AI: '自動採番', GEN: '生成列'
+    };
+
     // 列の制約バッジ。実DBクライアントと同じく一目で鍵と NULL 可否が分かるようにする
     function columnBadges(t, col) {
       const badges = [];
@@ -33,9 +40,19 @@
       Object.keys(t.cols).forEach(col => {
         const li = document.createElement('li');
         const btn = document.createElement('button');
-        btn.className = 'w-full text-left px-2 py-0.5 rounded hover:bg-gray-100 transition-colors flex items-center gap-1.5 group/col column-insert-btn';
+        btn.className = 'w-full text-left px-2 py-1 min-h-[1.5rem] rounded hover:bg-gray-100 transition-colors flex items-center gap-1.5 group/col column-insert-btn';
         btn.dataset.column = col;
-        btn.title = i18nT('クリックで列名をエディタへ挿入');
+        // 見た目は「id  INTEGER  PK NN」と離して並んでいるが、
+        // 読み上げと選択コピーは要素をそのまま繋げるので
+        // 「idINTEGERPKNN」という 1 語になっていた。
+        // 意味の通る 1 文を別に持たせ、印は個別に読み札を付ける
+        const typeName = (t.colTypes && t.colTypes[col]) ? t.colTypes[col] : 'ANY';
+        const marks = columnBadges(t, col).map(([lb]) => i18nT(BADGE_WORD[lb] || lb));
+        btn.setAttribute('aria-label',
+            marks.length
+                ? i18nT('列 {0}（{1}、{2}）— クリックで列名をエディタへ挿入', col, typeName, marks.join('、'))
+                : i18nT('列 {0}（{1}）— クリックで列名をエディタへ挿入', col, typeName));
+        btn.title = btn.getAttribute('aria-label');
 
         const nameEl = document.createElement('span');
         nameEl.className = 'text-xs text-gray-700 font-mono truncate';
@@ -51,8 +68,11 @@
         badgeWrap.className = 'ml-auto flex gap-0.5 shrink-0';
         columnBadges(t, col).forEach(([label, cls]) => {
           const b = document.createElement('span');
-          b.className = `text-[9px] leading-none px-1 py-0.5 rounded border font-semibold ${cls}`;
+          // 9px は本文の 3 分の 2 以下で、2 文字の略語には小さすぎた（PK と FK の
+          // 見分けが付かない）。10px まで上げ、字送りを少し開ける
+          b.className = `text-[10px] leading-none px-1 py-0.5 rounded border font-semibold tracking-wide ${cls}`;
           b.textContent = label;
+          b.title = i18nT(BADGE_WORD[label] || label);
           badgeWrap.appendChild(b);
         });
         btn.appendChild(badgeWrap);
@@ -67,10 +87,9 @@
       const tree = document.getElementById('tableTree');
       const genSel = document.getElementById('genTableSelect');
       const helpSel = document.getElementById('helpTableSelect');
-      const csvSel = document.getElementById('csvTableSelect');
 
       tree.innerHTML = '';
-      [genSel, helpSel, csvSel].forEach(s => s.innerHTML = '');
+      [genSel, helpSel].forEach(s => s.innerHTML = '');
 
       // スキーマ検索: 表名か列名に部分一致（大小無視）する表だけを出す。
       // 列名で当たった表は自動的に展開して、どの列が当たったかすぐ判るようにする
@@ -82,8 +101,8 @@
       Object.keys(db.tables).forEach(tbl => {
         if(tbl.startsWith('__tmp_')) return;
         totalTables++;
-        // 選択肢（Test Data / Help / CSV）は検索に関わらず全表を載せる
-        [genSel, helpSel, csvSel].forEach(s => {
+        // 選択肢（テストデータ / コマンドリファレンス）は検索に関わらず全表を載せる
+        [genSel, helpSel].forEach(s => {
           const opt = document.createElement('option');
           opt.value = tbl; opt.textContent = tbl;
           s.appendChild(opt);
@@ -95,12 +114,17 @@
         const li = document.createElement('li');
         li.innerHTML = `
         <div class="flex justify-between items-center group">
-          <button class="text-gray-500 hover:text-gray-800 px-1 shrink-0 tree-toggle-btn" data-table="${tbl}" aria-label="${i18nT('列を表示')}" title="${i18nT('列を表示')}">
-            <svg class="w-3 h-3 transition-transform ${isOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M9 5l7 7-7 7"></path></svg>
+          <button class="text-gray-500 hover:text-gray-800 w-6 h-6 grid place-items-center shrink-0 tree-toggle-btn" data-table="${tbl}" aria-label="${i18nT('列を表示')}" title="${i18nT('列を表示')}">
+            <svg aria-hidden="true" class="w-3 h-3 transition-transform ${isOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M9 5l7 7-7 7"></path></svg>
           </button>
-          <button class="text-gray-600 hover:text-blue-600 text-sm flex justify-between flex-1 text-left px-1.5 py-1.5 rounded hover:bg-gray-100 font-medium transition-colors table-select-btn" data-table="${tbl}">
+          <button class="text-gray-600 hover:text-blue-600 text-sm flex justify-between flex-1 text-left px-1.5 py-1.5 rounded hover:bg-gray-100 font-medium transition-colors table-select-btn" data-table="${tbl}"
+                  title="${i18nT('{0}（{1} 行）— クリックで中身を新しいタブに開く', tbl, db.tables[tbl].rowCount.toLocaleString())}"
+                  aria-label="${i18nT('{0}（{1} 行）— クリックで中身を新しいタブに開く', tbl, db.tables[tbl].rowCount.toLocaleString())}">
             <span>${tbl}</span>
-            <span class="text-xs text-gray-600 bg-gray-50 border border-gray-200 px-1.5 rounded-full">${db.tables[tbl].rowCount}</span>
+            <!-- 丸の中の数だけでは何の数か判らない（列数とも読める）。
+                 押せる要素の読み札は上の aria-label が受け持つので、
+                 中の飾りは読み上げから外す -->
+            <span aria-hidden="true" class="text-xs text-gray-600 bg-gray-50 border border-gray-200 px-1.5 rounded-full">${db.tables[tbl].rowCount}</span>
           </button>
           <!-- 行ごとの操作は 1 つの「⋯」へ寄せる。
                以前は列プロファイルとスキーマ編集を icon 2 個で常時出していたが、
@@ -108,8 +132,8 @@
                （20 表で 80 個超）。同じ内容は右クリックメニューに 8 項目あるのに、
                そちらは見つけようが無かった。⋯ にまとめると、操作は 1 つ減って
                届く機能は 2 → 8 に増え、隠れていたメニューが表から見えるようになる -->
-          <button class="text-gray-500 hover:text-blue-600 p-1.5 tree-row-action row-menu-btn" data-table="${tbl}" aria-haspopup="menu" aria-label="${i18nT('{0} の操作', tbl)}" title="${i18nT('{0} の操作', tbl)}">
-             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01"></path></svg>
+          <button class="text-gray-500 hover:text-blue-600 p-1.5 tree-row-action row-menu-btn" data-table="${tbl}" aria-haspopup="menu" aria-expanded="false" aria-controls="treeMenu" aria-label="${i18nT('{0} の操作', tbl)}" title="${i18nT('{0} の操作', tbl)}">
+             <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01"></path></svg>
           </button>
         </div>`;
         if (isOpen) li.appendChild(buildColumnList(tbl));
@@ -117,16 +141,6 @@
       });
 
       // CSV の取り込み先には「新しい表を作る」を先頭に足す。
-      // 既存表が 1 つも無いときでも CSV から始められるようにするため
-      if (csvSel) {
-          const opt = document.createElement('option');
-          opt.value = '__new__';
-          opt.textContent = i18nT('＋ 新しい表を作る');
-          // 末尾に置く（既存表を既定の取り込み先にしたいので先頭にはしない）
-          csvSel.appendChild(opt);
-          if (typeof syncCsvNewTableRow === 'function') syncCsvNewTableRow();
-      }
-
       // 検索中は「何件に絞られているか」を出す（0 件のときの無言の空欄を避ける）
       const note = document.getElementById('schemaSearchNote');
       if (note) {
@@ -147,10 +161,16 @@
         const li = document.createElement('li');
         li.className = 'px-3 py-2 text-xs text-gray-600 leading-relaxed';
         li.innerHTML = `<p class="mb-2">${escapeHtml(i18nT('表がまだありません。'))}</p>`
-            + `<p class="mb-4 text-gray-500">${escapeHtml(i18nT('CREATE TABLE で作るか、CSV / SQL を取り込むと、ここに一覧が出ます。'))}</p>`
+            + `<p class="mb-4 text-gray-500">${escapeHtml(i18nT('列を決めて作るか、CSV / SQL を取り込むと、ここに一覧が出ます。'))}</p>`
+            + `<button type="button" id="emptyTreeNewBtn" class="w-full bg-white hover:bg-gray-100 border border-gray-300 py-1.5 rounded text-blue-600 font-medium transition-colors shadow-sm mb-1.5">`
+            + `${escapeHtml(i18nT('表を作る'))}</button>`
             + `<button type="button" id="emptyTreeDataBtn" class="w-full bg-white hover:bg-gray-100 border border-gray-300 py-1.5 rounded text-blue-600 font-medium transition-colors shadow-sm">`
             + `${escapeHtml(i18nT('データを取り込む'))}</button>`;
         tree.appendChild(li);
+        const newBtn = li.querySelector('#emptyTreeNewBtn');
+        if (newBtn) newBtn.addEventListener('click', () => {
+            if (typeof openNewTableEditor === 'function') openNewTableEditor('new_table');
+        });
         const btn = li.querySelector('#emptyTreeDataBtn');
         if (btn) btn.addEventListener('click', () => {
             if (typeof openDataModal === 'function') openDataModal('dataPaneImport');
@@ -186,16 +206,27 @@
               tree.appendChild(li);
           });
       };
-      addSection('Views', Object.keys(db.views), (n) => `SELECT * FROM ${n}`,
+      // 節の見出しは読み手の言葉で。すぐ上の見出しは「表」なのに、
+      // ここだけ VIEWS / INDEXES / SEQUENCES … と英語で並んでいた
+      addSection(i18nT('ビュー'), Object.keys(db.views), (n) => `SELECT * FROM ${n}`,
                  (n) => (db.viewMeta && db.viewMeta[n]) ? 'CHECK' : '');
-      addSection('Triggers', Object.keys(db.triggers || {}), () => 'SHOW TRIGGERS',
+      addSection(i18nT('トリガー'), Object.keys(db.triggers || {}), () => 'SHOW TRIGGERS',
                  (n) => db.triggers[n] ? `${db.triggers[n].timing.toUpperCase()} ${db.triggers[n].event.toUpperCase()}` : '');
-      addSection('Indexes', Object.keys(db.indexNames || {}), () => 'SHOW INDEXES',
+      addSection(i18nT('索引'), Object.keys(db.indexNames || {}), () => 'SHOW INDEXES',
                  (n) => db.indexNames[n] ? db.indexNames[n].table : '');
-      addSection('Sequences', Object.keys(db.sequences || {}), (n) => `SELECT NEXTVAL('${n}') AS next_value`,
-                 (n) => db.sequences[n] ? String(db.sequences[n].value) : '');
-      addSection('Procedures', Object.keys(db.procedures || {}), (n) => `CALL ${n}()`);
-      addSection('Functions', Object.keys(db.functions || {}), () => 'SHOW FUNCTIONS');
+      addSection(i18nT('シーケンス'), Object.keys(db.sequences || {}), (n) => `SELECT NEXTVAL('${n}') AS next_value`,
+                 // まだ一度も採番していないと value が null になる。
+                 // 添え字にそのまま出すと「null」という語が並ぶだけだった
+                 (n) => {
+                     const v = db.sequences[n] ? db.sequences[n].value : null;
+                     return (v === null || v === undefined) ? i18nT('未採番') : String(v);
+                 });
+      addSection(i18nT('手続き'), Object.keys(db.procedures || {}), (n) => `CALL ${n}()`);
+      addSection(i18nT('関数'), Object.keys(db.functions || {}), () => 'SHOW FUNCTIONS');
+      // プリペアド文は、作ってもどこにも出ていなかった
+      // （SHOW PREPARED を知っている人しか辿れない）
+      addSection(i18nT('プリペアド文'), Object.keys(db.prepared || {}), (n) => `EXECUTE ${n}`,
+                 (n) => db.prepared[n] ? String(db.prepared[n]).replace(/\s+/g, ' ').slice(0, 24) : '');
 
       // 表をクリックしたら中身まで出す。
       // 以前は SQL を入れるだけで実行せず、いちばん見つけやすい操作が
@@ -232,6 +263,7 @@
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           const r = e.currentTarget.getBoundingClientRect();
+          e.currentTarget.setAttribute('aria-expanded', 'true');
           openTreeMenu(e.currentTarget.dataset.table, r.left, r.bottom + 2);
         });
       });
@@ -255,6 +287,10 @@
         const hadFocus = m.contains(document.activeElement);
         m.classList.add('hidden');
         m.innerHTML = '';
+        // 開閉は押した本人（⋯ ボタン）の状態でもあるので、そちらへ書き戻す。
+        // 取りこぼしを防ぐため、開いているものが無くなったら全部を閉に倒す
+        document.querySelectorAll('.row-menu-btn[aria-expanded="true"]')
+            .forEach(b => b.setAttribute('aria-expanded', 'false'));
         if (hadFocus && treeMenuReturnTo && document.contains(treeMenuReturnTo)) {
             try { treeMenuReturnTo.focus(); } catch (e) { /* 消えていれば何もしない */ }
         }
@@ -271,6 +307,7 @@
             { label: i18nT('DDL を表示'), act: () => run(`SHOW CREATE TABLE ${table}`) },
             { label: i18nT('列の一覧'), act: () => run(`DESCRIBE ${table}`) },
             { label: i18nT('列プロファイル'), act: () => { if (typeof openProfile === 'function') openProfile(table); } },
+            { label: i18nT('クロス集計'), act: () => { if (typeof openPivot === 'function') openPivot(table); } },
             { label: i18nT('スキーマを編集'), act: () => openSchemaEditor(table) },
             { label: i18nT('表名をコピー'), act: () => {
                 if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -278,10 +315,13 @@
                 }
             } },
             { sep: true },
-            { label: i18nT('表を削除'), danger: true, act: () => {
-                // 破壊的操作なのでエディタへ置くだけにし、実行はユーザーに委ねる
-                loadIntoEditor(`DROP TABLE ${table}`);
-                showToast(i18nT('DROP 文をエディタへ入れました。実行すると {0} は消えます。', table), true);
+            // 他の項目は押した瞬間に走るが、これだけは**書くだけ**で走らない。
+            // 同じ見た目の同じ並びに置いたまま「表を削除」と書いていたので、
+            // 押しても表が残ることになり、失敗したようにも見えた。
+            // 名前のほうを実際の動きに合わせる
+            { label: i18nT('表を削除する SQL を用意'), danger: true, act: () => {
+                loadIntoEditor(`DROP TABLE ${table}`, { quiet: true });
+                showToast(i18nT('DROP 文をエディタへ入れました。実行するまで {0} は消えません。', table), true);
             } }
         ];
         menu.innerHTML = '';
@@ -329,7 +369,12 @@
     document.addEventListener('click', (e) => {
         if (!e.target.closest || !e.target.closest('#treeMenu')) closeTreeMenu();
     });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeTreeMenu(); });
+    luminaRegisterDismiss({
+        name: 'treeMenu',
+        priority: LUMINA_DISMISS_PRIORITY.popover,
+        isOpen: () => { const el = document.getElementById('treeMenu'); return !!el && !el.classList.contains('hidden'); },
+        close: closeTreeMenu
+    });
     document.getElementById('tableTree').addEventListener('contextmenu', (e) => {
         const btn = e.target.closest('.table-select-btn');
         if (!btn) return;

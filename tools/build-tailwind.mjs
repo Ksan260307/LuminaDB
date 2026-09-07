@@ -43,6 +43,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { requireBrowser } from './find-browser.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.argv[2]) || 8802;
@@ -55,10 +56,7 @@ const PAGE = `http://localhost:${PORT}/probe.html`;
 const TAILWIND_VERSION = '3.4.17';
 const TAILWIND_CDN = `https://cdn.tailwindcss.com/${TAILWIND_VERSION}`;
 
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const BROWSER = existsSync(CHROME) ? CHROME : (existsSync(EDGE) ? EDGE : null);
-if (!BROWSER) { console.error('ERROR: Chrome も Edge も見つかりません。'); process.exit(2); }
+const BROWSER = requireBrowser();
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 let server, browser, profile, probeDir;
@@ -193,6 +191,38 @@ const ruleFinder = (css) => (c) => new RegExp(reEsc(twSelector(c)) + '(?![\\w-])
 // 目印。必ず在るはずの規則で、欠けていれば JIT が働いていない
 const CANARY = ['flex', 'hidden', 'bg-blue-600', 'rounded', 'text-sm', 'hover:bg-gray-100'];
 
+// Tailwind のユーティリティではない名前。--check がここに載っているものを黙って見逃す。
+//
+// これまで --check は不足を並べたあと必ず exit 0 で終わっていたので、
+// `bun run check:css` は何があっても緑だった（＝番人の格好をした置物）。
+// 自前のクラス名・SVG の属性名・CSS プロパティ名がノイズとして 53 個混ざるのが
+// 理由だったので、それを名指しで除ける表を持ち、
+// **ここに無い不足が 1 つでも出たら落とす**ようにする。
+// 新しく自前のクラスを足したら、その名前をここへ足すこと
+const NOT_TAILWIND = new Set([
+    // 自前のクラス（LuminaDB.html の <style> と js/ui/* が定義する）
+    'caret-pos', 'cell-selected', 'chart', 'closeModalBg', 'closeModalBtn',
+    'col-ai', 'col-cmt', 'col-def', 'col-del-btn', 'col-grip', 'col-menu-btn', 'col-name-input', 'col-nn',
+    'metric-cell',
+    'col-pk', 'col-resizer', 'col-stat-top', 'col-type-select', 'col-uq',
+    'column-insert-btn', 'copy-cmd-btn', 'dataPane', 'dataTabBtn', 'dict-table-btn',
+    'filtered',   // メトリクスの種別名（setRowsMetricKind の引数）。クラス名ではない
+    'truncates',  // 英語の文言（'Excel truncates the cell there.'）に出る語。クラス名ではない
+    'lumina-busy',  // ワーカー実行中に結果領域へ付ける自前のクラス（LuminaDB.html の <style>）
+    'hl-keyword', 'hl-number', 'hl-string', 'is-dragging', 'perf-sql', 'pivot-row-btn',
+    'profile-col-btn', 'row-menu-btn', 'row-no-cell', 'table-select-btn',
+    'tree-row-action', 'tree-toggle-btn',
+    // CSP のディレクティブ名。抽出器が拾うのは font-src だけ（ほかは値に - を含む
+    // 形で書かれていて候補にならない）。拾われないものを並べても、
+    // 使っていない名前として毎回報告されるだけなので置かない
+    'font-src',
+    // SVG / CSS の属性・プロパティ名（グラフと ER 図の組み立てで出てくる）
+    'font-family', 'font-size', 'font-weight', 'stroke-width', 'text-anchor',
+    // 抽出器が拾ってしまう普通の語（テンプレート文字列や data 属性の値）
+    'isError', 'meta', 'no', 'note', 'nul', 'num', 'placeholder', 'placeholders',
+    'self-comparison', 'self-contained', 'sql', 'table:t', 'tables', 'th', 'wrap'
+]);
+
 // --check: ブラウザも網も使わず、いまの css/tailwind.css が
 // いまのソースを賄えているかだけを見る。「回し忘れ」を秒で見つけるため
 function checkOnly() {
@@ -207,12 +237,21 @@ function checkOnly() {
         process.exit(2);
     }
     const missing = classes.filter(c => !hasRule(c));
-    console.log(`候補 ${classes.length} 個中 ${classes.length - missing.length} 個は規則があります`);
-    if (missing.length > 0) {
-        console.log(`規則の無い候補（${missing.length} 個）:`);
-        console.log(`  ${missing.join(' ')}`);
-        console.log('自前のクラス名（closeModalBtn / hl-keyword 等）や SVG 属性が混ざります。');
-        console.log('Tailwind のユーティリティが並んでいたら bun tools/build-tailwind.mjs を回してください。');
+    const unexpected = missing.filter(c => !NOT_TAILWIND.has(c));
+    const ignored = missing.length - unexpected.length;
+    console.log(`候補 ${classes.length} 個中 ${classes.length - missing.length} 個は規則があります`
+        + `（自前の名前として見逃したもの ${ignored} 個）`);
+    if (unexpected.length > 0) {
+        console.error(`ERROR: 規則の無いユーティリティが ${unexpected.length} 個あります:`);
+        console.error(`  ${unexpected.join(' ')}`);
+        console.error('  bun tools/build-tailwind.mjs を回して css/tailwind.css を作り直してください。');
+        console.error('  自前のクラス名なら tools/build-tailwind.mjs の NOT_TAILWIND へ足してください。');
+        process.exit(1);
+    }
+    // 使わなくなった名前を表に残し続けると、そこが穴になる（本物の不足を見逃す）
+    const stale = [...NOT_TAILWIND].filter(c => !classes.includes(c));
+    if (stale.length > 0) {
+        console.log(`（NOT_TAILWIND に、もうソースで使っていない名前が ${stale.length} 個あります: ${stale.join(' ')}）`);
     }
 }
 
@@ -376,6 +415,9 @@ async function main() {
     mkdirSync(join(ROOT, 'css'), { recursive: true });
     writeFileSync(join(ROOT, 'css/tailwind.css'), header + css + '\n', 'utf8');
     console.log(`css/tailwind.css written (${(css.length / 1024).toFixed(0)} KB, ${css.split('\n').length} rules)`);
+    // 暗い配色（css/dark.css）はこの生成物から機械的に写したもの。
+    // 回し忘れると、新しく足したクラスだけ暗い画面の中で明るいまま残る
+    console.log('次に bun tools/build-dark.mjs も回すこと（css/dark.css はこの生成物から作る）。');
 }
 
 main().catch(e => { console.error('ERROR:', e.message); process.exit(2); });

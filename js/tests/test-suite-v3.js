@@ -50,8 +50,8 @@
             const r = db.executeQuery("UPDATE v3c_agg SET total = (SELECT SUM(o.amount) FROM orders o WHERE o.user_id = v3c_agg.uid)");
             const v = db.executeQuery("SELECT uid, total FROM v3c_agg ORDER BY uid");
             db.executeQuery("DROP TABLE v3c_agg");
-            // u1: amount 1+1=2 / u2: 2 / u5: 注文なし → 本エンジンの SUM は空集合で 0 を返す
-            return !r.error && v.data[0].total === 2 && v.data[1].total === 2 && v.data[2].total === 0;
+            // u1: amount 1+1=2 / u2: 2 / u5: 注文なし → SUM は空集合で NULL（標準どおり）
+            return !r.error && v.data[0].total === 2 && v.data[1].total === 2 && v.data[2].total === null;
         }},
         errCase("V3Corr: Correlated In From Rejected", "SELECT * FROM (SELECT o.user_id FROM orders o WHERE o.user_id = users.id) t", 'not supported in FROM/JOIN'),
         errCase("V3Corr: Nested Correlated Rejected", "SELECT COUNT(*) AS c FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND EXISTS (SELECT 1 FROM products p WHERE p.id = o.product_id))", 'Nested correlated'),

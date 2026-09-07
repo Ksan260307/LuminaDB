@@ -542,10 +542,14 @@
         document.getElementById('explainBtn').click();
         return db.tables.v28_a.rowCount === before;
       });
-      fn('V28Ex explain refuses non select statements', () => {
+      fn('V28Ex a write statement gets a dry run instead of a plan', () => {
+        // v1.44 から、書き込む文は断らずに「対象になる行」を出す。
+        // 実行はしないので、行は消えない
+        const before = db.tables.v28_a.rowCount;
         setQueryValue('DELETE FROM v28_a WHERE id = 1');
         document.getElementById('explainBtn').click();
-        return /Explain は SELECT/.test(document.getElementById('toastMsg').textContent);
+        return db.tables.v28_a.rowCount === before
+            && /下見|Preview/.test(els.resArea.textContent);
       });
       fn('V28Ex explain keeps an existing explain prefix', () => {
         setQueryValue('EXPLAIN SELECT * FROM v28_a');

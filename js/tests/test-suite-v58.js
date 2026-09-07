@@ -57,34 +57,38 @@
         return ok;
       });
 
-      // 模型側の集約（LuminaDB の取り決め: 空集合の SUM / AVG は 0、MIN / MAX は NULL）
+      // 模型側の集約（標準どおり: 足す値が 1 つも無ければ SUM / AVG / MIN / MAX は NULL、
+      // COUNT だけ 0。v2.0 で SUM / AVG を 0 から NULL へ戻した）
       const nn = (rows) => rows.map(r => r.v).filter(x => x !== null);
+      // 値が空なら NULL。ある場合だけ f を通す
+      const orNull = (arr, f) => (arr.length === 0 ? null : f(arr));
       const AGGS = [
         ['COUNT(*)', rows => rows.length],
         ['COUNT(v)', rows => nn(rows).length],
         ['COUNT(DISTINCT v)', rows => new Set(nn(rows)).size],
         ['COUNT(g)', rows => rows.filter(r => r.g !== null).length],
-        ['SUM(v)', rows => nn(rows).reduce((a, b) => a + b, 0)],
-        ['SUM(DISTINCT v)', rows => [...new Set(nn(rows))].reduce((a, b) => a + b, 0)],
+        ['SUM(v)', rows => orNull(nn(rows), a => a.reduce((x, b) => x + b, 0))],
+        ['SUM(DISTINCT v)', rows => orNull([...new Set(nn(rows))], a => a.reduce((x, b) => x + b, 0))],
         ['MIN(v)', rows => nn(rows).length ? Math.min(...nn(rows)) : null],
         ['MAX(v)', rows => nn(rows).length ? Math.max(...nn(rows)) : null],
         ['MIN(g)', rows => { const s = rows.map(r => r.g).filter(x => x !== null).sort(); return s.length ? s[0] : null; }],
         ['MAX(g)', rows => { const s = rows.map(r => r.g).filter(x => x !== null).sort(); return s.length ? s[s.length - 1] : null; }],
         ['COUNT(*) FILTER (WHERE v > 5)', rows => rows.filter(r => r.v !== null && r.v > 5).length],
-        ['SUM(v) FILTER (WHERE v > 5)', rows => { const a = nn(rows).filter(x => x > 5); return a.reduce((s, b) => s + b, 0); }],
-        ['SUM(CASE WHEN v IS NULL THEN 1 ELSE 0 END)', rows => rows.filter(r => r.v === null).length],
+        ['SUM(v) FILTER (WHERE v > 5)', rows => orNull(nn(rows).filter(x => x > 5), a => a.reduce((s, b) => s + b, 0))],
+        // CASE が 0 か 1 を返すので、行があるかぎり値はある（0 行のときだけ NULL）
+        ['SUM(CASE WHEN v IS NULL THEN 1 ELSE 0 END)', rows => orNull(rows, a => a.filter(r => r.v === null).length)],
         ['COUNT(*) - COUNT(v)', rows => rows.length - nn(rows).length],
         ['MAX(v) - MIN(v)', rows => nn(rows).length ? Math.max(...nn(rows)) - Math.min(...nn(rows)) : null],
         ['GROUP_CONCAT(v ORDER BY id)', rows => nn(rows).length ? nn(rows).join(',') : null],
         ['COUNT(DISTINCT g)', rows => new Set(rows.map(r => r.g).filter(x => x !== null)).size],
-        ['SUM(id)', rows => rows.reduce((s, r) => s + r.id, 0)],
+        ['SUM(id)', rows => orNull(rows, a => a.reduce((s, r) => s + r.id, 0))],
         ['MIN(id)', rows => (rows.length ? Math.min(...rows.map(r => r.id)) : null)],
         ['MAX(id)', rows => (rows.length ? Math.max(...rows.map(r => r.id)) : null)],
         ['COUNT(*) FILTER (WHERE v IS NULL)', rows => rows.filter(r => r.v === null).length],
-        ['SUM(ABS(v))', rows => nn(rows).reduce((s, x) => s + Math.abs(x), 0)],
+        ['SUM(ABS(v))', rows => orNull(nn(rows), a => a.reduce((s, x) => s + Math.abs(x), 0))],
       ];
-      // AVG は平均値の丸めが絡むので個別に（空集合と全 NULL は 0）
-      const avgOf = (rows) => { const a = nn(rows); return a.length ? a.reduce((s, b) => s + b, 0) / a.length : 0; };
+      // AVG は平均値の丸めが絡むので個別に（空集合と全 NULL は NULL）
+      const avgOf = (rows) => { const a = nn(rows); return a.length ? a.reduce((s, b) => s + b, 0) / a.length : null; };
 
       // ============================================================
       // A. 集約 × 縮退した表

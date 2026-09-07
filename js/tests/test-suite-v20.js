@@ -390,7 +390,9 @@
         return rows[0].v === "'; DROP TABLE v20_doc; --" && still.data[0].c === 4;
       });
       fn('V20Wk isolated from main thread', async () => {
-        await LuminaDB.worker.exec('CREATE TABLE v20_wonly (id INTEGER); INSERT INTO v20_wonly VALUES (1);');
+        // ワーカー側だけに作る。書き込みは既定で断られるので意図を明示する
+        // （v1.46 から。pull() を呼ばないと捨てられる事故を防ぐため）
+        await LuminaDB.worker.exec('CREATE TABLE v20_wonly (id INTEGER); INSERT INTO v20_wonly VALUES (1);', { allowWrites: true });
         const inWorker = await LuminaDB.worker.query('SELECT COUNT(*) AS c FROM v20_wonly');
         const inMain = db.executeQuery('SELECT COUNT(*) AS c FROM v20_wonly');
         return inWorker.data[0].c === 1 && !!inMain.error;
@@ -406,7 +408,9 @@
         await LuminaDB.worker.reset();
         let ticks = 0;
         const iv = setInterval(() => ticks++, 4);
-        await LuminaDB.worker.exec("CREATE TABLE wbig (id INTEGER, n INTEGER); INSERT INTO wbig SELECT value, MOD(value*7,997) FROM GENERATE_SERIES(1,40000);");
+        // ワーカー側だけに作る表。書き込みは既定で断られるので、意図を明示する
+        // （断りが入ったのは v1.46 から。黙って捨てられる事故を防ぐため）
+        await LuminaDB.worker.exec("CREATE TABLE wbig (id INTEGER, n INTEGER); INSERT INTO wbig SELECT value, MOD(value*7,997) FROM GENERATE_SERIES(1,40000);", { allowWrites: true });
         const agg = await LuminaDB.worker.query('SELECT COUNT(*) AS c FROM wbig');
         clearInterval(iv);
         // ワーカー実行中もメインスレッドのタイマーが進む＝UI が固まっていない
@@ -418,11 +422,31 @@
         await LuminaDB.worker.timeout(0);
         return !!r.error && /timeout/i.test(r.error);
       });
-      fn('V20Wk read-only in worker', async () => {
-        await LuminaDB.worker.readOnly(true);
-        const w = await LuminaDB.worker.query('DELETE FROM wbig');
-        await LuminaDB.worker.readOnly(false);
-        return !!w.error && /read-only/i.test(w.error);
+      // worker.query() は読み取り専用かどうかに関わらず書き込みを断る
+      // （写しの上で書いても pull() しなければ消えるだけなので）
+      fn('V20Wk query refuses writes', async () => {
+        try { await LuminaDB.worker.query('DELETE FROM wbig'); return false; }
+        catch (e) { return /read-only statements/i.test(e.message); }
+      });
+      // 錠は exec 側で効く。メインが読み取り専用なら写しの上でも書けない
+      fn('V20Wk read-only reaches the worker', async () => {
+        LuminaDB.readOnly(true);
+        await LuminaDB.worker.sync();
+        let refused = false;
+        try { await LuminaDB.worker.exec('DELETE FROM wbig', { allowWrites: true }); }
+        catch (e) { refused = /read-only/i.test(e.message); }
+        LuminaDB.readOnly(false);
+        await LuminaDB.worker.sync();
+        return refused;
+      });
+      // pull() も読み取り専用の本体へは書き戻さない
+      fn('V20Wk pull refuses while read-only', async () => {
+        LuminaDB.readOnly(true);
+        let refused = false;
+        try { await LuminaDB.worker.pull(); }
+        catch (e) { refused = /read-only/i.test(e.message); }
+        LuminaDB.readOnly(false);
+        return refused;
       });
       fn('V20Wk unknown op rejected', async () => {
         try { await LuminaDB.worker._call('evil', {}); return false; }

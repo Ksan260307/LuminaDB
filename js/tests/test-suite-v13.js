@@ -193,7 +193,7 @@
       push('V13Agg min stock', 'SELECT MIN(stock) AS a FROM products', r => r.data[0].a === Math.min(...P_stock));
       push('V13Agg sum amount', 'SELECT SUM(amount) AS s FROM orders', r => r.data[0].s === 10);
       push('V13Agg count distinct user', 'SELECT COUNT(DISTINCT user_id) AS c FROM orders', r => r.data[0].c === new Set(O_user).size);
-      push('V13Agg empty sum', 'SELECT SUM(age) AS s FROM users WHERE age > 1000', r => r.data[0].s === 0);
+      push('V13Agg empty sum is NULL', 'SELECT SUM(age) AS s FROM users WHERE age > 1000', r => r.data[0].s === null);
       push('V13Agg empty count', 'SELECT COUNT(*) AS c FROM users WHERE age > 1000', r => r.data[0].c === 0);
       // GROUP BY orders.user_id
       const grpCounts = {}; O_user.forEach(u => grpCounts[u] = (grpCounts[u] || 0) + 1);
