@@ -83,6 +83,45 @@
       return ul;
     }
 
+    // いま見ている表を一覧の中で示す。
+    //
+    // 「どこにいるか」の手掛かりがタブのタイトル（`SELECT products — LuminaDB`）
+    // にしか無く、表が 20 個あると一覧のどれを見ているのか判らなかった。
+    // aria-current で支援技術にも伝える（見た目の色だけにしない）
+    let luminaActiveTable = null;
+    function luminaMarkActiveTable(name) {
+        luminaActiveTable = name ? String(name).toLowerCase() : null;
+        const tree = document.getElementById('tableTree');
+        if (!tree) return;
+        tree.querySelectorAll('.table-select-btn').forEach(btn => {
+            const on = luminaActiveTable !== null
+                && String(btn.dataset.table || '').toLowerCase() === luminaActiveTable;
+            btn.classList.toggle('bg-blue-50', on);
+            btn.classList.toggle('text-blue-700', on);
+            if (on) btn.setAttribute('aria-current', 'true');
+            else btn.removeAttribute('aria-current');
+        });
+    }
+    // 新しくできた表を、一覧の中で一度だけ光らせる。
+    //
+    // CREATE TABLE も CSV の取り込みも「できました」としか言わず、
+    // **その表が一覧のどこに増えたのか**は自分で探すしかなかった
+    // （既定の並びは作った順ではないので、下に足されるとは限らない）
+    function luminaFlashTable(name) {
+        if (!name) return;
+        setTimeout(() => {
+            const btn = document.querySelector(`#tableTree .table-select-btn[data-table="${CSS.escape(String(name))}"]`);
+            if (!btn) return;
+            try { btn.scrollIntoView({ block: 'nearest' }); } catch (e) { /* 見えなくても下は効く */ }
+            btn.classList.add('ring-2', 'ring-blue-400', 'bg-blue-50');
+            setTimeout(() => btn.classList.remove('ring-2', 'ring-blue-400', 'bg-blue-50'), 1600);
+        }, 0);
+    }
+    window.luminaFlashTable = luminaFlashTable;
+
+    window.luminaMarkActiveTable = luminaMarkActiveTable;
+    window.luminaActiveTableName = () => luminaActiveTable;
+
     function renderTree() {
       const tree = document.getElementById('tableTree');
       const genSel = document.getElementById('genTableSelect');
@@ -101,7 +140,7 @@
       Object.keys(db.tables).forEach(tbl => {
         if(tbl.startsWith('__tmp_')) return;
         totalTables++;
-        // 選択肢（テストデータ / コマンドリファレンス）は検索に関わらず全表を載せる
+        // 選択肢（テストデータ / ヘルプ）は検索に関わらず全表を載せる
         [genSel, helpSel].forEach(s => {
           const opt = document.createElement('option');
           opt.value = tbl; opt.textContent = tbl;
@@ -112,15 +151,20 @@
 
         const isOpen = expandedTables.has(tbl) || colHit(tbl);
         const li = document.createElement('li');
+        // 表名は escapeHtml を通す。名前の規則（英数字と _）が守っているので
+        // いまは `<` が入らないが、**その規則は 3 つ離れた層にある**。
+        // バックアップの復元に検査が無かったあいだ、ここは実際に <img> を DOM へ入れていた。
+        // 「よそが守ってくれている」に寄りかからず、入れる側で閉じる
+        const tblAttr = escapeHtml(tbl);
         li.innerHTML = `
         <div class="flex justify-between items-center group">
-          <button class="text-gray-500 hover:text-gray-800 w-6 h-6 grid place-items-center shrink-0 tree-toggle-btn" data-table="${tbl}" aria-label="${i18nT('列を表示')}" title="${i18nT('列を表示')}">
+          <button class="text-gray-500 hover:text-gray-800 w-6 h-6 grid place-items-center shrink-0 tree-toggle-btn" data-table="${tblAttr}" aria-label="${i18nT('列を表示')}" title="${i18nT('列を表示')}">
             <svg aria-hidden="true" class="w-3 h-3 transition-transform ${isOpen ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M9 5l7 7-7 7"></path></svg>
           </button>
-          <button class="text-gray-600 hover:text-blue-600 text-sm flex justify-between flex-1 text-left px-1.5 py-1.5 rounded hover:bg-gray-100 font-medium transition-colors table-select-btn" data-table="${tbl}"
-                  title="${i18nT('{0}（{1} 行）— クリックで中身を新しいタブに開く', tbl, db.tables[tbl].rowCount.toLocaleString())}"
-                  aria-label="${i18nT('{0}（{1} 行）— クリックで中身を新しいタブに開く', tbl, db.tables[tbl].rowCount.toLocaleString())}">
-            <span>${tbl}</span>
+          <button class="text-gray-600 hover:text-blue-600 text-sm flex justify-between flex-1 text-left px-1.5 py-1.5 rounded hover:bg-gray-100 font-medium transition-colors table-select-btn" data-table="${tblAttr}"
+                  title="${escapeHtml(i18nT('{0}（{1} 行）— クリックで中身を新しいタブに開く', tbl, db.tables[tbl].rowCount.toLocaleString()))}"
+                  aria-label="${escapeHtml(i18nT('{0}（{1} 行）— クリックで中身を新しいタブに開く', tbl, db.tables[tbl].rowCount.toLocaleString()))}">
+            <span>${tblAttr}</span>
             <!-- 丸の中の数だけでは何の数か判らない（列数とも読める）。
                  押せる要素の読み札は上の aria-label が受け持つので、
                  中の飾りは読み上げから外す -->
@@ -132,13 +176,47 @@
                （20 表で 80 個超）。同じ内容は右クリックメニューに 8 項目あるのに、
                そちらは見つけようが無かった。⋯ にまとめると、操作は 1 つ減って
                届く機能は 2 → 8 に増え、隠れていたメニューが表から見えるようになる -->
-          <button class="text-gray-500 hover:text-blue-600 p-1.5 tree-row-action row-menu-btn" data-table="${tbl}" aria-haspopup="menu" aria-expanded="false" aria-controls="treeMenu" aria-label="${i18nT('{0} の操作', tbl)}" title="${i18nT('{0} の操作', tbl)}">
+          <button class="text-gray-500 hover:text-blue-600 p-1.5 tree-row-action row-menu-btn" data-table="${tblAttr}" aria-haspopup="menu" aria-expanded="false" aria-controls="treeMenu" aria-label="${escapeHtml(i18nT('{0} の操作', tbl))}" title="${escapeHtml(i18nT('{0} の操作', tbl))}">
              <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01"></path></svg>
           </button>
         </div>`;
         if (isOpen) li.appendChild(buildColumnList(tbl));
         tree.appendChild(li);
       });
+
+      // 名前を付けて残したクエリも、この検索で引けるようにする。
+      //
+      // 検索できるのは表と列だけだった。育てた集計クエリは「★ 保存」で
+      // 名前を付けて残せるのに、探す口は保存済みの一覧を自分で開くしかなく、
+      // **左上の検索欄に名前を打った人には何も返らなかった**
+      if (q !== '' && typeof luminaSavedQueries === 'function') {
+        let hits = [];
+        try {
+          hits = (luminaSavedQueries() || [])
+              .filter(s => s.name.toLowerCase().includes(q) || s.sql.toLowerCase().includes(q))
+              .slice(0, 8);
+        } catch (e) { hits = []; }
+        if (hits.length) {
+          const head = document.createElement('li');
+          head.className = 'px-3 pt-3 pb-1 text-[11px] font-semibold text-gray-500';
+          head.textContent = i18nT('保存したクエリ');
+          tree.appendChild(head);
+          hits.forEach(s => {
+            const li = document.createElement('li');
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'w-full text-left px-3 py-1.5 text-sm text-gray-600 hover:text-blue-600 hover:bg-gray-100 rounded transition-colors truncate';
+            // 名前は利用者が付ける。textContent で入れる（innerHTML へ回さない）
+            b.textContent = '★ ' + s.name;
+            b.title = s.sql.replace(/\s+/g, ' ').slice(0, 160);
+            b.addEventListener('click', () => {
+              if (typeof loadIntoEditor === 'function') loadIntoEditor(s.sql);
+            });
+            li.appendChild(b);
+            tree.appendChild(li);
+          });
+        }
+      }
 
       // CSV の取り込み先には「新しい表を作る」を先頭に足す。
       // 検索中は「何件に絞られているか」を出す（0 件のときの無言の空欄を避ける）
@@ -221,7 +299,11 @@
                      const v = db.sequences[n] ? db.sequences[n].value : null;
                      return (v === null || v === undefined) ? i18nT('未採番') : String(v);
                  });
-      addSection(i18nT('手続き'), Object.keys(db.procedures || {}), (n) => `CALL ${n}()`);
+      // CREATE PROCEDURE で作るものなので、節の名前も「プロシージャ」。
+      // 「手続き」と訳していたが、この画面の他のどこでも（Help・エラー・
+      // リファレンス）「プロシージャ」と呼んでいて、同じものの別名だとは
+      // 読み取れなかった
+      addSection(i18nT('プロシージャ'), Object.keys(db.procedures || {}), (n) => `CALL ${n}()`);
       addSection(i18nT('関数'), Object.keys(db.functions || {}), () => 'SHOW FUNCTIONS');
       // プリペアド文は、作ってもどこにも出ていなかった
       // （SHOW PREPARED を知っている人しか辿れない）
@@ -233,8 +315,11 @@
       // 「途中まで」で止まっていた（一方で見つけにくい右クリックの
       // 「データを見る」は実行まで済ませていて、順序が逆だった）。
       // 生成する SQL も右クリック側と同じ LIMIT 100 に揃える
+      // 一覧を作り直すと印も消えるので、当て直す
+      luminaMarkActiveTable(luminaActiveTable);
       tree.querySelectorAll('.table-select-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
+          luminaMarkActiveTable(e.currentTarget.dataset.table);
           loadIntoEditor(`SELECT * FROM ${e.currentTarget.dataset.table} LIMIT 100`);
           if (typeof runQueryFromUi === 'function') runQueryFromUi();
           else runQuery();
@@ -305,9 +390,9 @@
             { label: i18nT('データを見る（先頭 100 行）'), act: () => run(`SELECT * FROM ${table} LIMIT 100`) },
             { label: i18nT('件数を数える'), act: () => run(`SELECT COUNT(*) AS rows FROM ${table}`) },
             { label: i18nT('DDL を表示'), act: () => run(`SHOW CREATE TABLE ${table}`) },
-            { label: i18nT('列の一覧'), act: () => run(`DESCRIBE ${table}`) },
+            { label: i18nT('列の定義（DESCRIBE）'), act: () => run(`DESCRIBE ${table}`) },
             { label: i18nT('列プロファイル'), act: () => { if (typeof openProfile === 'function') openProfile(table); } },
-            { label: i18nT('クロス集計'), act: () => { if (typeof openPivot === 'function') openPivot(table); } },
+            { label: i18nT('集計'), act: () => { if (typeof openPivot === 'function') openPivot(table); } },
             { label: i18nT('スキーマを編集'), act: () => openSchemaEditor(table) },
             { label: i18nT('表名をコピー'), act: () => {
                 if (navigator.clipboard && navigator.clipboard.writeText) {

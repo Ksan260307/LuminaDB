@@ -32,7 +32,7 @@
         const out = [];
         // ビューも 1 枚に含める。
         //
-        // 「全部の表と列を 1 枚で見る（データ辞書）」と説明しているのに、
+        // 「全部の表と列を 1 枚で見る」と説明しているのに、
         // 出ていたのは表だけだった。ビューは列の別名や式で組み立てられている
         // ぶん、どの列が何なのかをまとめて見たい相手そのもの。
         // 索引は列ではなく列の**上に載るもの**なので、印（IDX）として
@@ -295,7 +295,7 @@
             const md = dictionaryToMarkdown();
             if (navigator.clipboard && navigator.clipboard.writeText) {
                 navigator.clipboard.writeText(md)
-                    .then(() => showToast(i18nT('データ辞書を Markdown としてコピーしました。')))
+                    .then(() => showToast(i18nT('列一覧を Markdown としてコピーしました。')))
                     .catch(() => showToast(i18nT('コピーに失敗しました。'), true));
             } else {
                 showToast(i18nT('この環境ではコピーできません。'), true);

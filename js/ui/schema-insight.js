@@ -126,7 +126,7 @@
                 const b = document.createElement('span');
                 b.className = 'ml-1 text-[10px] px-1 py-0.5 rounded border font-semibold bg-violet-100 text-violet-700 border-violet-200';
                 b.textContent = 'UQ';
-                b.title = i18nT('この列の非NULL値はすべて異なる');
+                b.title = i18nT('この列の非 NULL 値はすべて異なる');
                 nameTd.appendChild(b);
             }
             tr.appendChild(nameTd);

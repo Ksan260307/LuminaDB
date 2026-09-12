@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v3] - v1.2 機能追加・修正の回帰テスト
+    // [Test Suite v3] - 相関サブクエリ・再帰 CTE・一時表・比較演算・SHOW 系
     //   1. V3Corr: 相関サブクエリ (EXISTS / NOT EXISTS / IN / スカラ、UPDATE/DELETE)
     //   2. V3Rec : WITH RECURSIVE（数列 / 木構造 / 循環 / 反復キャップ）
     //   3. V3Val : VALUES 句の式評価と DEFAULT キーワード

@@ -63,10 +63,25 @@ LuminaDB が**意図して**他のデータベースと違う振る舞いをす�
 | `STDDEV` / `VARIANCE` / `CORR` / `COVAR` | 丸めない | 丸めない（**一致**。v2.0 で 4 桁丸めをやめた） |
 | `AVG` | 丸めない | 丸めない（一致） |
 | `PIVOT (SUM(x) ...)` の空セル | **0** | SQL Server は NULL |
+| `GROUP BY` に無い裸の列 | **通る**（群の**先頭行**の値） | PostgreSQL はエラー / MySQL は `ONLY_FULL_GROUP_BY` 次第 |
+| 集約と裸の列の混在（`GROUP BY` 無し） | **通る**（表の先頭行の値） | 同上 |
 
 集計はすべて標準どおり NULL を返します。v1.53 まで `SUM` / `AVG` だけが 0 を返して
 いましたが、`SUM(x) + 1` が「該当なし」なのに 1 という数字になって帳票へ出るため、
 v2.0 で戻しました。
+
+`GROUP BY` に書いていない列を選べる点は、**黙って任意の 1 行を返す**という意味です。
+
+```sql
+SELECT k, v FROM t GROUP BY k;     -- v は群の先頭行のもの。どの行かは並び順しだい
+SELECT name, COUNT(*) FROM users;  -- name は表の先頭行のもの
+```
+
+MySQL の既定（`ONLY_FULL_GROUP_BY` を外した状態）と同じふるまいです。PostgreSQL は
+エラーにします。**この実装では通ってしまうので、意図した行が欲しいなら
+`MIN()` / `MAX()` / 窓関数で明示してください。** 断る側へ寄せると既存の問い合わせが
+一斉に落ちるため、いまは維持しています（`SET only_full_group_by = on` のような
+切り替えは用意していません）。
 
 0 で埋めたい集計表のために `PIVOT` の空セルだけは `COALESCE(..., 0)` を掛けています
 （`SUM` のみ。`AVG` や `MIN` の空セルを 0 と書くと「平均 0 円」という別の意味に
@@ -80,6 +95,34 @@ SELECT c.name, COALESCE(SUM(o.amount), 0) AS total
 FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
 GROUP BY c.name;
 ```
+
+### 結合で列名がぶつかったとき
+
+**別の表どうしなら、修飾していない曖昧な列は断ります**（他の DB と同じ）。
+
+```sql
+SELECT tag FROM zl a JOIN zr b ON a.id = b.id;
+-- Column 'tag' is ambiguous: it exists in zl and zr. Qualify it with a table name or alias.
+```
+
+ただし **同じ表を自己結合したときだけ**、判定が表名で行われるため曖昧と見なされず、
+左（先に書いたほう）の列が返ります。
+
+```sql
+SELECT name FROM users a JOIN users b ON a.id = b.id;   -- a.name が返る（断らない）
+```
+
+| 事項 | LuminaDB | 標準 / 他DB |
+|---|---|---|
+| 別の表どうしの曖昧な列 | **エラー**（一致） | PostgreSQL / MySQL もエラー |
+| 同じ表の自己結合の曖昧な列 | **左の表の列**を使う | PostgreSQL / MySQL はエラー |
+| `USING (col)` / `NATURAL JOIN` の共通列 | 1 本に畳む（曖昧ではない） | 同じ（一致） |
+| `SELECT *` の同名列 | 右側に `_1` を付けて両方返す | 実装により異なる |
+
+自己結合のほうは維持します。左を採るのは「先に書いたものが主」という読み方に沿って
+いて、`SELECT *` が `name` / `name_1` として両方返すのとも辻褄が合うためです。
+**どちらの列なのかが意図と食い違うことはあるので、自己結合では `a.name` のように
+修飾してください。**
 
 ### 比較・文字列
 

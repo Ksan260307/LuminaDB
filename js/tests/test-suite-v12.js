@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v12] - v1.11 機能追加の回帰テスト
+    // [Test Suite v12] - TO_CHAR の書式・MERGE・ON CONFLICT・TOP 句
     //   1. 商用DBスカラー関数（TO_CHAR / TO_HEX / TRY_CAST / DATEADD 系 / NANVL 他）
     //   2. SQL Server TOP (n / PERCENT)
     //   3. MERGE INTO ... USING ... ON ... WHEN MATCHED / NOT MATCHED（UPSERT）

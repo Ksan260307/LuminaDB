@@ -44,6 +44,44 @@
         return rows.filter(r => !(r.length === 1 && r[0] === ''));
     }
 
+    // ------------------------------------------------------------------
+    // 区切り文字の見当付け
+    //
+    // これが無かったあいだ、`importCSV` / `inspectCSVHeader` はカンマ決め打ちで、
+    // **ドイツ語・フランス語ロケールの Excel が書く `;` の CSV**（それと TSV、
+    // 縦棒区切り）は 1 列に潰れていた。しかも潰れた 1 列を `usable: true` と
+    // 返すので、呼び手が確かめても緑に見える。画面側には判定があり、
+    // API 側だけ無い——同じ入力で結果が違う、という状態だった。
+    //
+    // 数えるだけの判定は騙される。`id,note` の本文に `"a;b;c"` が入っていれば
+    // `;` のほうが多く出てくるが、区切りはカンマである。**候補ごとに実際に
+    // 解析して**、
+    //   ・見出しが 2 列以上に割れる
+    //   ・データ行の列数が見出しと揃う（過半数）
+    // の両方を満たすものだけを採る。引用符はパーサが見てくれる。
+    //
+    // データ行が無い（見出しだけ）ときは、揃うも揃わないも無いので見出しだけで決める。
+    // 同点はカンマ優先（候補の並び順が優先順位）
+    const CSV_DELIMS = [',', ';', '\t', '|'];
+    const CSV_DETECT_ROWS = 20;
+    function detectCsvDelimiter(text) {
+        let best = ',', bestCols = 1;
+        for (const d of CSV_DELIMS) {
+            let rows;
+            try { rows = parseCsv(String(text), d); } catch (e) { continue; }
+            if (rows.length === 0) continue;
+            const head = rows[0].length;
+            if (head < 2 || head <= bestCols) continue;
+            const data = rows.slice(1, CSV_DETECT_ROWS);
+            if (data.length) {
+                const agree = data.filter(r => r.length === head).length;
+                if (agree * 2 <= data.length) continue;   // 本文が見出しと揃わない
+            }
+            best = d; bestCols = head;
+        }
+        return best;
+    }
+
     // where の演算子オブジェクト（{gt: 30, lte: 50} 等）で使えるキー → SQL演算子
     const _WHERE_OPS = { gt: '>', gte: '>=', lt: '<', lte: '<=', ne: '<>', like: 'LIKE' };
 
@@ -833,11 +871,15 @@
         // --- バックアップ（完全な状態をファイル 1 個で往復させる） ---
         backup() { return serializeBackup(db.exportForIDB()); },
         download(filename) { return downloadBackup(filename); },
+        // 控えのファイルは人づてに渡る＝信頼できない入力。名前が使えない表が
+        // 1 つでもあれば**丸ごと断る**（復元は DB を置き換える操作なので、
+        // 一部だけ入れるほうが危ない。断ってもファイルは手元に残る）
         restoreBackup(text) {
             let dump;
             try { dump = parseBackup(text); } catch (e) { return { error: e.message }; }
             if (db.inTransaction) return { error: 'Cannot restore a backup while a transaction is active.' };
-            db.importFromIDB(dump);
+            try { db.importFromIDB(dump, { strict: true }); }
+            catch (e) { return { error: e.message, errorCode: 'INVALID_BACKUP' }; }
             if (typeof renderTree === 'function') renderTree();
             if (typeof triggerAutoSave === 'function') triggerAutoSave();
             this._emit('change', { sql: 'RESTORE BACKUP' });
@@ -897,6 +939,10 @@
             return flag === undefined ? setAutoReload(undefined) : setAutoReload(flag);
         },
 
+        // 区切り文字の見当付け。画面側（js/ui/csv-import.js）も同じものを呼ぶ。
+        // 判定を 2 つ持つと「画面では読めるのに API では 1 列に潰れる」が起きる
+        _detectCsvDelimiter(text) { return detectCsvDelimiter(text); },
+
         // ヘッダー 1 つを識別子へ均す。この方言の識別子は [A-Za-z0-9_] だけなので、
         // 日本語のヘッダーは丸ごと落ちて空文字になる（呼ぶ側がそれを見て別名を割り当てる）
         _csvIdent(h) {
@@ -916,7 +962,9 @@
         //   -> { headers: [原文], names: [提案], usable: [bool], duplicated: [bool] }
         inspectCSVHeader(text, opts) {
             opts = opts || {};
-            const delim = String(opts.delimiter || ',');
+            // 指定が無ければ見当を付ける（既定をカンマ決め打ちにしない）
+            const auto = opts.delimiter === undefined || opts.delimiter === null || opts.delimiter === 'auto';
+            const delim = auto ? detectCsvDelimiter(text) : String(opts.delimiter);
             const rows = parseCsv(String(text), delim);
             if (rows.length === 0) return { error: 'CSV is empty.' };
             const headers = (opts.header === false ? rows[0].map((_, i) => '') : rows[0]).map(h => String(h == null ? '' : h));
@@ -935,15 +983,28 @@
             });
             const counts = Object.create(null);
             raw.forEach(n => { const k = n.toLowerCase(); counts[k] = (counts[k] || 0) + 1; });
+            // 区切りを指定されていて 1 列にしかならないとき、別の候補なら割れるなら
+            // それを添える。「1 列に潰れているのに usable: true」で終わらせない
+            const cols = rows.length ? rows[0].length : 0;
+            let hint = null;
+            if (cols < 2) {
+                const guess = detectCsvDelimiter(text);
+                if (guess !== delim) hint = guess;
+            }
             return {
                 headers, names, usable,
                 duplicated: raw.map(n => n !== '' && counts[n.toLowerCase()] > 1),
-                columns: rows.length ? rows[0].length : 0,
-                rows: rows.length - (opts.header === false ? 0 : 1)
+                columns: cols,
+                rows: rows.length - (opts.header === false ? 0 : 1),
+                delimiter: delim,
+                delimiterDetected: auto,
+                delimiterHint: hint
             };
         },
 
-        // --- CSV 取り込み（RFC 4180。File / fetch のテキストをそのまま渡せる） ---
+    
+
+    // --- CSV 取り込み（RFC 4180。File / fetch のテキストをそのまま渡せる） ---
         //   LuminaDB.importCSV(text, 'sales', { create: true })
         // opts: { create, header (既定 true), delimiter (既定 ','), replace, columns, types }
         //   columns … ヘッダーの代わりに使う列名の配列（日本語ヘッダーの CSV 用）
@@ -953,11 +1014,15 @@
             if (typeof text !== 'string') return { error: 'importCSV() requires the CSV text as a string.' };
             if (!_validIdent(table)) return { error: 'Invalid table name.' };
             opts = opts || {};
-            const delim = String(opts.delimiter || ',');
+            const delim = (opts.delimiter === undefined || opts.delimiter === null || opts.delimiter === 'auto')
+                ? detectCsvDelimiter(text) : String(opts.delimiter);
             if (delim.length !== 1) return { error: 'delimiter must be a single character.' };
             const rowsRaw = parseCsv(text, delim);
             if (rowsRaw.length === 0) return { error: 'CSV is empty.' };
             const header = opts.header !== false;
+            // 見出し行は下で shift() して捨てるので、先に控えておく
+            // （エラー文で「何と書いてあったか」を見せるのに要る）
+            const headerRow = header ? (rowsRaw[0] || []).slice() : [];
             let cols;
             if (Array.isArray(opts.columns) && opts.columns.length) {
                 // 呼ぶ側が列名を決めている（画面の割り当て）。ヘッダー行は読み飛ばすだけ
@@ -974,10 +1039,21 @@
             // 「日本語のヘッダーはそもそも識別子にならない」ことに辿り着けない
             const bad = cols.map((n, i) => [n, i]).filter(([n]) => !_validIdent(n));
             if (bad.length) {
+                // 日本語の見出しは 1 文字も残らないので `column 1 gives ''` と出ていた。
+                // 空文字を見せられても何を直せばよいか判らないうえ、**同じ入力に対して
+                // inspectCSVHeader は `col1` という使える名前を返している**ので、
+                // 呼ぶ側から見ると 2 つの窓口が食い違って見えた。
+                // 元の見出しと、こちらが用意できる代わりの名前を両方見せる
+                const suggest = this.inspectCSVHeader(text, opts);
+                const alt = (suggest && Array.isArray(suggest.names)) ? suggest.names : null;
                 return { error: `Cannot use the CSV header as column names: `
-                    + bad.slice(0, 3).map(([n, i]) => `column ${i + 1} gives '${n}'`).join(', ')
+                    + bad.slice(0, 3).map(([n, i]) => {
+                        const raw = headerRow[i] !== undefined ? String(headerRow[i]) : '';
+                        return `column ${i + 1} is ${raw === '' ? '(empty)' : `'${raw}'`}`;
+                    }).join(', ')
                     + `. LuminaDB identifiers may contain only letters, digits and underscores. `
-                    + `Pass { columns: [...] } to name them yourself.` };
+                    + (alt ? `Pass { columns: ${JSON.stringify(alt)} } to use generated names, or ` : `Pass `)
+                    + `{ columns: [...] } to name them yourself.` };
             }
             // 重複は大小文字を無視して見る（列名の照合が小文字で行われるため、
             // 'ID' と 'id' は同じ列になる）
@@ -1102,6 +1178,8 @@
         //   await LuminaDB.worker.pull();                    // 書き込んだ場合は書き戻す
         worker: {
             _w: null, _seq: 0, _pending: null, url: 'js/worker/lumina-worker.js',
+            // 差し替えると、複数文の実行中に { done, total } を受け取れる
+            onProgress: null,
             supported() { return typeof Worker !== 'undefined'; },
             running() { return !!this._w; },
             start(url) {
@@ -1115,10 +1193,24 @@
                     self2._pending = new Map();
                     w.onmessage = (e) => {
                         const m = e.data || {};
+                        // 進み具合の便り。答えではないので待ち行列から外さない
+                        if (m.progress) {
+                            if (typeof self2.onProgress === 'function') {
+                                try { self2.onProgress(m.progress); } catch (err) { /* 表示の失敗で実行を止めない */ }
+                            }
+                            return;
+                        }
                         const p = self2._pending.get(m.id);
                         if (!p) return;
                         self2._pending.delete(m.id);
-                        if (m.ok) p.resolve(m.result); else p.reject(new Error(m.error));
+                        if (m.ok) { p.resolve(m.result); }
+                        else {
+                            // 構造化複製では Error の独自プロパティは渡らないので、
+                            // ワーカーが別に載せてきた errorCode をここで付け直す
+                            const e = new Error(m.error);
+                            if (m.errorCode) e.errorCode = m.errorCode;
+                            p.reject(e);
+                        }
                     };
                     w.onerror = (e) => {
                         const err = new Error(`Worker error: ${e.message || 'failed to load'}`);
@@ -1171,6 +1263,11 @@
                     const t = db.tables[name];
                     parts.push(name + ':' + t.rowCount + ':' + (t.version || 0));
                 }
+                // 表だけでは足りない。セッション（0 除算の設定・ユーザー変数・
+                // 外部キー検査）を変えても指紋が動かないと、_ensureFresh は
+                // 「写しは新しい」と判断して**古い設定のまま**答えてしまう
+                parts.push('@' + db.divisionByZero + ':' + (db.fkChecksEnabled ? 1 : 0)
+                    + ':' + Object.keys(db.userVars || {}).sort().map(k => k + '=' + db.userVars[k]).join(','));
                 return parts.join('|');
             },
             // 写しが古ければ取り直す。呼ぶ側が sync() を覚えていなくてよいように
@@ -1192,10 +1289,21 @@
                 //     逃がした先だけが無制限だった（実測: 6 万行の自己結合が 45 秒で返らない）
                 //   ・LuminaDB.readOnly(true, { lock: true }) を掛けても
                 //     ワーカーの写しは書き込み可能なままだった
-                // ワーカーは重いクエリのための逃げ場なので、上限がいちばん要る場所でもある
+                // ワーカーは重いクエリのための逃げ場なので、上限がいちばん要る場所でもある。
+                //
+                // 上限と読み取り専用のほかに、**セッション**も運ぶ。ここが抜けていて
+                // `SET division_by_zero = error` した後に worker.query('SELECT 7/0') を
+                // 呼ぶと、本体はエラー・ワーカーは NULL という差が出ていた
+                // （ユーザー変数 @name と FOREIGN_KEY_CHECKS も同じ）
                 return this._call('sync', { dump: db.exportForIDB() })
                     .then(r => self2._call('timeout', { ms: db.statementTimeoutMs })
                         .then(() => self2._call('readOnly', { value: !!db.readOnly, locked: !!db.readOnlyLocked }))
+                        .then(() => self2._call('session', { session: {
+                            divisionByZero: db.divisionByZero,
+                            fkChecksEnabled: db.fkChecksEnabled,
+                            userVars: Object.assign({}, db.userVars),
+                            sessionSettings: Object.assign({}, db.sessionSettings)
+                        } }))
                         .then(() => r))
                     .then(r => { self2._syncedAt = sig; self2._dirty = false; return r; });
             },

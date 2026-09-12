@@ -2,9 +2,10 @@
 
 <!-- 生成物です。直接編集しないこと。作り直しは bun tools/test-index.mjs -->
 
-スイートは入った順（`v2` … `v73`）に並んでいます。「いつ入ったか」ではなく
-**「どこで何を守っているか」**から引くための索引です。見出しは各ファイルが
-自分で書いているものをそのまま集めているので、テストを動かせば索引も動きます。
+スイートは入った順（`v2` … `v78`）に並んでいます。全 81 本・4,917 件。
+「いつ入ったか」ではなく **「どこで何を守っているか」**から引くための索引です。
+見出しは各ファイルが自分で書いているものをそのまま集めているので、
+テストを動かせば索引も動きます。
 
 実行方法は [README.md](README.md) にあります。
 
@@ -12,20 +13,20 @@
 |---|---|---|
 | [`test-suite-extra.js`](../js/tests/test-suite-extra.js) | 追加テスト群 | 352 |
 | [`test-suite-features.js`](../js/tests/test-suite-features.js) | 新規追加機能のテスト | 101 |
-| [`test-suite-fixes.js`](../js/tests/test-suite-fixes.js) | バグ修正・機能追加の回帰テスト | 68 |
-| [`test-suite-v2.js`](../js/tests/test-suite-v2.js) | v1.1 機能追加・修正の回帰テスト | 158 |
-| [`test-suite-v3.js`](../js/tests/test-suite-v3.js) | v1.2 機能追加・修正の回帰テスト | 112 |
-| [`test-suite-v4.js`](../js/tests/test-suite-v4.js) | v1.3 機能追加・修正の回帰テスト | 61 |
-| [`test-suite-v5.js`](../js/tests/test-suite-v5.js) | v1.4 機能追加・修正の回帰テスト | 36 |
-| [`test-suite-v6.js`](../js/tests/test-suite-v6.js) | v1.5 機能追加の回帰テスト | 131 |
-| [`test-suite-v7.js`](../js/tests/test-suite-v7.js) | v1.6 機能追加の回帰テスト | 86 |
-| [`test-suite-v8.js`](../js/tests/test-suite-v8.js) | v1.7 機能追加の回帰テスト | 52 |
-| [`test-suite-v9.js`](../js/tests/test-suite-v9.js) | v1.8 機能追加の回帰テスト | 14 |
-| [`test-suite-v10.js`](../js/tests/test-suite-v10.js) | v1.9 機能追加の回帰テスト | 46 |
-| [`test-suite-v11.js`](../js/tests/test-suite-v11.js) | v1.10 機能追加の回帰テスト | 28 |
-| [`test-suite-v12.js`](../js/tests/test-suite-v12.js) | v1.11 機能追加の回帰テスト | 86 |
+| [`test-suite-fixes.js`](../js/tests/test-suite-fixes.js) | 索引スキャン・日付・DEFAULT・HAVING・LIMIT・並べ替え・トランザクションの修正 | 68 |
+| [`test-suite-v2.js`](../js/tests/test-suite-v2.js) | 数値関数・集約・ウィンドウ・DDL/DML・RETURNING・グリッド・JS API | 158 |
+| [`test-suite-v3.js`](../js/tests/test-suite-v3.js) | 相関サブクエリ・再帰 CTE・一時表・比較演算・SHOW 系 | 112 |
+| [`test-suite-v4.js`](../js/tests/test-suite-v4.js) | トリガー・ユーザー変数・FROM 句の形・INSERT の派生形 | 61 |
+| [`test-suite-v5.js`](../js/tests/test-suite-v5.js) | DEFAULT 値・結合の種類・集合演算・入力補完 | 36 |
+| [`test-suite-v6.js`](../js/tests/test-suite-v6.js) | ハッシュ関数（MD5 / CRC32）・JSON・ROLLUP・日付・文字列・複文 | 131 |
+| [`test-suite-v7.js`](../js/tests/test-suite-v7.js) | 左辺に関数を置く比較・PREPARE・QUALIFY・シーケンス・エスケープ | 86 |
+| [`test-suite-v8.js`](../js/tests/test-suite-v8.js) | 集約の FILTER 句・生成列・ウィンドウ関数・SQL の整形 | 52 |
+| [`test-suite-v9.js`](../js/tests/test-suite-v9.js) | リファレンスの検索・スキーマ編集・保存の一貫性（画面） | 14 |
+| [`test-suite-v10.js`](../js/tests/test-suite-v10.js) | DECODE / NVL2 などの条件関数・日付・数値・文字列・実行ログ | 46 |
+| [`test-suite-v11.js`](../js/tests/test-suite-v11.js) | TO_NUMBER / TO_DATE の型変換・ビット演算・引用符付き識別子 | 28 |
+| [`test-suite-v12.js`](../js/tests/test-suite-v12.js) | TO_CHAR の書式・MERGE・ON CONFLICT・TOP 句 | 86 |
 | [`test-suite-v13.js`](../js/tests/test-suite-v13.js) | 網羅性拡大（商用DB頻用の関数/演算子/クエリ機能の総当たり） | 1 |
-| [`test-suite-v14.js`](../js/tests/test-suite-v14.js) | v1.12 機能追加の回帰テスト | 106 |
+| [`test-suite-v14.js`](../js/tests/test-suite-v14.js) | 結合の総当たり・PIVOT・マテビュー・GROUPING・SELECT INTO・識別子の引用 | 106 |
 | [`test-suite-v15.js`](../js/tests/test-suite-v15.js) | 網羅性拡大 第2弾（v1.12 の新構文＋既存機能の総当たり） | 22 |
 | [`test-suite-v16.js`](../js/tests/test-suite-v16.js) | 超複雑・大型クエリのテスト | 35 |
 | [`test-suite-v17.js`](../js/tests/test-suite-v17.js) | v1.14 で追加した SQL コマンド / ブラウザDB運用機能の回帰テスト | 18 |
@@ -36,7 +37,7 @@
 | [`test-suite-v22.js`](../js/tests/test-suite-v22.js) | v1.17 で追加した SQL / ブラウザDB機能のテスト | 39 |
 | [`test-suite-v23.js`](../js/tests/test-suite-v23.js) | v1.18 で追加した商用DB互換機能のテスト | 97 |
 | [`test-suite-v24.js`](../js/tests/test-suite-v24.js) | v1.19 で追加した商用DB互換機能のテスト | 86 |
-| [`test-suite-v25.js`](../js/tests/test-suite-v25.js) | v1.20 で追加した商用DB互換機能のテスト | 40 |
+| [`test-suite-v25.js`](../js/tests/test-suite-v25.js) | v1.20 で追加した商用DB互換機能のテスト | 41 |
 | [`test-suite-v26.js`](../js/tests/test-suite-v26.js) | v1.21 で追加した商用DB互換機能のテスト | 48 |
 | [`test-suite-v27.js`](../js/tests/test-suite-v27.js) | v1.22 で追加した商用DB互換機能のテスト | 39 |
 | [`test-suite-v28.js`](../js/tests/test-suite-v28.js) | v1.23 の修正・追加のテスト | 88 |
@@ -74,7 +75,7 @@
 | [`test-suite-v60.js`](../js/tests/test-suite-v60.js) | 特殊なクエリ構成 (4/4): 極端な値と型 | 13 |
 | [`test-suite-v61.js`](../js/tests/test-suite-v61.js) | 特殊なクエリ構成 (補遺): 実行条件を変えても答えは変わらない | 11 |
 | [`test-suite-v62.js`](../js/tests/test-suite-v62.js) | v1.33 で足した命令・関数の総点検 | 72 |
-| [`test-suite-v63.js`](../js/tests/test-suite-v63.js) | データ画面（保存 / 読み込み / 入出力）の再編 | 37 |
+| [`test-suite-v63.js`](../js/tests/test-suite-v63.js) | データ画面（保存 / 読み込み / 入出力）の再編 | 41 |
 | [`test-suite-v64.js`](../js/tests/test-suite-v64.js) | 画面表示の日本語 / 英語切り替え | 35 |
 | [`test-suite-v65.js`](../js/tests/test-suite-v65.js) | 複合キーのハッシュ結合が入れ子ループと同じ答えを返すか | 18 |
 | [`test-suite-v66.js`](../js/tests/test-suite-v66.js) | WHERE に連言があるときの索引選択 | 18 |
@@ -87,7 +88,10 @@
 | [`test-suite-v73.js`](../js/tests/test-suite-v73.js) | 実データで詰まる 10 箇所 | 69 |
 | [`test-suite-v74.js`](../js/tests/test-suite-v74.js) | 集約の NULL・0 除算・精度の警告（v2.0 で動かした意味論） | 53 |
 | [`test-suite-v75.js`](../js/tests/test-suite-v75.js) | 一度も踏まれていなかった経路 | 50 |
-| [`test-suite.js`](../js/tests/test-suite.js) | "runtest" で実行される回帰テスト（エンジン / UI / IDB） | 532 |
+| [`test-suite-v77.js`](../js/tests/test-suite-v77.js) | 一般の利用者が最初に触るところ | 74 |
+| [`test-suite-v78.js`](../js/tests/test-suite-v78.js) | 画面の配分と、迷わないための道 | 50 |
+| [`test-suite-v76.js`](../js/tests/test-suite-v76.js) | 外から来たファイルと、区切り文字 | 117 |
+| [`test-suite.js`](../js/tests/test-suite.js) | "runtest" で実行される回帰テスト（エンジン / UI / IDB） | 534 |
 
 ---
 
@@ -155,7 +159,7 @@
 - 日付・時刻
 - 実データ上での利用
 
-### `test-suite-v10.js` — v1.9 機能追加の回帰テスト
+### `test-suite-v10.js` — DECODE / NVL2 などの条件関数・日付・数値・文字列・実行ログ
 
 - 条件・NULL処理 (V10Cond)
 - 文字列 (V10Str)
@@ -164,7 +168,7 @@
 - SHOW FUNCTIONS への登録確認
 - コンソール (V10Console): 画面左下の実行ログパネル
 
-### `test-suite-v11.js` — v1.10 機能追加の回帰テスト
+### `test-suite-v11.js` — TO_NUMBER / TO_DATE の型変換・ビット演算・引用符付き識別子
 
 - 変換関数 (V11Conv)
 - 文字列 (V11Str)
@@ -173,7 +177,7 @@
 - LISTAGG（Oracle 集計） (V11Agg)
 - コンソール: 結果件数表示・クリック再読込 (V11Console)
 
-### `test-suite-v12.js` — v1.11 機能追加の回帰テスト
+### `test-suite-v12.js` — TO_CHAR の書式・MERGE・ON CONFLICT・TOP 句
 
 - 変換・整形 (V12Conv)
 - 文字列 (V12Str)
@@ -189,7 +193,7 @@
 
 - シード（engine-core の _initDefaultData と一致）
 
-### `test-suite-v14.js` — v1.12 機能追加の回帰テスト
+### `test-suite-v14.js` — 結合の総当たり・PIVOT・マテビュー・GROUPING・SELECT INTO・識別子の引用
 
 - 準備
 - クリーンアップ
@@ -1085,4 +1089,76 @@
 - H. 転んだときの経路（例外の包み方・途中まで書いた行の巻き戻し）
 - I. 失敗の返し方（生の例外を漏らさない・種類の印が付く）
 - J. 一時表の後片付け（転んだ経路でも残らない）
+
+### `test-suite-v77.js` — 一般の利用者が最初に触るところ
+
+- A. 落とす   … 落とせる場所がデータ画面の奥だけだった。画面のどこへでも
+- B. 貼る     … 表計算からコピーしたタブ区切りの受け口が無かった
+- C. 振り分け … .xlsx を落としても黙って何も起きなかった
+- D. 文言     … 「ファイルを選ぶ」が 2 つ並んでいて区別が付かない
+- A. 画面のどこへでも落とせる
+- B. 貼り付け — 受けてよい形だけを受ける
+- C. 読めないものは、黙らずに理由を言う
+- D. 文言 — 同じ名前のボタンが 2 つ並ばない
+- E. 取り込んだら、そのまま見せる
+- F. 初めて開いた人へ出す帯
+- G. 名前で何が起きるかが読めること
+- H. 初回のエディタは 1 文だけ
+- I. 危ない実行のあと、何が起きたかが画面に残る
+- J. 表ごと消したときも戻せる
+- K. いまどの表を見ているか
+- L. エラーは日本語で意味を先に言う
+- M. 取り消しは 1 段ではなく積む
+- N. 結果バーは、よく使うもの以外を畳む
+- O. パレットの語が、ボタンの名前と揃っている
+- P. 左上を片付ける — 毎回は触らないものは「設定」へ
+- P2. キー操作の一覧は「設定」の中にあり、別モーダルではない
+- P3. モーダルの前後関係は「開いた順」で決まる
+- Q. 実行ログの窓 — 動かせる / 出さないでおける
+
+### `test-suite-v78.js` — 画面の配分と、迷わないための道
+
+- A. 配分   … 1280x800 で結果が見えていたのは画面の 39%、9 行だけだった
+- B. 結果   … 行の高さ・列幅・脚注の数・0 件のときの手掛かり
+- C. 書く   … 候補の確定のしかた・文法が通るかどうか・取り消しの指す先
+- D. データ … 見本の業務データ・書き出しの選び方・札のまとめ方
+- E. 迷子   … 設定の中身・開いている画面の名前・戻る・保存クエリの検索
+- F. 手応え … 進み具合の分母・コピーの件数・作った表の在り処
+- G. ログ   … 窓の大きさと置き場
+- H. 安心   … 消す前のバックアップ
+- A. 画面の配分
+- B. 結果を読む
+- C. 書く
+- D. データ
+- E. 迷子にならない
+- F. 手応え
+- G. 実行ログの窓
+- H. 安心して使う
+
+### `test-suite-v76.js` — 外から来たファイルと、区切り文字
+
+- A. 控えの復元 … 表名・列名を検査していなかった。細工した控えを渡すと
+- B. 読み込み側 … 既に汚れた保存領域を丸ごと読めなくしないため、
+- C. 逃げ道の閉じ … 画面側も表名をエスケープする。入口で塞いだあとも
+- D. 区切り文字 … `;` の CSV（独・仏ロケールの Excel）・TSV・縦棒が
+- E. 騙されない … 引用符の中の区切り文字、見出しにだけ入っている区切り文字
+- A. 控えの復元 — 名前を検査する
+- B. 読み込み側は飛ばす（既に汚れた保存領域を全損にしない）
+- C. 画面側も閉じる — 入口を塞いだあとの二重の守り
+- D. 区切り文字の見当付け
+- E. 騙されないこと
+- F. 指定したときは指定に従い、外れていれば添える
+- G. LIMIT / OFFSET — 黙って読み替えない
+- H. FROM 句の呼び名が重なっていないか
+- I. ワーカーはセッションも受け取る
+- J. 失敗の印（errorCode）— OTHER に寄せ集めない
+- K. GROUP BY に無い裸の列（MySQL 方式。DIVERGENCES に書いた）
+- L. 文字と背景のコントラスト
+- M. 訳が当たっているか
+- N. 打ち間違いの助言 — 当てる先を間違えない
+- O. 結合で曖昧な列は左（維持すると決めた。DIVERGENCES に明記）
+- P. LIMIT を走査そのものへ押し下げる
+- 打ち切ってよい形（値まで確かめる）
+- 打ち切ってはいけない形（先頭 k 行では答えが出ない）
+- Q. 同じ引数式の集約は 1 回だけ走らせる
 

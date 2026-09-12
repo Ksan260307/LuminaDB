@@ -271,12 +271,32 @@
         const log = document.getElementById('dataImportLog');
         return res.failed === 0 && log.textContent.includes('すべて実行');
       });
+      // ------------------------------------------------------------
+      // CSV の取り込み（v1.44 から「読む前に見せる」取り込み画面を通る）
+      //
+      //   ファイルを選ぶと、取り込まずにプレビューを開く。文字コード・区切り・
+      //   列名・型をそこで直してから取り込む。検査は luminaCsvLoad() で
+      //   ファイルを作らずに同じ道へ入り、luminaCsvRunImport() で押す
+      // ------------------------------------------------------------
+      // 取り込み先を選ぶ小道具（プレビューを開いてから呼ぶ）
+      const csvDest = (name) => {
+        const sel = document.getElementById('csvDestSelect');
+        if (name === null) {
+          sel.value = '__new__';
+        } else {
+          sel.value = name;
+        }
+        sel.dispatchEvent(new Event('change'));
+      };
+      const csvNewName = (name) => { document.getElementById('csvDestName').value = name; };
+
       fn('V29Io csv import handles quoted newlines and commas', () => {
         db.executeQuery("DROP TABLE IF EXISTS v29_csv");
         db.executeQuery("CREATE TABLE v29_csv (id INTEGER, note TEXT)");
         renderTree();
-        document.getElementById('csvTableSelect').value = 'v29_csv';
-        const r = runCsvImport('id,note\n1,"line1\nline2"\n2,"a,b"\n', 'q.csv');
+        luminaCsvLoad('id,note\n1,"line1\nline2"\n2,"a,b"\n', 'q.csv');
+        csvDest('v29_csv');
+        const r = luminaCsvRunImport();
         if (r && r.error) return false;
         const rows = db.executeQuery("SELECT note FROM v29_csv ORDER BY id").data;
         return rows.length === 2 && rows[0].note === 'line1\nline2' && rows[1].note === 'a,b';
@@ -284,65 +304,73 @@
       fn('V29Io csv import can create a new table', () => {
         db.executeQuery("DROP TABLE IF EXISTS v29_new");
         renderTree();
-        document.getElementById('csvTableSelect').value = '__new__';
-        document.getElementById('csvNewTableName').value = 'v29_new';
-        const r = runCsvImport('code,qty\nA,10\nB,20\n', 'n.csv');
+        luminaCsvLoad('code,qty\nA,10\nB,20\n', 'n.csv');
+        csvDest(null); csvNewName('v29_new');
+        const r = luminaCsvRunImport();
         if (r && r.error) return false;
         const rows = db.executeQuery("SELECT code, qty FROM v29_new ORDER BY code").data;
         return rows.length === 2 && rows[0].code === 'A' && rows[1].qty === 20;
       });
       fn('V29Io the created table infers column types', () => {
-        return db.tables.v29_new.colTypes.code === 'TEXT' && db.tables.v29_new.colTypes.qty === 'FLOAT';
+        // 整数だけの列は INTEGER（以前は数値をすべて FLOAT にしていた）
+        return db.tables.v29_new.colTypes.code === 'TEXT' && db.tables.v29_new.colTypes.qty === 'INTEGER';
       });
       fn('V29Io creating an existing table is refused', () => {
-        document.getElementById('csvTableSelect').value = '__new__';
-        document.getElementById('csvNewTableName').value = 'v29_new';
-        const r = runCsvImport('code,qty\nC,1\n', 'n.csv');
-        return !!(r && r.error) && db.tables.v29_new.rowCount === 2;
+        luminaCsvLoad('code,qty\nC,1\n', 'n.csv');
+        csvDest(null); csvNewName('v29_new');
+        const r = luminaCsvRunImport();
+        return r === undefined && db.tables.v29_new.rowCount === 2
+            && !document.getElementById('csvWarn').classList.contains('hidden');
       });
       fn('V29Io an invalid new table name is refused', () => {
-        document.getElementById('csvTableSelect').value = '__new__';
-        document.getElementById('csvNewTableName').value = '1 bad name';
-        const r = runCsvImport('code\nA\n', 'n.csv');
-        return !!(r && r.error);
+        luminaCsvLoad('code\nA\n', 'n.csv');
+        csvDest(null); csvNewName('1 bad name');
+        const r = luminaCsvRunImport();
+        return r === undefined && !document.getElementById('csvWarn').classList.contains('hidden');
       });
       fn('V29Io the replace option clears existing rows first', () => {
         renderTree();
-        document.getElementById('csvTableSelect').value = 'v29_new';
-        document.getElementById('csvReplaceChk').checked = true;
-        const r = runCsvImport('code,qty\nZ,99\n', 'r.csv');
-        document.getElementById('csvReplaceChk').checked = false;
+        luminaCsvLoad('code,qty\nZ,99\n', 'r.csv');
+        csvDest('v29_new');
+        document.getElementById('csvReplaceRows').checked = true;
+        const r = luminaCsvRunImport();
         return !(r && r.error) && db.tables.v29_new.rowCount === 1
             && db.executeQuery("SELECT code FROM v29_new").data[0].code === 'Z';
       });
-      fn('V29Io the target list offers a new table option', () => {
-        renderTree();
-        const opts = [...document.getElementById('csvTableSelect').options].map(o => o.value);
-        return opts[opts.length - 1] === '__new__';
+      fn('V29Io the target list offers a new table option first', () => {
+        luminaCsvLoad('code\nA\n', 'x.csv');
+        const opts = [...document.getElementById('csvDestSelect').options].map(o => o.value);
+        closeModal('csvModal');
+        return opts[0] === '__new__' && opts.includes('v29_new');
       });
       fn('V29Io the new table name box follows the selection', () => {
-        const sel = document.getElementById('csvTableSelect');
-        sel.value = '__new__';
-        sel.dispatchEvent(new Event('change'));
-        const shown = !document.getElementById('csvNewTableRow').classList.contains('hidden');
-        sel.value = 'v29_new';
-        sel.dispatchEvent(new Event('change'));
-        return shown && document.getElementById('csvNewTableRow').classList.contains('hidden');
+        luminaCsvLoad('code\nA\n', 'x.csv');
+        const sel = document.getElementById('csvDestSelect');
+        sel.value = '__new__'; sel.dispatchEvent(new Event('change'));
+        const shown = !document.getElementById('csvDestNameWrap').classList.contains('hidden');
+        sel.value = 'v29_new'; sel.dispatchEvent(new Event('change'));
+        const hidden = document.getElementById('csvDestNameWrap').classList.contains('hidden');
+        closeModal('csvModal');
+        return shown && hidden;
       });
       fn('V29Io a drop zone exists for files', () => !!document.getElementById('dataDropZone'));
-      fn('V29Io dropping a csv file imports it', async () => {
+      fn('V29Io dropping a csv file opens the preview instead of importing blind', async () => {
         db.executeQuery("DROP TABLE IF EXISTS v29_drop");
-        db.executeQuery("CREATE TABLE v29_drop (id INTEGER, nm TEXT)");
         renderTree();
-        document.getElementById('csvTableSelect').value = 'v29_drop';
         const dt = new DataTransfer();
-        dt.items.add(new File(["id,nm\n5,five\n"], 'd.csv', { type: 'text/csv' }));
+        dt.items.add(new File(["id,nm\n5,five\n"], 'v29_drop.csv', { type: 'text/csv' }));
         const ev = new Event('drop', { bubbles: true });
         Object.defineProperty(ev, 'dataTransfer', { value: dt });
         document.getElementById('dataDropZone').dispatchEvent(ev);
         await new Promise(r => setTimeout(r, 300));
-        return db.tables.v29_drop.rowCount === 1;
+        // 落とした時点ではまだ取り込まれていない（表は無い）が、画面は開いている
+        const openedBeforeImport = !document.getElementById('csvModal').classList.contains('hidden')
+            && !db.tables.v29_drop;
+        csvDest(null); csvNewName('v29_drop');
+        luminaCsvRunImport();
+        return openedBeforeImport && db.tables.v29_drop && db.tables.v29_drop.rowCount === 1;
       });
+
       fn('V29Io a json export button exists for the whole database', () => !!document.getElementById('exportJsonAllBtn'));
 
       // ------------------------------------------------------------

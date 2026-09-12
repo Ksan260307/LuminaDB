@@ -5,7 +5,7 @@
 //
 // なぜ要るか
 // ----------
-// スイートは `test-suite-v2.js` … `v73.js` と**入った順**に並んでいる。
+// スイートは `test-suite-v2.js` から**入った順**に並んでいる（範囲は下で数えて出す）。
 // 「いつ入ったか」は判るが、「ウィンドウ関数の挙動はどこで守られているか」は引けない。
 // 74 本 3.1MB あるので、直す前にどこを見ればよいか判らないと、
 // 結局どこも見ずに直すことになる。
@@ -73,13 +73,21 @@ for (const f of files) {
 const known = new Set(files);
 const orphans = readdirSync(DIR).filter(f => /^test-suite.*\.js$/.test(f) && !known.has(f));
 
+// 前書きの「v2 … v73」と件数は、以前ここに手で書いてあった。
+// 表は生成されるので動くのに、**そのすぐ上の 1 行だけが止まったまま**古くなり、
+// v75 まであるのに v73 と書いてある状態になっていた。ここも数えて埋める
+const vNums = rows.map(r => /^test-suite-v(\d+)\.js$/.exec(r.file)).filter(Boolean).map(m => Number(m[1]));
+const vRange = vNums.length ? `\`v${Math.min(...vNums)}\` … \`v${Math.max(...vNums)}\`` : '（版番号のスイートなし）';
+const totalCount = rows.reduce((s, r) => s + (Number(r.count) || 0), 0);
+
 let md = `# テストの索引
 
 <!-- 生成物です。直接編集しないこと。作り直しは bun tools/test-index.mjs -->
 
-スイートは入った順（\`v2\` … \`v73\`）に並んでいます。「いつ入ったか」ではなく
-**「どこで何を守っているか」**から引くための索引です。見出しは各ファイルが
-自分で書いているものをそのまま集めているので、テストを動かせば索引も動きます。
+スイートは入った順（${vRange}）に並んでいます。全 ${rows.length} 本・${totalCount.toLocaleString('en-US')} 件。
+「いつ入ったか」ではなく **「どこで何を守っているか」**から引くための索引です。
+見出しは各ファイルが自分で書いているものをそのまま集めているので、
+テストを動かせば索引も動きます。
 
 実行方法は [README.md](README.md) にあります。
 

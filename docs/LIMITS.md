@@ -1,5 +1,7 @@
 # 制限の一覧
 
+English: [LIMITS.en.md](LIMITS.en.md)
+
 **採用してよいか決める人が、1 ページで見終われるように。**
 これまで README の末尾・`DIVERGENCES`・`SECURITY`・`PERFORMANCE` に散っていたものを、
 ここへ集めました。各項目の詳しい理由は行末のリンク先にあります。
@@ -35,6 +37,7 @@
 | 整数の範囲 | ±(2^53−1)。超えると丸まり、警告が出ます | [TYPES](TYPES.md) |
 | `7 / 0` | `NULL`（`SET division_by_zero = error` で標準へ） | [DIVERGENCES](DIVERGENCES.md) |
 | `PIVOT` の空セル | `SUM` のときだけ 0、ほかは `NULL` | [DIVERGENCES](DIVERGENCES.md) |
+| 結合で曖昧な列 | 別の表どうしはエラー。**同じ表の自己結合だけ左**を使う | [DIVERGENCES](DIVERGENCES.md) |
 | バインド変数 | **本物ではありません**。値をエスケープして埋めます | [SECURITY](../SECURITY.md) |
 | `?` と `:name` | 1 つの文の中では混ぜられません | [SECURITY](../SECURITY.md) |
 | エラーの文言 | **常に英語**（機械が読む用に `errorCode` が付きます） | [API](API.md) |
@@ -60,7 +63,8 @@
 
 | 事項 | いまの姿 |
 |---|---|
-| 集約を N 個 | N 回走査します（1 つ 9ms / 4 つ 43ms） |
+| 集約を N 個 | 引数の式が同じなら 1 回で済ませます。式が違えばその数だけ走ります |
+| 表の先頭を覗く | `LIMIT` は走査ごと打ち切ります（5 万行の先頭 10 行で 0.2ms） |
 | 結合の構築側 | 常に右の表（「小さいほうで作る」定石は、この実装では**遅くなります**） |
 | ワーカーへの転送 | 表を丸ごと送ります（差分ではありません） |
 | `exportSQL` | 20 万行で 260ms |

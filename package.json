@@ -29,12 +29,15 @@
     "README.md",
     "README.en.md",
     "SECURITY.md",
+    "SECURITY.en.md",
     "CHANGELOG.md",
+    "CHANGELOG.en.md",
     "docs/",
     "dist/",
     "types/"
   ],
   "scripts": {
+    "prepublishOnly": "bun run check && bun run lint",
     "test": "bun test/browser-test.mjs",
     "test:sql": "bun test/run-suite.mjs all",
     "test:fuzz": "bun test/fuzz.mjs",

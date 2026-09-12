@@ -17,7 +17,7 @@
     //   どちらも「押す前に見えていれば起きない」失敗なので、
     //   先頭 20 行を必ず見せ、文字コード・区切り・列名・型をその場で直せるようにする。
     //   落とした日本語の見出しは `COMMENT ON COLUMN` として残すので、
-    //   データ辞書で元の名前が読める。
+    //   列一覧で元の名前が読める。
     // ============================================================================
 
     const CSV_PREVIEW_ROWS = 20;
@@ -75,20 +75,17 @@
     // ------------------------------------------------------------------
     // 区切り文字
     // ------------------------------------------------------------------
-    // 1 行目に出てくる回数で決める。引用符の中は数えない
+    // 判定は API 側（js/api/api.js の detectCsvDelimiter）に 1 本だけ置く。
+    //
+    // ここには「1 行目に出てくる回数で決める」別実装があった。引用符は見ていたが、
+    // **見出しにだけ区切り文字が入っている形**（`a;b` という 1 列の見出しに、
+    // 本文は 1 列）に騙される。API 側は候補ごとに解析して本文の列数まで見る。
+    // 2 つ持つと、画面と API で結果が違う——という不具合をまた作る
     function csvDetectDelimiter(text) {
-        const line = String(text).split(/\r?\n/)[0] || '';
-        let best = ',', bestN = 0;
-        for (const d of [',', '\t', ';', '|']) {
-            let n = 0, inStr = false;
-            for (let i = 0; i < line.length; i++) {
-                const c = line[i];
-                if (c === '"') { inStr = !inStr; continue; }
-                if (!inStr && c === d) n++;
-            }
-            if (n > bestN) { bestN = n; best = d; }
+        if (window.LuminaDB && typeof LuminaDB._detectCsvDelimiter === 'function') {
+            return LuminaDB._detectCsvDelimiter(text);
         }
-        return best;
+        return ',';
     }
 
     // ------------------------------------------------------------------
@@ -406,6 +403,8 @@
 
         const n = (res && res.rows) || 0;
         renderTree();
+        // 取り込んだ表が一覧のどこに増えたのかを示す
+        if (typeof luminaFlashTable === 'function') luminaFlashTable(table);
         triggerAutoSave();
         closeModal('csvModal');
         showToast(i18nT('{0} 行を {1} に取り込みました。', n.toLocaleString(), table));

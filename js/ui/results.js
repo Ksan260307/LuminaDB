@@ -115,6 +115,7 @@
                         cur + (e.key === 'ArrowRight' ? 16 : -16)));
                 }
                 applyResultColWidths(currentResultData && currentResultData[0] ? Object.keys(currentResultData[0]) : []);
+                luminaSaveColWidths();
                 return;
             }
             if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -232,17 +233,34 @@
            : i18nT('（全 {0} 件から絞り込み）', currentResultData.length.toLocaleString());
        const total = filtered.length;
        const capped = targetData.length < total;      // 「画面に出す件数」で切っている
-       const capNote = capped ? i18nT('（画面に出す件数 {0} まで）', targetData.length.toLocaleString()) : '';
+       // **分母は届く数にする**。
+       //
+       // 以前は「50 / 50,000 件を表示（画面に出す件数 100 まで）」と出していた。
+       // 分母の 50,000 は絞り込み後の全件だが、表示件数の設定が 100 なので
+       // どれだけスクロールしても 100 までしか増えない。**届かない分母**を
+       // 大きく出したうえで、届く数のほうを括弧に入れていたことになる。
+       // 数えているものが 2 つあるなら、進む先を分母に置く
+       const shownTotal = capped ? targetData.length : total;
        if (currentDisplayOffset >= MAX_RENDERED_ROWS && currentDisplayOffset < targetData.length) {
            // 上限で止めたことを言う。黙って止まると「続きが読み込まれない不具合」に見える
            noteEl.textContent = i18nT('{0} / {1} 件を表示{2} — 画面に並べるのは {3} 行までです。全件は CSV / レポートで書き出してください',
                shown.toLocaleString(), total.toLocaleString(), filteredNote, MAX_RENDERED_ROWS.toLocaleString());
+       } else if (capped && currentDisplayOffset >= targetData.length) {
+           // **数字は一度に 2 つまで**。
+           //
+           // 「50 / 100 件を表示（全 500 件中）」は 3 つの数が並んでいて、
+           // どれが何なのかを読み解く必要があった（描いた数 / 描く上限 / 総数）。
+           // 上限で止まったなら、言うべきは「ここまで」と「全部で何件か」の 2 つで、
+           // 上限の値そのものは**変え方と一緒に**言えばいい
+           noteEl.textContent = i18nT('{0} 件まで表示しました（全 {1} 件）{2} — 続きを見るには「画面に出す件数」を増やしてください',
+               shown.toLocaleString(), total.toLocaleString(), filteredNote);
        } else if (currentDisplayOffset >= targetData.length) {
-           noteEl.textContent = i18nT('{0} / {1} 件を表示{2}{3}',
-               shown.toLocaleString(), total.toLocaleString(), filteredNote, capNote);
+           noteEl.textContent = i18nT('{0} 件を表示{1}', shown.toLocaleString(), filteredNote);
        } else {
-           noteEl.textContent = i18nT('{0} / {1} 件を表示{2}{3} — 下へスクロールすると続きを読み込みます',
-               shown.toLocaleString(), total.toLocaleString(), filteredNote, capNote);
+           // 読み込んでいる最中は「いくつまで届くか」だけでよい。
+           // 総数は、届く先まで来てから言う（上の枝）
+           noteEl.textContent = i18nT('{0} / {1} 件を表示{2} — 下へスクロールすると続きを読み込みます',
+               shown.toLocaleString(), shownTotal.toLocaleString(), filteredNote);
        }
        noteEl.classList.remove('hidden');
     }
@@ -286,6 +304,24 @@
               // 空のパラメータのまま実行すると、NULL との比較になって必ず 0 件になる。
               // 「該当する行はありません」だけでは、条件が厳しいのか
               // パラメータを入れ忘れたのかが分からない
+              // 0 件には 2 通りある。**表が空**なのと、**条件が厳しい**のと。
+              // 「該当する行はありません。」だけでは、次にどちらを疑えばよいか判らない。
+              // 文が読んでいる表の行数を添えれば、その場で分かれる
+              const emptyTableNote = () => {
+                  try {
+                      const sql = (typeof lastResultSql === 'string' && lastResultSql) ? lastResultSql : els.query.value;
+                      const m = String(sql || '').match(/\bfrom\s+([a-zA-Z_][a-zA-Z0-9_]*)/i);
+                      if (!m) return '';
+                      const t = db.tables[m[1]];
+                      if (!t) return '';
+                      const n = t.rowCount || 0;
+                      return '<div class="mt-1 text-xs text-gray-600">'
+                          + escapeHtml(n === 0
+                              ? i18nT('{0} には 1 行も入っていません。先にデータを入れてください。', m[1])
+                              : i18nT('{0} には {1} 行あります。条件（WHERE）を緩めてみてください。', m[1], n.toLocaleString()))
+                          + '</div>';
+                  } catch (e) { return ''; }
+              };
               const emptyParamNote = () => {
                   try {
                       // いま実行した文が使っているものだけを見る
@@ -306,9 +342,9 @@
                   const ths = cols.map(c => `<th scope="col" class="px-4 py-2 font-semibold border-r border-gray-200 last:border-0 bg-gray-100 text-left">${escapeHtml(c)}</th>`).join('');
                   els.resArea.innerHTML =
                       `<div class="w-full"><table class="w-full text-sm text-left border-collapse"><thead><tr>${ths}</tr></thead></table>`
-                      + `<div class="text-gray-500 text-sm p-4">${escapeHtml(i18nT('該当する行はありません。'))}${emptyParamNote()}</div></div>`;
+                      + `<div class="text-gray-500 text-sm p-4">${escapeHtml(i18nT('該当する行はありません。'))}${emptyParamNote()}${emptyTableNote()}</div></div>`;
               } else {
-                  els.resArea.innerHTML = `<div class="m-auto text-gray-500 text-sm">${i18nT('該当する行はありません。')}${emptyParamNote()}</div>`;
+                  els.resArea.innerHTML = `<div class="m-auto text-gray-500 text-sm">${i18nT('該当する行はありません。')}${emptyParamNote()}${emptyTableNote()}</div>`;
               }
           }
           return;
@@ -391,7 +427,7 @@
        // CSV の取り込みは、識別子にできない見出し（日本語）を col1 / col2 に置き換え、
        // 元の見出しを列の説明として保存している。ところが結果グリッドがそれを
        // 読んでいなかったので、日本語の CSV を入れると **どの列が何なのか
-       // 画面から判らない**表になっていた（説明はデータ辞書まで行かないと見えない）。
+       // 画面から判らない**表になっていた（説明は列一覧まで行かないと見えない）。
        // 単一の表から素直に引いた結果でだけ引ける（結合や集計では列の出どころが定まらない）
        const colComment = (k) => {
            try {
@@ -422,7 +458,7 @@
 
        let ths = `<tr role="row">${rowNoTh}${keys.map((k, ki) => {
            let sortIcon = sortable
-               ? '<span class="text-gray-500 opacity-0 group-hover:opacity-100 transition-opacity ml-1">⇅</span>'
+               ? '<span class="text-gray-500 opacity-60 group-hover:opacity-100 transition-opacity ml-1">⇅</span>'
                : '';
            if (sortable && currentSort.col === k) {
                sortIcon = currentSort.asc
@@ -440,7 +476,11 @@
            // サイドバーの列プロファイル（＝基底表が対象）へ回るしかなかった。
            // ここが見るのは **いま画面に出ている結果セット** なので、
            // 結合や集計の結果に対しても答えが出る
-           const menu = `<button type="button" class="col-menu-btn ml-1 w-6 h-6 inline-grid place-items-center rounded text-gray-500 hover:text-blue-600 hover:bg-gray-300/60 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"`
+           // **常に見せる**。opacity-0 でホバーを待っていたので、
+           // 「押せるものがある」こと自体が伝わっていなかった（触る機械には
+           // ホバーが無いので、そこに無いのと同じだった）。
+           // 薄く出しておいて、近づいたら濃くする
+           const menu = `<button type="button" class="col-menu-btn ml-1 w-6 h-6 inline-grid place-items-center rounded text-gray-500 hover:text-blue-600 hover:bg-gray-300/60 opacity-60 group-hover:opacity-100 focus:opacity-100 transition-opacity"`
                + ` data-col="${escapeHtml(k)}" tabindex="0"`
                + ` title="${escapeHtml(i18nT('{0} の要約と絞り込み', k))}"`
                + ` aria-label="${escapeHtml(i18nT('{0} の要約と絞り込み', k))}">▾</button>`;
@@ -539,8 +579,11 @@
           // 行番号は「行の取っ手」。表計算では必ずここで行を選べるのに、
        // data-r を持たせていなかったので押しても何も起きなかった
        // （セルを押せば選べるが、狙う場所としては行番号のほうが自然）
+       // 集計した結果には主キーが残らないので、「上から 7 番目」以外に
+       // その行を指す言葉が無かった。中身そのものを持たせておく
+       // （ぶら下げるのは指したときだけ。1 万行ぶんを先に作らない）
        const no = `<td class="row-no-cell px-2 py-1.5 text-right text-gray-600 border-r border-gray-200 sticky -left-4 z-10 bg-white select-none cursor-pointer"`
-           + ` data-rowhandle="${rowIdx}" title="${escapeHtml(i18nT('クリックでこの行を選ぶ'))}">${rowIdx + 1}</td>`;
+           + ` data-rowhandle="${rowIdx}">${rowIdx + 1}</td>`;
           return `<tr role="row" class="hover:bg-gray-50 border-b border-gray-100 last:border-0">${no}${tds}</tr>`;
        }).join('');
 
@@ -601,6 +644,42 @@
     // （渡し忘れると、その規則だけ消えて固定列が行番号の下へ潜り込む）
     let lastRowNoWidth = 0;
 
+    // 列の幅は**列名ごと**に覚える。
+    //
+    // 掴んで広げた幅がその場限りで、開き直すと毎回やり直しだった。
+    // 同じ列名の結果をまた見るときは、前に決めた幅がいちばん近い。
+    // 名前で覚えるので、別の問い合わせでも同じ列名なら効く
+    const LUMINA_COL_W_KEY = 'lumina_col_widths';
+    const LUMINA_COL_W_MAX_KEYS = 200;
+    function luminaLoadColWidths() {
+        try {
+            const raw = JSON.parse(localStorage.getItem(LUMINA_COL_W_KEY) || 'null');
+            if (!raw || typeof raw !== 'object') return;
+            for (const k of Object.keys(raw)) {
+                const v = Number(raw[k]);
+                if (Number.isFinite(v) && v >= COL_MIN_W && v <= COL_MAX_W) resultColWidths[k] = Math.round(v);
+            }
+        } catch (e) { /* 読めなければ既定の幅から始める */ }
+    }
+    let luminaColWTimer = null;
+    function luminaSaveColWidths() {
+        clearTimeout(luminaColWTimer);
+        luminaColWTimer = setTimeout(() => {
+            try {
+                // 置き場を無限に太らせない。直近に触ったものから残す
+                const keys = Object.keys(resultColWidths).slice(-LUMINA_COL_W_MAX_KEYS);
+                const out = {};
+                keys.forEach(k => { out[k] = resultColWidths[k]; });
+                localStorage.setItem(LUMINA_COL_W_KEY, JSON.stringify(out));
+            } catch (e) { /* 覚えられなくてもその場では効いている */ }
+        }, 250);
+    }
+    
+    window.luminaStoredColWidths = () => {
+        try { return JSON.parse(localStorage.getItem(LUMINA_COL_W_KEY) || '{}'); } catch (e) { return {}; }
+    };
+    luminaLoadColWidths();
+
     function colWidthStyleEl() {
         let el = document.getElementById('resultColStyle');
         if (!el) {
@@ -640,6 +719,7 @@
         lastRowNoWidth = 0;
         applyResultColWidths([], 0);
         colWidthStyleEl().textContent = '';
+        try { localStorage.removeItem(LUMINA_COL_W_KEY); } catch (e) { /* 消せなくても画面は戻る */ }
     }
 
     // つまみのドラッグ。pointer 系で拾うので、マウスでも指でも同じ道を通る
@@ -662,6 +742,7 @@
             const w = Math.max(COL_MIN_W, Math.min(COL_MAX_W, Math.round(drag.startW + (e.clientX - drag.startX))));
             resultColWidths[drag.col] = w;
             applyResultColWidths(currentResultData && currentResultData[0] ? Object.keys(currentResultData[0]) : []);
+            luminaSaveColWidths();
         });
         const end = () => {
             if (!drag) return;
@@ -679,6 +760,32 @@
             e.stopPropagation();
             delete resultColWidths[grip.dataset.col];
             applyResultColWidths(currentResultData && currentResultData[0] ? Object.keys(currentResultData[0]) : []);
+            luminaSaveColWidths();
+        });
+    })();
+
+    // 行番号に触れたときだけ、その行の中身を説明として作る。
+    // 先に 1 万行ぶん作ると、描画そのものが遅くなる
+    (function bindRowHandleTitle() {
+        if (!els.resArea) return;
+        els.resArea.addEventListener('mouseover', (e) => {
+            const td = e.target.closest('.row-no-cell[data-rowhandle]');
+            if (!td || td.dataset.described === '1') return;
+            td.dataset.described = '1';
+            let desc = '';
+            try {
+                const i = Number(td.dataset.rowhandle);
+                const rows = filteredResultData();
+                const r = rows && rows[i];
+                if (r) {
+                    desc = Object.keys(r).slice(0, 6)
+                        .map(k => `${k} = ${r[k] === null || r[k] === undefined ? 'NULL' : String(r[k]).slice(0, 40)}`)
+                        .join('\n');
+                }
+            } catch (err) { desc = ''; }
+            td.title = desc
+                ? desc + '\n\n' + i18nT('クリックでこの行を選ぶ')
+                : i18nT('クリックでこの行を選ぶ');
         });
     })();
 
@@ -758,6 +865,20 @@
             + `<button type="button" id="colStatsDesc" class="flex-1 border border-gray-300 bg-white hover:bg-gray-100 text-gray-700 rounded py-1 transition-colors">${escapeHtml(i18nT('降順'))}</button>`
             + `<button type="button" id="colStatsChart" class="flex-1 border border-gray-300 bg-white hover:bg-gray-100 text-gray-700 rounded py-1 transition-colors">${escapeHtml(i18nT('グラフ'))}</button>`
             + `</div>`;
+        // CSV から取り込むと型は推定で決まる。**直す場所はスキーマ編集の中だけ**で、
+        // 「郵便番号が数値になって先頭の 0 が消えた」に気づいた人が、
+        // そこから辿り着く道が無かった。元の表が判るときだけ出す
+        // 「編集できるか」ではなく「**元の表が判るか**」で出す。
+        // 主キーの無い表は編集できない（行を指す手段が無い）が、
+        // だからこそ定義を直しに行きたい場面がある
+        const baseTable = (typeof editContext !== 'undefined' && editContext && editContext.table)
+            ? editContext.table : null;
+        if (baseTable) {
+            html += `<div class="mt-1.5 flex">`
+                + `<button type="button" id="colStatsType" class="flex-1 border border-gray-300 bg-white hover:bg-gray-100 text-gray-700 rounded py-1 transition-colors"`
+                + ` title="${escapeHtml(i18nT('{0} の列の定義を開きます（型・NOT NULL・既定値）', baseTable))}">`
+                + `${escapeHtml(i18nT('この列の型を変える'))}</button></div>`;
+        }
         el.innerHTML = html;
         el.classList.remove('hidden');
 
@@ -768,6 +889,11 @@
         el.style.top = (r.bottom + h + 8 > window.innerHeight ? Math.max(8, r.top - h - 4) : r.bottom + 4) + 'px';
 
         document.getElementById('colStatsClose').addEventListener('click', closeColStats);
+        const typeBtn = document.getElementById('colStatsType');
+        if (typeBtn) typeBtn.addEventListener('click', () => {
+            closeColStats();
+            if (typeof openSchemaEditor === 'function') openSchemaEditor(baseTable);
+        });
         document.getElementById('colStatsAsc').addEventListener('click', () => {
             closeColStats();
             currentSort = { col, asc: false };   // sortByColumn が反転させるので逆で渡す
@@ -1148,6 +1274,18 @@
         try { updateResultsNote(); } catch (e) { /* 結果が出ていない段階では何もしない */ }
     };
 
+    // 起動の案内（「用意しています…」→「クエリを実行すると、ここに結果が出ます。」）は
+    // 結果領域（data-i18n-skip）の中にあるので、DOM 走査が届かない。
+    // 英語で開くと、まだ何も実行していない画面のまんなかにこの 1 文だけが
+    // 日本語で残っていた——いちばん先に目へ入る場所なのに。
+    // 起動の合図（js/main.js）と言語切り替え（i18nRerender）の両方から呼ぶ
+    window.luminaSyncBootText = () => {
+        const l = document.getElementById('bootLoadingText');
+        if (l) l.textContent = i18nT('用意しています…');
+        const r = document.getElementById('bootReady');
+        if (r) r.textContent = i18nT('クエリを実行すると、ここに結果が出ます。');
+    };
+
     // 数をセルに出すときの文字列。
     //
     //   ・`0.1 + 0.2` は 0.3 に丸めるのに `1/3.0` は 0.3333333333333333 のまま、
@@ -1178,7 +1316,11 @@
                 return { text: String(v), mark: '<span class="text-amber-600 ml-0.5">~</span>',
                          note: i18nT('倍精度で表せる範囲を超えたため、丸めた値です。') };
             }
-            return { text: String(v), mark: '', note: '' };
+            // 桁区切りは**表示には入れない**（そのままコピーでき、編集も曖昧にならない）。
+            // 読むときだけ要るので、5 桁以上の整数は区切った形を note に添える。
+            // 1234567 が「百万か十万か」を数えずに判るだけで、読み違いがだいぶ減る
+            const grouped = Math.abs(v) >= 10000 ? v.toLocaleString('en-US') : '';
+            return { text: String(v), mark: '', note: grouped ? i18nT('区切ると {0}', grouped) : '' };
         }
         const abs = Math.abs(v);
         // 極端に大きい / 小さいものは指数のままのほうが読める
@@ -1422,6 +1564,34 @@
         }
     }
 
+    // 押せない操作の見せ方。
+    //
+    // `disabled` を立てると**押しても何も起きない**ので、理由を知る手段が
+    // title だけになる。灰色のボタンにカーソルを載せて説明を読む人はまずいないし、
+    // 触る機械にはそもそもホバーが無い。
+    //
+    // 代わりに、押せる形のまま残して `aria-disabled` で伝え、押されたら理由を言う。
+    // 「押したのに何も起きない」より「押したら理由が出る」ほうが先へ進める
+    // 名前は lumina 前置にする。素のスクリプトなのでトップレベルの宣言は
+    // そのまま window へ乗り、埋め込んだ先と名前がぶつかり得る（lint #17）
+    function luminaSetUnavailable(btn, why) {
+        if (!btn) return;
+        const off = !!why;
+        btn.disabled = false;                       // 押せるままにする（理由を言うため）
+        btn.setAttribute('aria-disabled', off ? 'true' : 'false');
+        btn.classList.toggle('opacity-50', off);
+        btn.dataset.why = off ? why : '';
+    }
+    // 押せない操作が押されたら理由を出し、そこで止める。
+    // capture で受けて、後ろの本来の処理へ進ませない
+    document.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest ? e.target.closest('[aria-disabled="true"]') : null;
+        if (!b || !b.dataset || !b.dataset.why) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof showToast === 'function') showToast(b.dataset.why, true);
+    }, true);
+
     function setRowActionsEnabled() {
         const add = document.getElementById('addRowBtn');
         const del = document.getElementById('delRowBtn');
@@ -1436,8 +1606,9 @@
             : !editContext.editable ? i18nT('この結果は基底表の行に対応付けられないので、行は消せません。')
             : selectedRowIdx === null ? i18nT('先に行を選んでください（行番号かセルをクリック）。')
             : i18nT('選択中の行を基底表から削除する');
-        add.disabled = !editContext.editable;
-        del.disabled = !editContext.editable || selectedRowIdx === null;
+        // 理由はもう組み立ててあるので、それをそのまま押されたときの答えにする
+        luminaSetUnavailable(add, editContext.editable ? null : add.title);
+        luminaSetUnavailable(del, (!editContext.editable || selectedRowIdx === null) ? del.title : null);
     }
 
     els.resArea.addEventListener('click', (e) => {

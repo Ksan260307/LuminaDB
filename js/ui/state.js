@@ -173,6 +173,19 @@
     // 何も無ければ元の 1 語に戻す
     function refreshDocumentTitle() {
         let tag = '';
+        // 画面（モーダル）が 16 枚になった。開いているのがどれなのかは
+        // 中を読めば判るが、**タブを見ただけでは判らない**。
+        // 開いているあいだは、その名前を先に出す
+        try {
+            if (typeof luminaTopModalTitle === 'function') {
+                const m = luminaTopModalTitle();
+                if (m) {
+                    const t = `${m} — LuminaDB`;
+                    if (document.title !== t) document.title = t;
+                    return;
+                }
+            }
+        } catch (e) { /* 画面が無ければ下の既定へ */ }
         try {
             const f = document.getElementById('openFileLabel');
             const fileName = f && !f.classList.contains('hidden') ? (f.textContent || '').trim() : '';

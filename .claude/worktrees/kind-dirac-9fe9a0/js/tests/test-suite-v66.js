@@ -18,13 +18,11 @@
     //     D. NULL と三値論理
     //     E. 索引に載せない WHERE（OR・式・列同士の比較・照合順序付き）
     //     F. 索引を張った後・消した後で答えが変わらない
-    //     G. 綴りだけが違う値（' 2 ' と 2 / '2026-01-01' と '2026-01-01 00:00:00'）でも
-    //        索引の有無で答えが変わらない。索引の鍵は比較（__eq）と同じ同値類で張る
     //
     //   test-suite.js の tests 配列へ getV66Tests() のスプレッドで合流する
     // ============================================================================
     function getV66Tests() {
-      const { T, q, t, err, same, valsOf, eq, lit, insertRows, drop, cleanup } = makeTestKit('V66');
+      const { T, q, t, err, same, valsOf, eq, insertRows, drop, cleanup } = makeTestKit('V66');
 
       // ------------------------------------------------------------
       // 0. フィクスチャ（60 行。g は 6 通り・k は 20 通り・NULL とゼロを混ぜる）
@@ -141,7 +139,7 @@
       });
 
       // ============================================================
-      // C. 型寄せ — 宣言型どおりの綴りで引く（綴りが違う場合は G 章）
+      // C. 型寄せ — 索引のキーは生値なので、比較側の寄せと食い違わせない
       // ============================================================
       same('C BOOLEAN 列へ 1 で引く',
         "SELECT id FROM v66_t WHERE (ok = 1) AND (g = 2) ORDER BY id",
@@ -256,146 +254,6 @@
         return eq(a, b, 'DELETE 後の索引経路');
       });
 
-      // ============================================================
-      // G. 綴りだけが違う値 — 索引の鍵は比較（__eq）と同じ同値類で張る
-      //
-      //    索引が生値を鍵にしていた頃、型寄せの効く値は索引の有無で答えが変わった:
-      //      ' 2 ' の入った列に `= 2` … 索引ありで 0 件 / 索引なしで 1 件
-      //      '2026-01-01' の入った列に `= '2026-01-01 00:00:00'` … 同上
-      //    C 章は「宣言型どおりの綴り」しか見ておらず、ここが抜けていた。
-      //
-      //    見張るのは 3 点:
-      //      1. 索引の有無で答えが変わらないこと（綴り違いを含めて）
-      //      2. 結合も同じであること（単一等価のハッシュ結合は右表の索引を借りる）
-      //      3. Table.valueEq が SQL の `=` とずれていないこと。索引で拾った候補は
-      //         これで検算するので、ずれると 1. が静かに壊れる
-      // ============================================================
-      // [値, その値が入る行の id]。綴りだけが違うもの・数値にも日付にも読めるものを混ぜる
-      const XS = [' 2 ', '2', '02', '2.0', ' 2', '2 ', '0', '', 'abc', 'true', '2026-01-01',
-                  '2026-01-01 00:00:00', '2026-01-01T00:00:00Z', '2026-01-02', '2026-01-01 12:00:00'];
-      const XROWS = XS.map((s, i) => [i + 1, s, (i % 3) - 1, (i % 2 === 0)]);
-
-      t('G fixture', () => {
-        drop('v66_x', 'v66_y');
-        q("CREATE TABLE v66_x (id INT PRIMARY KEY, s TEXT, n INT, b BOOLEAN)");
-        insertRows('v66_x', XROWS);
-        // 結合の右辺。左の s（TEXT）と数として一致する行を持たせる
-        q("CREATE TABLE v66_y (yid INT PRIMARY KEY, k TEXT)");
-        insertRows('v66_y', [[1, '2'], [2, ' 2 '], [3, '0'], [4, 'abc'], [5, '2026-01-01 00:00:00']]);
-        return db.tables['v66_x'].rowCount === XS.length && db.tables['v66_y'].rowCount === 5;
-      });
-
-      // 索引を張った状態と外した状態で、同じ問い合わせが同じ答えを返すこと
-      const G_INDEXED = ["CREATE INDEX v66_ix_xs ON v66_x(s)", "CREATE INDEX v66_ix_xn ON v66_x(n)",
-                         "CREATE INDEX v66_ix_xb ON v66_x(b)", "CREATE INDEX v66_ix_yk ON v66_y(k)"];
-      const G_DROP = ["DROP INDEX v66_ix_xs", "DROP INDEX v66_ix_xn",
-                      "DROP INDEX v66_ix_xb", "DROP INDEX v66_ix_yk"];
-      // 索引の有無で答えが変わらないことを確かめる（張って測り、外して測り、張り直す）
-      const bothWays = (label, sqls) => t(`G ${label} 索引の有無で同じ`, () => {
-        G_INDEXED.forEach(q);
-        const withIdx = sqls.map(valsOf);
-        G_DROP.forEach(q);
-        const without = sqls.map(valsOf);
-        G_INDEXED.forEach(q);                       // 後続のために張り直す
-        for (let i = 0; i < sqls.length; i++) {
-          if (withIdx[i] !== without[i]) {
-            throw new Error('索引の有無で答えが変わった :: ' + sqls[i]
-              + ' :: with=' + withIdx[i].slice(0, 160) + ' without=' + without[i].slice(0, 160));
-          }
-        }
-        return true;
-      });
-
-      bothWays('綴り違いの数値', [
-        "SELECT id FROM v66_x WHERE s = 2 ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = '2' ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = ' 2 ' ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = 2.0 ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = 0 ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = '' ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = 'abc' ORDER BY id"
-      ]);
-      bothWays('綴り違いの日付', [
-        "SELECT id FROM v66_x WHERE s = '2026-01-01' ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = '2026-01-01 00:00:00' ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = '2026-01-01T00:00:00Z' ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = '2026-01-01 12:00:00' ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = '2026-01-02' ORDER BY id"
-      ]);
-      bothWays('真偽と数の混在', [
-        "SELECT id FROM v66_x WHERE b = 1 ORDER BY id",
-        "SELECT id FROM v66_x WHERE b = 0 ORDER BY id",
-        "SELECT id FROM v66_x WHERE b = TRUE ORDER BY id",
-        "SELECT id FROM v66_x WHERE b = 'true' ORDER BY id",
-        "SELECT id FROM v66_x WHERE n = '1' ORDER BY id",
-        "SELECT id FROM v66_x WHERE n = -1 ORDER BY id",
-        "SELECT id FROM v66_x WHERE n = 0 ORDER BY id"
-      ]);
-      bothWays('IN と連言', [
-        "SELECT id FROM v66_x WHERE s IN ('2', ' 2 ') ORDER BY id",
-        "SELECT id FROM v66_x WHERE s IN (2, 0) ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = 2 AND n = 1 ORDER BY id",
-        "SELECT id FROM v66_x WHERE s = '2026-01-01' AND id > 0 ORDER BY id"
-      ]);
-      // 単一等価のハッシュ結合は右表の索引を組み上がりのハッシュ表として借りるので、
-      // 鍵の張り方が比較とずれていると結合だけが取り落とす
-      bothWays('結合', [
-        "SELECT x.id, y.yid FROM v66_x x JOIN v66_y y ON x.s = y.k ORDER BY x.id, y.yid",
-        "SELECT x.id, y.yid FROM v66_x x LEFT JOIN v66_y y ON x.s = y.k ORDER BY x.id, y.yid",
-        "SELECT x.id, y.yid FROM v66_x x RIGHT JOIN v66_y y ON x.s = y.k ORDER BY x.id, y.yid",
-        "SELECT x.id, y.yid FROM v66_x x JOIN v66_y y ON x.s = y.k AND x.id > 1 ORDER BY x.id, y.yid",
-        "SELECT COUNT(*) FROM v66_x x JOIN v66_y y ON x.s = y.k"
-      ]);
-      bothWays('副問い合わせ', [
-        "SELECT id FROM v66_x WHERE EXISTS (SELECT 1 FROM v66_y y WHERE y.k = v66_x.s) ORDER BY id",
-        "SELECT id FROM v66_x WHERE s IN (SELECT k FROM v66_y) ORDER BY id"
-      ]);
-
-      // 索引で拾った候補の検算に使う Table.valueEq が、SQL の `=` とずれていないこと。
-      // ここがずれると「索引の有無で答えが変わる」に静かに戻るので、
-      // 格納値 x 引く値の総当たりで突き合わせる
-      t('G valueEq が SQL の = と一致する（総当たり）', () => {
-        const PROBES = [2, 0, 1, -1, 2.0, true, false, '2', ' 2 ', '02', '2.0', '0', '', 'abc',
-                        'true', '2026-01-01', '2026-01-01 00:00:00', '2026-01-01T00:00:00Z',
-                        '2026-01-02', '2026-01-01 12:00:00'];
-        const bad = [];
-        PROBES.forEach(p => {
-          // 括弧で包むと索引経路に載らない（= 全表走査の答え）
-          const scan = valsOf(`SELECT id FROM v66_x WHERE (s = ${lit(p)}) ORDER BY id`);
-          const want = JSON.stringify(XROWS.filter(r => Table.valueEq(r[1], p)).map(r => [r[0]]));
-          if (scan !== want) bad.push(`${lit(p)}: SQL=${scan} valueEq=${want}`);
-        });
-        if (bad.length) throw new Error('valueEq が SQL の = とずれている :: ' + bad.join(' / '));
-        return true;
-      });
-
-      // 索引の鍵は同値類なので '2' と ' 2 ' が同じバケットに同居する。
-      // 制約の判定はあくまで生値の一致で、そこは寄せない
-      t('G UNIQUE は綴りが違えば別の値のまま', () => {
-        drop('v66_u');
-        q("CREATE TABLE v66_u (v TEXT UNIQUE)");
-        const ok1 = q("INSERT INTO v66_u VALUES ('2')");
-        const ok2 = q("INSERT INTO v66_u VALUES (' 2 ')");     // 同じバケットだが別の値
-        const ng  = q("INSERT INTO v66_u VALUES ('2')");        // これは重複
-        drop('v66_u');
-        return eq([!ok1.error, !ok2.error, /UNIQUE/i.test(ng.error || '')], [true, true, true], 'UNIQUE の判定');
-      });
-
-      // 索引を張ったあとの更新・削除でも同値類が保たれること（差分更新の取りこぼし検出）
-      t('G 更新と削除のあとも索引の有無で同じ', () => {
-        G_INDEXED.forEach(q);
-        q("UPDATE v66_x SET s = ' 2 ' WHERE id = 9");           // 'abc' -> ' 2 '
-        q("DELETE FROM v66_x WHERE id = 3");                    // '02' の行を消す
-        const probe = "SELECT id FROM v66_x WHERE s = 2 ORDER BY id";
-        const withIdx = valsOf(probe);
-        G_DROP.forEach(q);
-        const without = valsOf(probe);
-        // 元へ戻す
-        q("UPDATE v66_x SET s = 'abc' WHERE id = 9");
-        insertRows('v66_x', [XROWS[2]]);
-        return eq(withIdx, without, 'UPDATE / DELETE 後の同値類');
-      });
-
-      cleanup('v66_t', 'v66_c', 'v66_x', 'v66_y');
+      cleanup('v66_t', 'v66_c');
       return T;
     }

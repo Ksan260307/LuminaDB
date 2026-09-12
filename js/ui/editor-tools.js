@@ -375,3 +375,86 @@
     window.luminaMatchBracketAt = matchBracketAt;
     window.luminaDescribeSuggestion = describeSuggestion;
     window.luminaFnSignature = (n) => FN_SIGNATURES[String(n).toUpperCase()] || null;
+
+    // ============================================================================
+    // [SQL status] - 書いている途中の文が読める形かどうか
+    //
+    // 打ち間違いは**必ず 1 回失敗してから**判っていた。実行して、赤い枠を読んで、
+    // 戻って直す。読めるかどうかだけなら、走らせずに判る。
+    //
+    // SELECT 系は EXPLAIN に掛ける（計画を立てるだけで、行は読まない）。
+    // 書き込む文は下見に落とせないものがあるので、ここでは数だけ数える
+    // ——「読める」と言い切れないものを緑にしない
+    // ============================================================================
+    (function initSqlStatus() {
+        const el = document.getElementById('sqlStatus');
+        const ta = document.getElementById('queryInput');
+        if (!el || !ta) return;
+        const MAX_LEN = 4000;      // これ以上は掛けない（打鍵ごとの負担にしない）
+        let timer = null;
+
+        function statements(sql) {
+            // 素朴に数える。引用符の中の ; は数えない
+            let n = 0, q = null;
+            for (let i = 0; i < sql.length; i++) {
+                const c = sql[i];
+                if (q) { if (c === q) q = null; continue; }
+                if (c === "'" || c === '"') { q = c; continue; }
+                if (c === ';') n++;
+            }
+            const tail = sql.replace(/;\s*$/, '').trim();
+            return Math.max(1, n + (sql.trim().endsWith(';') ? 0 : (tail ? 1 : 0)));
+        }
+
+        function set(cls, text, title) {
+            el.className = 'text-xs truncate max-w-[20rem] ' + cls;
+            el.textContent = text;
+            el.title = title || text;
+        }
+
+        function check() {
+            const whole = ta.value.trim();
+            if (!whole) { set('text-gray-500', '', ''); return; }
+            const n = statements(whole);
+            const count = n > 1 ? i18nT('{0} 文', n) : '';
+            const stmt = (typeof statementAtCursor === 'function'
+                ? (statementAtCursor(ta.value, ta.selectionStart) || whole) : whole).trim().replace(/;$/, '').trim();
+            if (!stmt || stmt.length > MAX_LEN || !/^(select|with|table|values)\b/i.test(stmt)) {
+                // 判定できないものは、黙って数だけ言う（間違った太鼓判を押さない）
+                set('text-gray-500', count, count ? i18nT('セミコロンで区切られた文の数です。') : '');
+                return;
+            }
+            let err = null;
+            try {
+                const res = db.executeQuery('EXPLAIN ' + stmt);
+                err = res && res.error ? String(res.error) : null;
+            } catch (e) { err = String(e && e.message ? e.message : e); }
+            // 「読める / 読めません」では何が読めないのか（人か機械か）が
+            // 読み取れなかった。見ているのは文法だけなので、そう言う
+            if (err) {
+                set('text-amber-700', (count ? count + ' · ' : '') + i18nT('⚠ 文法エラーがあります'), err);
+            } else {
+                set('text-green-700', (count ? count + ' · ' : '') + i18nT('✓ 文法は通ります'),
+                    i18nT('文法としては通ります（結果が正しいかどうかは別です）。'));
+            }
+        }
+        // 「実行せずに確認する」は SELECT なら実行計画、UPDATE / DELETE なら対象の行を出す。
+        // 名前は 1 つなのに出すものが 2 つあるので、いまの文に合わせて説明を変える
+        function describeExplain() {
+            const btn = document.getElementById('explainBtn');
+            if (!btn) return;
+            const stmt = (typeof statementAtCursor === 'function'
+                ? (statementAtCursor(ta.value, ta.selectionStart) || ta.value) : ta.value).trim();
+            const write = /^\s*(update|delete|insert|merge)\b/i.test(stmt);
+            btn.title = write
+                ? i18nT('実行せずに確認する (Ctrl+Shift+E) — この文が書き換える行を、書き換えずに一覧します')
+                : i18nT('実行せずに確認する (Ctrl+Shift+E) — この文の読み方（実行計画）を出します');
+        }
+        function schedule() { clearTimeout(timer); timer = setTimeout(() => { check(); describeExplain(); }, 500); }
+        ta.addEventListener('input', schedule);
+        ta.addEventListener('click', schedule);
+        ta.addEventListener('keyup', (e) => { if (e.key.startsWith('Arrow')) schedule(); });
+        window.luminaCheckSqlStatus = check;
+        window.luminaSqlStatusText = () => el.textContent;
+    })();
+

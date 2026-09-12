@@ -71,14 +71,21 @@
         return eq(btns, ['ja', 'en'], '切り替えボタン');
       });
       t('V64Ini 切り替え自体は訳さない', () => {
-        // JP / EN はどちらの言語でも同じに見えないと、英語表示から日本語へ戻せない
+        // 守るべきことは「**英語表示からでも日本語へ戻せる**」こと。
+        // 表示言語に応じてラベルが入れ替わると、読めない言語になった人が
+        // 戻る道を見失う。
+        //
+        // 以前は JP / EN の 2 文字だった（見出しの右に置ける幅がそれだけだった）。
+        // 設定の中へ移して幅ができたので、**それぞれを自分の言語で**書く
+        // ——日本語が読める人は「日本語」を、英語の人は「English」を見つけられる。
+        // どちらの綴りも、表示言語によっては変わらないこと
         const label = (lang) => {
           luminaSetLang(lang);
           return [...$('langToggle').querySelectorAll('button[data-lang]')].map(b => b.textContent.trim());
         };
         const inJa = label('ja'), inEn = label('en');
-        eq(inJa, ['JP', 'EN'], '日本語表示でのラベル');
-        return eq(inEn, ['JP', 'EN'], '英語表示でのラベル');
+        eq(inJa, ['日本語', 'English'], '日本語表示でのラベル');
+        return eq(inEn, ['日本語', 'English'], '英語表示でのラベル');
       });
       t('V64Ini 切り替えの説明は両言語を併記する', () => {
         const titles = [...$('langToggle').querySelectorAll('button[data-lang]')].map(b => b.getAttribute('title') || '');
@@ -151,12 +158,35 @@
         luminaSetLang('en');
         if (typeof renderHelpCommands === 'function') renderHelpCommands();
         const enValues = new Set(Object.values(luminaI18nDict).map(norm));
+        // {table} / {0} は実行時に差し替わるので、辞書の値との完全一致では当たらない。
+        //
+        // ここは以前 `![...INTENDED_JP].some(v => v.indexOf('{table}') !== -1)` と
+        // 書いてあった。**照合対象の s をまったく見ていない**述語で、辞書のどこかに
+        // {table} を含む値が 1 つでもあれば常に false になり、結果は必ず空配列だった
+        // （＝どんな訳し漏れでも通るテスト）。実際これで
+        // 「-- 保存・書き出しの対象外（セッション限り）」の訳し漏れが素通りしていた。
+        //
+        // 差し替え箇所で切った断片が、その順に s へ現れるかどうかで照合する
+        // （正規表現を組み立てないので、値に含まれる記号を気にしなくてよい）
+        const fitsTemplate = (s, tpl) => {
+            const parts = tpl.split(/\{[a-z0-9]+\}/i);
+            if (parts.length < 2) return false;
+            if (parts[0] && !s.startsWith(parts[0])) return false;
+            let at = parts[0].length;
+            for (let k = 1; k < parts.length; k++) {
+                if (!parts[k]) continue;
+                const idx = s.indexOf(parts[k], at);
+                if (idx === -1) return false;
+                at = idx + parts[k].length;
+            }
+            return true;
+        };
+        const templates = [...INTENDED_JP, ...enValues].filter(v => /\{[a-z0-9]+\}/i.test(v));
         const left = [...document.querySelectorAll('#helpContent span')]
           .map(s => norm(s.textContent))
-          // {table} は表名へ差し替わって出るので、辞書の値と完全一致しないものだけを見る
           .filter(s => JP.test(s) && !enValues.has(s) && !INTENDED_JP.has(s)
-                       && ![...INTENDED_JP].some(v => v.indexOf('{table}') !== -1));
-        if (left.length) throw new Error(left.slice(0, 2).join(' / '));
+                       && !templates.some(v => fitsTemplate(s, v)));
+        if (left.length) throw new Error(left.slice(0, 3).join(' / '));
         return true;
       });
 

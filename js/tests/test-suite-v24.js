@@ -573,24 +573,28 @@
         const off = document.getElementById('copyMdBtn').disabled && document.getElementById('copyInsertBtn').disabled;
         return on && off;
       });
-      fn('V24Ex shortcut modal opens and closes', () => {
+      // v1.53: ショートカット一覧は「設定」の「キー操作」の札へ移した
+      // （別モーダルのままだと、設定の中から開いたとき設定の裏に出ていた）
+      const keysPaneOpen = () => !document.getElementById('settingsModal').classList.contains('hidden')
+          && !document.getElementById('settingsPaneKeys').classList.contains('hidden');
+      fn('V24Ex shortcut list opens and closes', () => {
         document.getElementById('openShortcutsBtn').click();
-        const opened = !document.getElementById('shortcutModal').classList.contains('hidden');
+        const opened = keysPaneOpen();
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        const closed = document.getElementById('shortcutModal').classList.contains('hidden');
+        const closed = document.getElementById('settingsModal').classList.contains('hidden');
         return opened && closed;
       });
-      fn('V24Ex question mark opens the shortcut modal', () => {
+      fn('V24Ex question mark opens the shortcut list', () => {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true }));
-        const opened = !document.getElementById('shortcutModal').classList.contains('hidden');
-        document.querySelector('#shortcutModal .closeModalBtn').click();
+        const opened = keysPaneOpen();
+        document.querySelector('#settingsModal .closeModalBtn').click();
         return opened;
       });
       fn('V24Ex question mark ignored while typing', () => {
         els.query.focus();
         const ev = new KeyboardEvent('keydown', { key: '?', bubbles: true });
         els.query.dispatchEvent(ev);
-        const stillClosed = document.getElementById('shortcutModal').classList.contains('hidden');
+        const stillClosed = document.getElementById('settingsModal').classList.contains('hidden');
         return stillClosed;
       });
 

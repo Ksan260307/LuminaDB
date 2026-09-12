@@ -71,14 +71,21 @@
         return eq(btns, ['ja', 'en'], '切り替えボタン');
       });
       t('V64Ini 切り替え自体は訳さない', () => {
-        // JP / EN はどちらの言語でも同じに見えないと、英語表示から日本語へ戻せない
+        // 守るべきことは「**英語表示からでも日本語へ戻せる**」こと。
+        // 表示言語に応じてラベルが入れ替わると、読めない言語になった人が
+        // 戻る道を見失う。
+        //
+        // 以前は JP / EN の 2 文字だった（見出しの右に置ける幅がそれだけだった）。
+        // 設定の中へ移して幅ができたので、**それぞれを自分の言語で**書く
+        // ——日本語が読める人は「日本語」を、英語の人は「English」を見つけられる。
+        // どちらの綴りも、表示言語によっては変わらないこと
         const label = (lang) => {
           luminaSetLang(lang);
           return [...$('langToggle').querySelectorAll('button[data-lang]')].map(b => b.textContent.trim());
         };
         const inJa = label('ja'), inEn = label('en');
-        eq(inJa, ['JP', 'EN'], '日本語表示でのラベル');
-        return eq(inEn, ['JP', 'EN'], '英語表示でのラベル');
+        eq(inJa, ['日本語', 'English'], '日本語表示でのラベル');
+        return eq(inEn, ['日本語', 'English'], '英語表示でのラベル');
       });
       t('V64Ini 切り替えの説明は両言語を併記する', () => {
         const titles = [...$('langToggle').querySelectorAll('button[data-lang]')].map(b => b.getAttribute('title') || '');
@@ -121,13 +128,13 @@
         return true;
       });
       t('V64Cov 英語表示で日本語が残らない（モーダルを開いた状態）', () => {
-        ['dataModal', 'helpModal', 'shortcutModal', 'historyModal', 'clearConfirmModal'].forEach(id => {
+        ['dataModal', 'helpModal', 'settingsModal', 'historyModal', 'clearConfirmModal'].forEach(id => {
           const el = $(id); if (el) el.classList.remove('hidden');
         });
         if (typeof showDataTab === 'function') showDataTab('dataPaneBrowser');
         luminaSetLang('en');
         const left = leftoverJa();
-        ['dataModal', 'helpModal', 'shortcutModal', 'historyModal', 'clearConfirmModal'].forEach(id => {
+        ['dataModal', 'helpModal', 'settingsModal', 'historyModal', 'clearConfirmModal'].forEach(id => {
           const el = $(id); if (el) el.classList.add('hidden');
         });
         if (left.length) throw new Error(`${left.length} 件残っている: ` + left.slice(0, 3).join(' / '));

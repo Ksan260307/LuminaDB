@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v4] - v1.3 機能追加・修正の回帰テスト
+    // [Test Suite v4] - トリガー・ユーザー変数・FROM 句の形・INSERT の派生形
     //   1. V4Trg: トリガー (BEFORE/AFTER × INSERT/UPDATE/DELETE、OLD./NEW.、
     //             再帰ガード、同一テーブル変更ガード、永続化、ロールバック)
     //   2. V4Var: ユーザー変数 (SET @x / 参照 / SHOW VARIABLES)

@@ -9,6 +9,11 @@
             // 通常の {} だと '__proto__' や 'constructor' というキーがプロトタイプ汚染や
             // Object.prototype 由来の誤ヒットを引き起こすため
             this.cols = Object.create(null);
+            // 列名は小文字へ畳んで持つ（照合を単純にするため）が、**書かれた綴り**は
+            // 別に覚えておく。CSV の見出し `OrderID` を取り込んで書き出すと
+            // `orderid` になって返ってくる、という往復の目減りを防ぐためのもの。
+            // 小文字名 -> 元の綴り。参照は必ず label(col) を通す
+            this.colLabels = Object.create(null);
             this.colTypes = Object.create(null); // データ型の保持用
             this.strPools = Object.create(null);
             this.strMaps = Object.create(null);
@@ -47,12 +52,22 @@
             // 宣言が単なる飾りになっていた（CAST は正しく丸める / 切り詰めるのに、
             // 格納時は素通し）。IDB 保存・cloneFull・列の改名 / 削除に追随させる
             this.colTypeSpec = Object.create(null);
+            // 全文検索の索引: name -> { cols: [...] }。実体（語 -> 行）は ftPostings が
+            // 遅延で作るので、ここに持つのは「どの列を検索対象にするか」だけ
+            this.ftIndexes = Object.create(null);
+            // 列ごとの変更世代。自動保存の粒度をこれで決める。
+            // 表全体の version だけだと、1 列を直しただけで全列を書き直していた
+            // （20 万行 4 列で 86ms / 12.3MB）
+            this.colVersion = Object.create(null);
         }
 
         addColumn(col, type = 'ANY') {
+            const written = String(col);
             col = col.toLowerCase();
             if (this.cols[col]) return;
+            if (written !== col) this.colLabels[col] = written;
             this.version++;
+            this.colVersion[col] = (this.colVersion[col] || 0) + 1;
             this.colTypes[col] = type;
             // 32-bit packing for Memory efficiency and Cache Locality
             // Type(8bit) + String Index(24bit) packed into a single Uint32Array
@@ -127,12 +142,18 @@
 
         renameColumn(oldCol, newCol) {
             this.version++;
+            const written = String(newCol);
             oldCol = oldCol.toLowerCase();
             newCol = newCol.toLowerCase();
             if (!this.cols[oldCol] || this.cols[newCol] || oldCol === newCol) return;
 
             this.cols = Table._renameKeyInPlace(this.cols, oldCol, newCol);
             this.colTypes = Table._renameKeyInPlace(this.colTypes, oldCol, newCol);
+            // 改名したら元の綴りも新しいほうへ移す（呼び出し側が書いた綴りは
+            // engine 側で setColumnLabel を通して入れ直す）
+            delete this.colLabels[oldCol];
+            if (written !== newCol) this.colLabels[newCol] = written;
+            else delete this.colLabels[newCol];
             if (this.colTypeSpec && oldCol in this.colTypeSpec) {
                 this.colTypeSpec = Table._renameKeyInPlace(this.colTypeSpec, oldCol, newCol);
             }
@@ -188,6 +209,7 @@
             col = col.toLowerCase();
             if (!this.cols[col]) return;
             delete this.cols[col];
+            delete this.colLabels[col];
             delete this.colTypes[col];
             if (this.colTypeSpec) delete this.colTypeSpec[col];
             delete this.strPools[col];
@@ -278,17 +300,40 @@
             const c = this.cols[col];
             if (!c) return;
             this.version++;   // 差分保存用の変更世代（整数 1 加算のみ）
+            this.colVersion[col] = (this.colVersion[col] || 0) + 1;
             const expectedType = Table._canonType(this.colTypes[col]);
 
             // Type Checking & Casting
             if (val === null || val === undefined || (val === '' && expectedType !== 'TEXT' && expectedType !== 'ANY')) {
                 val = null;
             } else if (expectedType === 'INTEGER') {
+                // 文字列は数値へ寄せる前に桁を見る。Number へ通してからでは
+                // 既に丸まっているので「元の綴りと違う値が入った」ことが判らない
+                if (typeof val === 'string' && /^-?\d+$/.test(val.trim())) {
+                    const t = val.trim();
+                    const n = parseInt(t, 10);
+                    if (!Number.isSafeInteger(n)) {
+                        throw new Error(`Integer out of exact range for column '${col}': |value| must be`
+                            + ` <= ${Number.MAX_SAFE_INTEGER}, but '${t}' would be silently rounded to ${n}`
+                            + ` (numbers are held as 64-bit floats).`
+                            + ` Store such identifiers as TEXT to keep every digit.`);
+                    }
+                    val = n;
+                }
                 if (typeof val === 'number') {
                     if (!Number.isInteger(val)) throw new Error(`Type mismatch: Cannot cast '${val}' to INTEGER for column '${col}'`);
-                } else if (typeof val === 'string' && /^-?\d+$/.test(val.trim())) {
-                    val = parseInt(val, 10);
-                } else {
+                    // 2^53 を超える整数は float64 で表しきれない。従来は黙って丸めた値を
+                    // 格納していたので、9007199254740993 が ...992 になり、
+                    // 9223372036854775807（BIGINT の上限）は 9223372036854776000 になっていた。
+                    // 外部システムの ID（Snowflake ID・Java の long・伝票番号）を入れた
+                    // 瞬間にデータが壊れる類なので、黙って壊さずに断る
+                    if (!Number.isSafeInteger(val)) {
+                        throw new Error(`Integer out of exact range for column '${col}': |value| must be`
+                            + ` <= ${Number.MAX_SAFE_INTEGER}, but this one reached the engine as ${val}`
+                            + ` (already rounded, since numbers are held as 64-bit floats).`
+                            + ` Store such identifiers as TEXT to keep every digit.`);
+                    }
+                } else if (typeof val !== 'number') {
                     throw new Error(`Type mismatch: Cannot cast '${val}' to INTEGER for column '${col}'`);
                 }
             } else if (expectedType === 'FLOAT') {
@@ -318,17 +363,39 @@
                     if (isNaN(val.getTime())) throw new Error(`Type mismatch: Invalid DATE for column '${col}'`);
                 } else if (typeof val === 'string') {
                     const s = val.trim();
-                    // Basic ISO or SQL date format check
-                    if (!/^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(s)) {
-                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'. Format must be YYYY-MM-DD`);
+                    // 受け付ける書き方は式の側（engine-expression の __date_parse）と揃える。
+                    //
+                    // ここだけが 0 埋めの `YYYY-MM-DD` しか通さなかったため、
+                    // `SELECT DATE('2026/1/6')` は読めるのに
+                    // `INSERT INTO t (d) VALUES ('2026/1/6')` は落ちる、という
+                    // 片側だけの制限になっていた。Excel が書き出す `YYYY/M/D` が
+                    // まさにその形なので、CSV の日付列を DATE にできなかった
+                    // 時刻の後ろの Z / ±HH:MM も従来どおり受ける
+                    const ymd = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(s);
+                    if (!ymd) {
+                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'. Use YYYY-MM-DD or YYYY/M/D (an optional time may follow)`);
                     }
-                    let dStr = s.replace(' ', 'T');
-                    if (dStr.indexOf('T') !== -1 && !dStr.endsWith('Z') && !/[+-]\d{2}:\d{2}$/.test(dStr)) dStr += 'Z';
-                    let d = new Date(dStr);
-                    if (isNaN(d.getTime())) {
-                        d = new Date(val); // fallback
-                        if (isNaN(d.getTime())) throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
+                    // 月だけは範囲を見る（13 月は入力の誤り）。日は従来どおり繰り上げる
+                    // — `2023-02-29` が 3/1 になるのは以前からの挙動で、そこは変えない
+                    const mm = +ymd[2];
+                    if (mm < 1 || mm > 12) {
+                        throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
                     }
+                    // 数字から直に組む。文字列を JS の解釈に渡すと、区切りの違いで
+                    // UTC とローカルが入れ替わって 1 日ずれる
+                    const d = new Date(0);
+                    d.setUTCFullYear(+ymd[1], mm - 1, +ymd[3]);   // 0-99 年が 1900 年代へ寄るのを避ける
+                    d.setUTCHours(+(ymd[4] || 0), +(ymd[5] || 0), +(ymd[6] || 0), +(ymd[7] || 0));
+                    // 末尾の時差表記があれば UTC へ寄せる
+                    const tz = ymd[8];
+                    if (tz && tz !== 'Z') {
+                        const tm = /^([+-])(\d{2}):?(\d{2})$/.exec(tz);
+                        if (tm) {
+                            const off = (Number(tm[2]) * 60 + Number(tm[3])) * (tm[1] === '-' ? -1 : 1);
+                            d.setTime(d.getTime() - off * 60000);
+                        }
+                    }
+                    if (isNaN(d.getTime())) throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
                     val = d;
                 } else {
                     throw new Error(`Type mismatch: Cannot cast '${val}' to DATE for column '${col}'`);
@@ -337,7 +404,12 @@
                 // そのまま保持され、同じ日が時刻ごとに別の値として扱われていた
                 // （GROUP BY / DISTINCT / 等値比較が日単位にならない）
                 if (/^DATE$/i.test(expectedType) && val instanceof Date && !isNaN(val.getTime())) {
-                    val = new Date(Date.UTC(val.getUTCFullYear(), val.getUTCMonth(), val.getUTCDate()));
+                    // Date.UTC は 0〜99 年を 1900 年代へ寄せるので、
+                    // `0001-01-01` が 1901 年になっていた。setUTCFullYear は寄せない
+                    const only = new Date(0);
+                    only.setUTCFullYear(val.getUTCFullYear(), val.getUTCMonth(), val.getUTCDate());
+                    only.setUTCHours(0, 0, 0, 0);
+                    val = only;
                 }
             } else if (expectedType === 'TEXT') {
                 val = typeof val === 'object' ? JSON.stringify(val) : String(val);
@@ -383,6 +455,15 @@
                     // データが静かに壊れるため、上限到達時は明示的にエラーにする
                     if (sIdx > 0xFFFFFF) throw new Error(`String pool overflow: column '${col}' exceeds 16,777,215 distinct strings. Run VACUUM to reclaim unused entries.`);
                     this.strPools[col].push(s);
+                    // UPDATE で書き換えられた古い文字列は誰も参照しなくなるが、プールからは
+                    // 消えない。同じ列を繰り返し更新するだけでプールが伸び続け（5,000 行の
+                    // 列を 6 回更新すると 35,000 件）、最後は上の 1,677 万件の上限に当たって
+                    // 挿入が失敗していた。VACUUM は 1.4ms で完全に戻せるのに、自動では
+                    // 走っていなかった。生きている値に対して膨らみすぎたら印を付け、
+                    // 文の成功後にエンジンが回収する（ここで詰めるとロールバックが壊れる）
+                    if (this.strPools[col].length > 1024 && this.strPools[col].length > this.rowCount * 4) {
+                        this._poolBloat = true;
+                    }
                     this.strMaps[col][s] = sIdx;
                 }
                 c.meta[idx] = (2 << 24) | (sIdx & 0xFFFFFF); // type 2 = String + 24bit index
@@ -392,10 +473,20 @@
             if (this.indices[col]) {
                 let newVal = this.getValue(col, idx);
                 if (oldVal !== newVal) {
-                    // 1 行は「その値の照合候補キー」全部に載る（Table.indexKeysOf を参照）。
-                    // 差し引きも同じ鍵の集合で行わないと、片方の綴りだけが索引に残る
-                    this._unindexRow(col, oldVal, idx);
-                    this._indexRow(col, newVal, idx);
+                    if (oldVal !== null && oldVal !== undefined) {
+                        let arr = this.indices[col].get(oldVal);
+                        if(arr) {
+                            let i = arr.indexOf(idx);
+                            if(i > -1) arr.splice(i, 1);
+                            // 空配列を残すと「値が存在する」と誤判定される（FK/LEFT JOIN等）ため削除
+                            if(arr.length === 0) this.indices[col].delete(oldVal);
+                        }
+                    }
+                    if (newVal !== null && newVal !== undefined) {
+                        let arr = this.indices[col].get(newVal);
+                        if(!arr) { arr = []; this.indices[col].set(newVal, arr); }
+                        arr.push(idx);
+                    }
                 }
             }
         }
@@ -423,6 +514,18 @@
             return Object.keys(this.cols);
         }
 
+        // 画面・結果の見出し・書き出しに使う「書かれたとおりの綴り」。
+        // 内部の照合はすべて小文字名で行うので、値の取り出しには使わないこと
+        label(col) {
+            const lc = String(col).toLowerCase();
+            return this.colLabels[lc] || lc;
+        }
+
+        // 元の綴りの一覧（getColumnNames と同じ並び）
+        getColumnLabels() {
+            return Object.keys(this.cols).map(c => this.label(c));
+        }
+
         reorderColumns(newOrder) {
             const newCols = Object.create(null);
             const newColTypes = Object.create(null);
@@ -448,66 +551,18 @@
             this.indices = newIndices;
         }
 
-        // 索引への 1 行ぶんの登録 / 抹消。値ひとつが複数の鍵に載るので、
-        // 追加も削除も Table.indexKeysOf が出す鍵の集合ぜんぶを回す
-        _indexRow(col, val, idx) {
-            const keys = Table.indexKeysOf(val);
-            if (!keys) return;                       // NULL は索引に載せない
-            const map = this.indices[col];
-            for (let ki = 0; ki < keys.length; ki++) {
-                const k = keys[ki];
-                let arr = map.get(k);
-                if (!arr) {
-                    arr = []; map.set(k, arr);
-                    // 相異なりキー数は Map の大きさでは測れない（日付は UTC と現地の
-                    // 2 つの鍵に載るので数え上がる）。値ごとに必ず 1 つある先頭の鍵だけ数える
-                    if (ki === 0) map.distinct = (map.distinct || 0) + 1;
-                }
-                // バケットは行番号の昇順に保つ。結合はこの配列をそのまま候補列として
-                // 回すので、UPDATE で張り直した行が末尾に付くと結合の行順が
-                // 入れ子ループと食い違う（索引の有無で並びが変わる）。
-                // 追記が圧倒的に多いので、末尾より大きければそのまま push する
-                if (arr.length === 0 || arr[arr.length - 1] < idx) { arr.push(idx); continue; }
-                let lo = 0, hi = arr.length;
-                while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid] < idx) lo = mid + 1; else hi = mid; }
-                arr.splice(lo, 0, idx);
-            }
-        }
-
-        _unindexRow(col, val, idx) {
-            const keys = Table.indexKeysOf(val);
-            if (!keys) return;
-            const map = this.indices[col];
-            for (let ki = 0; ki < keys.length; ki++) {
-                const k = keys[ki];
-                const arr = map.get(k);
-                if (!arr) continue;
-                const i = arr.indexOf(idx);
-                if (i > -1) arr.splice(i, 1);
-                // 空配列を残すと「値が存在する」と誤判定される（FK/LEFT JOIN等）ため削除
-                if (arr.length === 0) {
-                    map.delete(k);
-                    if (ki === 0) map.distinct = (map.distinct || 1) - 1;
-                }
-            }
-        }
-
         createIndex(col) {
             col = col.toLowerCase();
             if (!this.cols[col]) throw new Error(`Column '${col}' not found.`);
-            const map = new Map();
-            map.distinct = 0;
-            this.indices[col] = map;
+            this.indices[col] = new Map();
             for(let i=0; i<this.rowCount; i++) {
-                this._indexRow(col, this.getValue(col, i), i);
+                let val = this.getValue(col, i);
+                if(val !== null && val !== undefined) {
+                    let arr = this.indices[col].get(val);
+                    if(!arr) { arr = []; this.indices[col].set(val, arr); }
+                    arr.push(i);
+                }
             }
-        }
-
-        // 索引の相異なりキー数（選択率の代わり / SHOW INDEX の CARDINALITY）。
-        // Map.size は値ひとつが複数の鍵に載るぶん数え上がるので、そちらは使わない
-        indexCardinality(col) {
-            const map = this.indices[String(col).toLowerCase()];
-            return map ? (map.distinct || 0) : 0;
         }
 
         rebuildIndices() {
@@ -516,31 +571,68 @@
             cols.forEach(c => this.createIndex(c));
         }
 
-        // UNIQUE / PRIMARY KEY チェック用: 指定値を持つ行インデックスを返す。
+        // 行を削除した後の索引を、値を読み直さずに詰め直す。
         //
-        // 索引の鍵は比較（__eq）と同じ同値類で張ってあり、'2' と 2 と ' 2 ' が
-        // 同じバケットに同居する。制約の判定はあくまで**生値の一致**なので、
-        // 索引は候補を絞る網としてだけ使い、拾った候補を生値で選び直す
-        // （絞らないと '2' の入った列に 2 を入れられなくなる）。
-        // 比較は Map と同じ SameValueZero にして、走査経路との差を作らない
+        // 削除のたびに rebuildIndices() を呼んでいたが、あれは全行について
+        // getValue() を掛け直す（文字列列では文字列プールの引き直しが行数ぶん走る）。
+        // 20 万行の表から 1 行消すのに 23ms かかっていた原因はここだった。
+        // 消えた行番号より後ろは一律に前へ詰まるだけなので、
+        // 索引に入っている行番号を **付け替える**だけで足りる。
+        // delSorted は昇順・重複なしの削除行番号
+        remapIndicesAfterDelete(delSorted) {
+            const cols = Object.keys(this.indices);
+            if (cols.length === 0 || delSorted.length === 0) return;
+            // 索引の要素数は行数と同じ桁になるので、1 要素あたりの手数を削る。
+            // 1 行だけ消す（画面の「行を削除」）が圧倒的に多いので、その場合は
+            // 二分探索も Set も使わず、しきい値との比較 1 回で済ませる
+            const dl = delSorted.length;
+            const d0 = delSorted[0];
+            const dLast = delSorted[dl - 1];
+            const delSet = dl > 1 ? new Set(delSorted) : null;
+            const shiftOf = dl === 1
+                ? (r) => (r < d0 ? r : (r === d0 ? -1 : r - 1))
+                : (r) => {
+                      if (r < d0) return r;
+                      if (delSet.has(r)) return -1;
+                      let lo = 0, hi = dl;
+                      while (lo < hi) { const mid = (lo + hi) >> 1; if (delSorted[mid] < r) lo = mid + 1; else hi = mid; }
+                      return r - lo;
+                  };
+            let empties = null;
+            for (const c of cols) {
+                const map = this.indices[c];
+                for (const [val, arr] of map) {
+                    // 全部が削除位置より前なら、この値は動かない（多くはここで終わる）
+                    if (arr.length === 1) {
+                        const r = arr[0];
+                        if (r < d0) continue;
+                        const n = shiftOf(r);
+                        if (n === -1) { (empties || (empties = [])).push([map, val]); }
+                        else arr[0] = n;
+                        continue;
+                    }
+                    let w = 0;
+                    for (let i = 0; i < arr.length; i++) {
+                        const r = arr[i];
+                        if (r < d0) { arr[w++] = r; continue; }
+                        if (r > dLast) { arr[w++] = r - dl; continue; }
+                        const n = shiftOf(r);
+                        if (n !== -1) arr[w++] = n;
+                    }
+                    if (w === 0) (empties || (empties = [])).push([map, val]);
+                    else if (w !== arr.length) arr.length = w;
+                }
+            }
+            // 空になった値は最後にまとめて外す（走査中の delete を避ける）
+            if (empties) for (const [map, val] of empties) map.delete(val);
+        }
+
+        // UNIQUE / PRIMARY KEY チェック用: 指定値を持つ行インデックスを返す
         findValueRows(col, val) {
             col = col.toLowerCase();
             if (!this.cols[col]) return [];
             if (this.indices[col]) {
-                const keys = Table.indexKeysOf(val);
-                if (!keys) return [];
-                const map = this.indices[col];
-                const seen = new Set();
-                for (const k of keys) {
-                    const arr = map.get(k);
-                    if (arr) for (const i of arr) seen.add(i);
-                }
-                const hits = [];
-                for (const i of seen) {
-                    const v = this.getValue(col, i);
-                    if (v === val || (v !== v && val !== val)) hits.push(i);
-                }
-                return hits.sort((a, b) => a - b);
+                return this.indices[col].get(val) || [];
             }
             const rows = [];
             for (let i = 0; i < this.rowCount; i++) {
@@ -606,6 +698,124 @@
             };
         }
 
+        // 全文検索の転置索引（語 -> 行番号の配列）を返す。
+        //
+        // MATCH ... AGAINST は行ごとに本文を語へ切って走査していたので、
+        // 20 万行の表なら毎回 20 万回の語切りが走っていた。CREATE FULLTEXT INDEX で
+        // 対象列を登録しておくと、ここで語 -> 行の対応を 1 度だけ作って引けるようになる。
+        //
+        // 作り直しは遅延で、表の変更世代が進んでいたら次に引くときに作り直す
+        // （sortedIndexKeys と同じ方式。setValue の増分保守やロールバックに
+        // 手を入れずに済むので、巻き戻しの整合性を壊さない）。
+        //
+        // 語切りは照合側と同じ LUMINA_FT_TOKENS を使う。ここが食い違うと
+        // 「索引では拾えないが全表走査では一致する」行が出る
+        ftPostings(cols) {
+            const key = cols.join('\0');
+            if (!this._ftCache) this._ftCache = Object.create(null);
+            const hit = this._ftCache[key];
+            if (hit && hit.version === this.version) return hit.map;
+
+            const map = new Map();
+            for (let i = 0; i < this.rowCount; i++) {
+                const seen = new Set();
+                for (const c of cols) {
+                    if (!this.cols[c]) continue;
+                    const v = this.getValue(c, i);
+                    if (v === null || v === undefined) continue;
+                    for (const tok of LUMINA_FT_TOKENS(v)) {
+                        if (seen.has(tok)) continue;
+                        seen.add(tok);
+                        let arr = map.get(tok);
+                        if (!arr) { arr = []; map.set(tok, arr); }
+                        arr.push(i);
+                    }
+                }
+            }
+            this._ftCache[key] = { version: this.version, map };
+            return map;
+        }
+
+        // 索引キーを並べた配列を返す（範囲検索・MIN/MAX 用）。
+        //
+        // indices[col] はハッシュ（Map）なので等価一致しか引けない。`col > 100` や
+        // `MIN(col)` は索引があっても全表走査に落ちていた。ここでキーを並べた配列を
+        // 作って持ち、二分探索で範囲の両端を求められるようにする。
+        //
+        // 作り直しは遅延。表の変更世代が進んでいたら次に必要になったときだけ並べ直す
+        // （相異なりキー数ぶんの並べ替えなので、値が偏っている列では非常に軽い）。
+        //
+        // 型が混ざっている列は使わない。比較側（__lt / __eq）は数値らしい文字列を
+        // 数値へ寄せるので、生値を素の `<` で並べた順序と食い違う。混在を見つけたら
+        // usable=false にして、呼ぶ側は全表走査へ落ちる（速さより一致を採る）
+        sortedIndexKeys(col) {
+            if (!this.indices[col]) return null;
+            if (!this._sortedKeys) this._sortedKeys = Object.create(null);
+            const cached = this._sortedKeys[col];
+            if (cached && cached.version === this.version) return cached.usable ? cached.keys : null;
+
+            const keys = [];
+            let kind = null, usable = true;
+            for (const k of this.indices[col].keys()) {
+                if (k === null || k === undefined) continue;   // NULL は範囲比較に参加しない
+                const t = typeof k;
+                if (t !== 'number' && t !== 'string') { usable = false; break; }
+                if (kind === null) kind = t;
+                else if (kind !== t) { usable = false; break; }
+                keys.push(k);
+            }
+            if (usable) {
+                keys.sort(kind === 'number' ? (a, b) => a - b : undefined);
+            }
+            this._sortedKeys[col] = { version: this.version, keys, usable, kind };
+            return usable ? keys : null;
+        }
+
+        // 並べたキーの中で「v 以上の最初の位置」（下限）を二分探索で求める
+        static lowerBound(keys, v) {
+            let lo = 0, hi = keys.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (keys[mid] < v) lo = mid + 1; else hi = mid;
+            }
+            return lo;
+        }
+
+        // 未参照文字列だけを回収する（予約容量は触らない）。
+        //
+        // vacuum() は容量の縮小も行うので、増えている途中の表に対して自動で呼ぶと
+        // 縮めては伸ばすの繰り返しになる。自動回収はプールだけを対象にする。
+        //
+        // 注意: 文単位ロールバックとトランザクションは「プールの長さ」を控えて
+        // splice で巻き戻すので、その控えが生きている間にプールを詰めると
+        // 復元が壊れる。呼ぶ側（エンジン）が文の成功後・トランザクション外で
+        // だけ呼ぶこと
+        compactStringPools() {
+            this._poolBloat = false;
+            let freedStrings = 0;
+            for (const col in this.cols) {
+                const oldPool = this.strPools[col];
+                if (!oldPool || oldPool.length === 0) continue;
+                const newPool = [];
+                const newMap = Object.create(null);
+                const meta = this.cols[col].meta;
+                for (let i = 0; i < this.rowCount; i++) {
+                    if ((meta[i] >>> 24) !== 2) continue;
+                    const s = oldPool[meta[i] & 0xFFFFFF];
+                    let idx = newMap[s];
+                    if (idx === undefined) { idx = newPool.length; newPool.push(s); newMap[s] = idx; }
+                    meta[i] = (2 << 24) | (idx & 0xFFFFFF);
+                }
+                if (newPool.length !== oldPool.length) {
+                    freedStrings += oldPool.length - newPool.length;
+                    this.strPools[col] = newPool;
+                    this.strMaps[col] = newMap;
+                    this.version++;
+                }
+            }
+            return freedStrings;
+        }
+
         // 未参照文字列のGCと予約容量の縮小（VACUUM / OPTIMIZE 用）
         vacuum() {
             this.version++;
@@ -646,6 +856,7 @@
         restoreData(snapshot) {
             this.capacity = snapshot.capacity;
             this.rowCount = snapshot.rowCount;
+            this.version++;   // 復元も内容の変更なので世代を進める
             this.cols = snapshot.cols;
             for (let col in snapshot.strPoolsSizes) {
                 const size = snapshot.strPoolsSizes[col];
@@ -658,109 +869,6 @@
             this.rebuildIndices();
         }
     }
-
-    // ------------------------------------------------------------------------
-    // 値ひとつぶんの「照合候補キー」を列挙する。ハッシュ索引（Table.indices）と
-    // 結合ハッシュ（engine-select の _joinKeysOf）が共有する唯一の定義。
-    //
-    // 満たすべき性質はただ一つ: __eq(a, b) が真なら indexKeysOf(a) と
-    // indexKeysOf(b) が必ず 1 個以上のキーを共有すること。これが成り立つ限り、
-    // ハッシュは「候補を絞る網」として使えて真の一致を取り落とさない。逆にキーが
-    // 衝突して余計な候補が出るのは構わない（引いた側が式そのもので検算する）。
-    //
-    // 生値をそのまま Map の鍵にしていた頃は、この性質が破れていた。__eq は
-    // __cpair で型を寄せる（数値らしい文字列と数値が一致する / 日付らしい文字列は
-    // 時刻値で一致する）のに索引は寄せないので、索引の有無で答えが変わっていた:
-    //   CREATE TABLE t (g TEXT); INSERT INTO t VALUES (' 2 ');
-    //   SELECT * FROM t WHERE g = 2      -- 索引ありで 0 件 / 索引なしで 1 件
-    //
-    // 逆向き（キーが同じでも __eq が偽）は普通に起きることに注意。__cpair は
-    // 同型どうしを生で比べるので '2' と ' 2 ' は等しくない（どちらも 'n:2' を持つ）。
-    // だから引いた候補は必ず検算する。
-    //
-    // NULL は等価に参加しないので null を返す（索引にも載せない）。
-    // ------------------------------------------------------------------------
-    Table.indexKeysOf = function (v) {
-        if (v === null || v === undefined) return null;
-        const keys = [];
-        // 数値への寄せ（__cpair の numOf と同じ規則。定義は Table._numOf に 1 つ）
-        const n = (v instanceof Date) ? v.getTime() : Table._numOf(v);
-        if (!isNaN(n)) keys.push('n:' + n);
-        // 日付への寄せ（__cpair の __dnum 経路）。列は日付を文字列で返すので
-        // 見るのは文字列だけでよい。
-        //
-        // ここで Date.parse を頼れないことに注意: '2026-01-01' は UTC 深夜、
-        // '2026-01-01 00:00:00' は現地深夜として解釈され得るので、同じ瞬間を指す
-        // 2 つの綴りが別の数になる。__eq 側（__date_parse）がどちらの流儀でも
-        // 取り落とさないよう、UTC 解釈と現地解釈の両方をキーに出す
-        if (typeof v === 'string') {
-            const m = v.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z?))?$/);
-            if (m) {
-                const y = +m[1], mo = +m[2] - 1, d = +m[3];
-                const hh = +(m[4] || 0), mi = +(m[5] || 0), ss = +(m[6] || 0);
-                keys.push('n:' + Date.UTC(y, mo, d, hh, mi, ss));
-                keys.push('n:' + new Date(y, mo, d, hh, mi, ss).getTime());
-            }
-        }
-        // 数値にも日付にも読めない値だけが生比較用の鍵を持つ。
-        //
-        // 寄せた鍵があるなら 's:' は要らない——同じ 's:' を持つ 2 値は綴りが同じで、
-        // 綴りが同じなら寄せ方も同じになるので、必ず同じ 'n:' も共有する。逆に
-        // 'n:' を持たない値（'abc' / NaN）と 'n:' を持つ値が __eq で等しくなることは
-        // ない（__cpair は数値化できない組を生で比べる）。鍵を減らしておかないと
-        // 数値ひとつが 2 つのバケットに載り、引くたびに和集合を組み直す羽目になる
-        if (keys.length === 0) keys.push('s:' + String(v));
-        return keys.length === 1 ? keys : [...new Set(keys)];
-    };
-
-    // ------------------------------------------------------------------------
-    // 2 値の等価判定。engine-expression の __cpair / __eq と同じ規則を、式コンパイラを
-    // 通さずに行うためのもの。索引で拾った候補の検算に使う。
-    //
-    // なぜ式を回さないか: 点引き（`WHERE col = <リテラル>`）は相関副問い合わせから
-    // 1 行ごとに呼ばれる。WHERE を検算のために残すと、外側の行ごとに文字列の
-    // 押し下げ判定と式コンパイルが走って 4 倍遅くなった。値 2 つの比較で済ませる。
-    //
-    // ここが __eq とずれると「索引の有無で答えが変わる」に逆戻りするので、
-    // js/tests/test-suite-v66.js の G 章が SQL の `=` と総当たりで突き合わせている。
-    // ------------------------------------------------------------------------
-    Table._DATEISH = /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?$/;
-
-    // __dnum 相当。日付らしい値だけを時刻へ寄せる（数値は日付として読まない）
-    Table._dateNum = function (v) {
-        if (v instanceof Date) return v.getTime();
-        if (typeof v === 'string' && Table._DATEISH.test(v)) {
-            // __date_parse と同じ解釈: 時刻を伴う綴りは UTC として読む
-            let s = v.replace(' ', 'T');
-            if (s.indexOf('T') !== -1 && !s.endsWith('Z')) s += 'Z';
-            let d = new Date(s);
-            if (isNaN(d.getTime())) d = new Date(v);
-            return isNaN(d.getTime()) ? NaN : d.getTime();
-        }
-        return NaN;
-    };
-
-    Table.valueEq = function (a, b) {
-        if (a === null || a === undefined || b === null || b === undefined) return false;
-        const x = Table._dateNum(a), y = Table._dateNum(b);
-        if (!isNaN(x) && !isNaN(y)) return x === y;
-        if (typeof a === typeof b) return a === b;
-        const na = Table._numOf(a), nb = Table._numOf(b);
-        return (isNaN(na) || isNaN(nb)) ? a === b : na === nb;
-    };
-
-    // __cpair の numOf と同じ規則（空文字は数値化しない: `'' = 0` は偽のまま）
-    Table._numOf = function (v) {
-        if (typeof v === 'number') return v;
-        if (typeof v === 'boolean') return v ? 1 : 0;
-        if (typeof v === 'string') {
-            const t = v.trim();
-            if (t === '') return NaN;
-            const n = Number(t);
-            return isFinite(n) ? n : NaN;
-        }
-        return NaN;
-    };
 
     // 列の宣言型 -> 検査用の正準名（_canonType が引く）
     Table.TYPE_KINDS = {

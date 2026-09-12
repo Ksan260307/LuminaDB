@@ -729,7 +729,7 @@
         renderTree();
         const txt = document.getElementById('tableTree').textContent;
         // v1.52: 節の見出しは読み手の言葉。名前（利用者のデータ）はそのまま
-        const ok = ['索引', 'v23_tix', 'シーケンス', 'v23_tseq', '手続き', 'v23_tproc', '関数', 'v23_tfn'].every(s => txt.includes(s));
+        const ok = ['索引', 'v23_tix', 'シーケンス', 'v23_tseq', 'プロシージャ', 'v23_tproc', '関数', 'v23_tfn'].every(s => txt.includes(s));
         db.executeQuery("DROP FUNCTION v23_tfn");
         db.executeQuery("DROP PROCEDURE v23_tproc");
         db.executeQuery("DROP SEQUENCE v23_tseq");

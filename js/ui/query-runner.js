@@ -73,6 +73,68 @@
     })();
 
     // ------------------------------------------------------------------
+    // 行の上に浮くメニュー（「実行 ▾」「その他 ▾」）。
+    //
+    // どちらも前は <details> か、平らに並べたボタン列だった。<details> は
+    // 開くとその場で横に伸びるので、幅が足りない行では summary と中身が
+    // 別の段に分かれ、隣の項目まで押し出して並びが崩れていた。
+    // 浮かせれば行の幅は開いても変わらない。
+    //
+    // 「書き出し ▾」（上の bindExportMenu）と同じ振る舞いだが、あちらは
+    // 押せる / 押せないの制御が絡むので別に置いてある
+    // ------------------------------------------------------------------
+    function luminaClosePopoverMenu(menuId, btnId) {
+        const menu = document.getElementById(menuId);
+        const btn = document.getElementById(btnId);
+        if (!menu || menu.classList.contains('hidden')) return;
+        const hadFocus = menu.contains(document.activeElement);
+        menu.classList.add('hidden');
+        if (btn) {
+            btn.setAttribute('aria-expanded', 'false');
+            if (hadFocus) { try { btn.focus(); } catch (e) { /* 消えていれば何もしない */ } }
+        }
+    }
+    function luminaBindPopoverMenu(btnId, menuId, dismissName) {
+        const menu = document.getElementById(menuId);
+        const btn = document.getElementById(btnId);
+        if (!menu || !btn) return;
+        const close = () => luminaClosePopoverMenu(menuId, btnId);
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const opening = menu.classList.contains('hidden');
+            menu.classList.toggle('hidden', !opening);
+            btn.setAttribute('aria-expanded', opening ? 'true' : 'false');
+            if (opening) {
+                const first = menu.querySelector('button:not([disabled])');
+                if (first) setTimeout(() => { try { first.focus(); } catch (e2) {} }, 0);
+            }
+        });
+        // 項目を選んだら閉じる（実際の処理は各ボタンの個別ハンドラが行う）
+        menu.addEventListener('click', (e) => { if (e.target.closest('button')) close(); });
+        menu.addEventListener('keydown', (e) => {
+            const items = [...menu.querySelectorAll('button:not([disabled])')];
+            if (items.length === 0) return;
+            const i = items.indexOf(document.activeElement);
+            if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+            else if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+            else if (e.key === 'Escape') { e.preventDefault(); close(); }
+        });
+        document.addEventListener('click', (e) => {
+            if (!e.target.closest || (!e.target.closest('#' + menuId) && !e.target.closest('#' + btnId))) close();
+        });
+        // Esc は dismiss.js が 1 か所で捌く（ここで直に拾うと、
+        // モーダルを閉じたときにこのメニューまで巻き添えで閉じる）
+        luminaRegisterDismiss({
+            name: dismissName,
+            priority: LUMINA_DISMISS_PRIORITY.popover,
+            isOpen: () => menu && !menu.classList.contains('hidden'),
+            close
+        });
+    }
+    luminaBindPopoverMenu('runMenuBtn', 'runMenu', 'runMenu');
+    luminaBindPopoverMenu('resultMoreBtn', 'resultMoreMenu', 'resultMoreMenu');
+
+    // ------------------------------------------------------------------
     // 実行の結末を支援技術へ伝える。
     //
     // 画面には件数・所要時間・結果の表が出るが、そのどれも aria-live 領域では
@@ -134,7 +196,7 @@
             bgBtn.classList.toggle('opacity-50', !!db.readOnly);
             bgBtn.title = db.readOnly
                 ? i18nT('読み取り専用のあいだ、ワーカーでも書き込みは通りません。')
-                : i18nT('別スレッドで実行する（画面を止めない）');
+                : i18nT('別スレッド（ワーカー）で実行する。画面が固まらず、途中で止められます。');
         }
     }
     window.refreshReadOnlyBadge = refreshReadOnlyBadge;
@@ -245,7 +307,7 @@
                 return i18nT('列名が違うか、その表には無い列です。表名をクリックすると列の一覧が出ます。');
             }],
         [/Function '([^']+)' does not exist/i,
-            () => i18nT('関数名が違います。Help（コマンドリファレンス）で似た名前を探せます。')],
+            () => i18nT('関数名が違います。ヘルプで似た名前を探せます。')],
         [/requires an OVER clause/i,
             () => i18nT('ウィンドウ関数は OVER (...) が要ります。例: ROW_NUMBER() OVER (ORDER BY id)')],
         [/Malformed expression/i,
@@ -261,7 +323,7 @@
         [/NOT NULL constraint failed/i,
             () => i18nT('その列は空にできません。値を入れるか、既定値を決めてください。')],
         [/statement timeout|exceeded .* ms/i,
-            () => i18nT('時間の上限に達しました。WHERE で絞る / LIMIT を付ける / 対象の列に索引を作る / ⧉ ワーカーで実行する、のいずれかを試してください。どうしても最後まで走らせたいときだけ SET statement_timeout = 0 で上限を外せます（外すと止める手段がありません）。')],
+            () => i18nT('時間の上限に達しました。WHERE で絞る / LIMIT を付ける / 対象の列に索引を作る / 「実行 ▾」からバックグラウンドで実行する、のいずれかを試してください。どうしても最後まで走らせたいときだけ SET statement_timeout = 0 で上限を外せます（外すと止める手段がありません）。')],
         [/read-only/i,
             () => i18nT('読み取り専用にしているので、書き込みは通りません。')],
         [/Correlated subquery failed/i,
@@ -646,12 +708,35 @@
                     const stmts = db.splitStatements(src);
                     if (stmts.every(st => db._isReadOnlyStatement(st))) {
                         logToConsole('info', i18nT('{0} ms かかりました', ms.toFixed(0)),
-                            i18nT('次に同じクエリを実行するときは、自動でワーカーへ回します（Run ⧉ / Ctrl+Alt+Enter でいつでも手動実行できます）。'));
+                            i18nT('次に同じクエリを実行するときは、自動でワーカーへ回します（「実行 ▾」または Ctrl+Alt+Enter でいつでも手動実行できます）。'));
                     }
                 } catch (e) { /* 判定できなければ案内しないだけ */ }
             }
         }, 0);
     }
+
+    // 文が出した警告を、結果の上に**残す**。
+    //
+    // これまではトーストとコンソールだけだった。トーストは閉じれば消え、
+    // コンソールは既定で閉じている（バッジに数が出るだけ）。つまり
+    // 「WHERE なしで 10 行すべて消えた」という話が、**画面のどこにも
+    // 残っていない**状態になり得た。結果の上なら、あとから見に来ても読める
+    // 名前は lumina 前置（素のスクリプトなのでトップレベル宣言は window へ乗る）
+    function luminaRenderResultWarnings(warnings, sql) {
+        const box = document.getElementById('resultWarnings');
+        if (!box) return;
+        const list = (warnings || []).filter(w => w && w.Message);
+        if (list.length === 0) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+        const rows = list.slice(0, 5).map(w =>
+            `<li><span class="font-mono text-[10px] bg-amber-100 border border-amber-300 rounded px-1 mr-1">`
+            + `${escapeHtml(String(w.Code || 'WARNING'))}</span>${escapeHtml(String(w.Message))}</li>`).join('');
+        const more = list.length > 5
+            ? `<li class="text-amber-800">${escapeHtml(i18nT('ほか {0} 件', list.length - 5))}</li>` : '';
+        box.innerHTML = `<div class="font-semibold mb-1">${escapeHtml(i18nT('この実行についての注意'))}</div>`
+            + `<ul class="list-disc pl-5 space-y-0.5">${rows}${more}</ul>`;
+        box.classList.remove('hidden');
+    }
+    window.luminaRenderResultWarnings = luminaRenderResultWarnings;
 
     // ------------------------------------------------------------------
     // 取り返しのつかない DML の直前に、退避を取っておく。
@@ -696,6 +781,13 @@
             i++;
         }
         if (/^\s*truncate\s+/i.test(bare)) return true;
+        // DROP TABLE / DROP VIEW も同じ扱いにする。
+        //
+        // 外部キーで参照されている表は engine が断るが、**参照されていない表は
+        // 確認なしに消える**。1 秒後には自動保存が確定させるので、押した瞬間に
+        // 取り返しが付かない。確認ダイアログは足さない——「はい」を押す癖が
+        // 付くだけで、戻せるほうが実際に助かる
+        if (/^\s*drop\s+(table|view|materialized\s+view)\b/i.test(bare)) return true;
         if (!/^\s*(update|delete)\s+/i.test(bare)) return false;
         return !/\bwhere\b/i.test(bare);
     }
@@ -707,27 +799,56 @@
     }
 
     // 退避を試みる。取れたら true
+    // 取り消しは 1 段だけではなく、**積む**。
+    //
+    // 危ない文を 2 つ続けて流すと（`DELETE FROM a` のあと `DELETE FROM b`）、
+    // 1 段しか無いときは 1 つ目の退避が 2 つ目に上書きされ、**最初の DELETE には
+    // もう戻れない**。慌てているときほど続けて流すので、そこが効かないのは痛い。
+    //
+    // 深さは 5。DB 全体の写しなので、いくらでも積むとメモリを食う
+    // （1 つあたりの目安は UNDO_MAX_ROWS で抑えてある）
+    const LUMINA_UNDO_DEPTH = 5;
+    let luminaUndoStack = [];          // 新しいものが末尾
+    let luminaUndoSeq = 0;
+
     function takeUndoSnapshot() {
         if (db.inTransaction) return false;        // トランザクション中は ROLLBACK が本来の手段
         if (dbRowCount() > UNDO_MAX_ROWS) return false;
         try {
-            db.executeQuery(`DROP SNAPSHOT IF EXISTS ${UNDO_SNAPSHOT}`);
-            const r = db.executeQuery(`CREATE SNAPSHOT ${UNDO_SNAPSHOT}`);
-            return !r.error;
+            const name = `${UNDO_SNAPSHOT}_${++luminaUndoSeq}`;
+            const r = db.executeQuery(`CREATE SNAPSHOT ${name}`);
+            if (r.error) return false;
+            luminaUndoStack.push(name);
+            // 溢れたぶんは古いほうから捨てる
+            while (luminaUndoStack.length > LUMINA_UNDO_DEPTH) {
+                const old = luminaUndoStack.shift();
+                db.executeQuery(`DROP SNAPSHOT IF EXISTS ${old}`);
+            }
+            return true;
         } catch (e) { return false; }
     }
 
     function restoreUndoSnapshot() {
-        const r = db.executeQuery(`RESTORE SNAPSHOT ${UNDO_SNAPSHOT}`);
+        const name = luminaUndoStack.pop();
+        if (!name) { showToast(i18nT('戻せる地点がもうありません。'), true); return; }
+        const r = db.executeQuery(`RESTORE SNAPSHOT ${name}`);
         if (r.error) { showToast(i18nT('元に戻せませんでした: {0}', r.error), true); return; }
-        db.executeQuery(`DROP SNAPSHOT IF EXISTS ${UNDO_SNAPSHOT}`);
+        db.executeQuery(`DROP SNAPSHOT IF EXISTS ${name}`);
         currentResultData = null;
         setEditContext(null, 'no result');
         renderTree();
         renderDisplay(true);
         triggerAutoSave();
-        showToast(i18nT('実行前の状態へ戻しました。'));
+        const left = luminaUndoStack.length;
+        showToast(left > 0
+            ? i18nT('表の中身を実行前へ戻しました。あと {0} 回戻せます（入力欄の文字は変わりません）。', left)
+            : i18nT('表の中身を実行前へ戻しました（入力欄の文字は変わりません）。'));
     }
+    // 検査から見えるように（積まれている数）と、呼べるように。
+    // これまで取り消しはトーストのボタンからしか呼べず、
+    // トーストを閉じたあとは**積んであるのに呼ぶ手段が無い**状態だった
+    window.luminaUndoDepth = () => luminaUndoStack.length;
+    window.luminaRestoreUndo = restoreUndoSnapshot;
 
     // sqlOverride を渡すとエディタの内容ではなくその文を実行する
     function runQuery(sqlOverride) {
@@ -746,6 +867,9 @@
         }
         sql = bound.sql.trim();
       }
+      // 一度でも実行したら、取引バーの「Ctrl+Enter で…」は役目を終える。
+      // 初回の案内を出しっぱなしにすると、毎回読むものが 1 つ増えるだけになる
+      try { document.body.dataset.hasRun = '1'; } catch (e) { /* 画面が無い環境では要らない */ }
       // 空のまま押されたら黙って帰らない。画面でいちばん大きいボタンが
       // 無反応なのは、初めて触った人にとって行き止まりでしかない
       if (!sql) {
@@ -872,8 +996,13 @@
             // エンジンのメッセージは英語のままにしておく（検索できる原文として要る）が、
             // 「何が起きたか」の見出しが無いと、英語の 1 文が唐突に出るだけだった
             + `<div class="text-red-600 text-sm font-semibold mb-1">${escapeHtml(i18nT('実行できませんでした'))}</div>`
-            + `<div class="text-red-600 text-sm font-mono font-medium">${escapeHtml(res.error)}</div>`
+            // **意味を先に言い切る**。これまでは
+            //   実行できませんでした → Table 'uesrs' not found. → 表の名前が違うか…
+            // という並びで、英語の 1 行が 2 つの日本語に挟まれていた。
+            // エンジンのメッセージが英語なのは仕様なので、そこは動かさずに
+            // 順番だけ変える（英語は「技術的な詳細」として下に置く）
             + renderErrorHintHtml(res.error, sql)
+            + `<div class="text-red-700 text-xs font-mono mt-1.5">${escapeHtml(res.error)}</div>`
             + renderErrorJumpHtml()
             + `</div>`;
         bindErrorJump();
@@ -881,6 +1010,7 @@
         lastResultSql = null;
         logToConsole('error', sqlSummary(sql), res.error, sql);
         (res.warnings || []).forEach(w => logToConsole('warn', `${w.Code}`, w.Message, sql));
+        luminaRenderResultWarnings(res.warnings, sql);
       } else {
         // 通ったら波線を消す。残しておくと「直したのにまだ赤い」に見える
         if (typeof clearSqlErrorRange === 'function') clearSqlErrorRange();
@@ -902,8 +1032,14 @@
         // 退避が取れていれば、その場で戻せるようにする
         if (guarded) {
             const affected = res.scannedRows || 0;
-            const msg = i18nT('WHERE を指定していません。{0} 行すべてが対象になりました。', affected.toLocaleString());
-            if (undoTaken) showToast(msg, true, { label: i18nT('元に戻す'), fn: restoreUndoSnapshot });
+            const dropped = /^\s*drop\s+/i.test(String(sql).replace(/^[\s;]+/, ''));
+            const msg = dropped
+                ? i18nT('表ごと消しました。自動保存は 1 秒後です。')
+                : i18nT('WHERE を指定していません。{0} 行すべてが対象になりました。', affected.toLocaleString());
+            // 「元に戻す」は編集欄の Ctrl+Z と同じ言葉で、**指す先が違う**のに
+            // 見分けが付かなかった。こちらは書いた文字ではなく、表の中身の話
+            if (undoTaken) showToast(msg, true, { label: i18nT('データを元に戻す'), fn: restoreUndoSnapshot });
+            // 何回ぶん戻せるかは、押す前に知りたい
             else showToast(i18nT('{0} 退避が大きすぎるため取っていません。', msg), true);
         }
         // 文が出した警告（黙って無視された DDL・WHERE なしの全行更新など）を
@@ -926,6 +1062,8 @@
         // （エンジン側はコメントを落として正しく判定できる）
         setEditContext(sql);
         renderDisplay(true);
+        // **描き直したあとに出す**。前に置くと renderDisplay の描き直しで消える
+        luminaRenderResultWarnings(res.warnings, sql);
 
         // 書き出し・コピーは「行のある結果セット」でだけ有効。
         // Result という別名の列があるだけで無効化されないよう共通判定を使う
@@ -933,6 +1071,10 @@
             isSet ? i18nT('返ってきた行が 0 件です。') : i18nT('この文は表を返しません（実行の結末だけです）。'));
 
         renderTree();
+        // 表を作ったなら、**それが一覧のどこに増えたか**を示す。
+        // 「できました」だけでは、20 表ある一覧から自分で探すことになる
+        const made = String(sql).match(/^\s*create\s+(?:temp(?:orary)?\s+)?(?:table|view)\s+(?:if\s+not\s+exists\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/i);
+        if (made && typeof luminaFlashTable === 'function') luminaFlashTable(made[1]);
         if (!/^(select|explain)\s+/i.test(sql)) triggerAutoSave();
       }
       renderTxnState();
@@ -959,15 +1101,25 @@
     // 17.8 秒かかる問い合わせに対して、画面には何も動くものが無かった
     // （手掛かりは道具列に出る「中止」だけ）。
     // 何秒経ったかを出して、止まったのか走っているのかを見分けられるようにする
+    let luminaBgProgress = null;   // ワーカーからの { done, total }
     function renderWorkerProgress(on) {
         const bar = document.getElementById('workerProgress');
         if (!bar) return;
         clearInterval(bgTimer);
         if (!on) { bar.classList.add('hidden'); bar.textContent = ''; return; }
         bgStartedAt = performance.now();
+        // 何文目まで進んだか。ワーカーが 1 文ごとに送ってくる
+        // （出るのは複数文のときだけ。1 文なら分けるところが無い）
+        luminaBgProgress = null;
+        try {
+            LuminaDB.worker.onProgress = (p) => { luminaBgProgress = p; };
+        } catch (e) { /* ワーカーが無い環境では経過秒だけ */ }
         const paint = () => {
             const s = (performance.now() - bgStartedAt) / 1000;
-            bar.textContent = i18nT('ワーカーで実行中… {0} 秒（「中止」で止められます）', s.toFixed(1));
+            const step = (luminaBgProgress && luminaBgProgress.total > 1)
+                ? i18nT(' · {0} / {1} 文', luminaBgProgress.done.toLocaleString(), luminaBgProgress.total.toLocaleString())
+                : '';
+            bar.textContent = i18nT('ワーカーで実行中… {0} 秒{1}（「中止」で止められます）', s.toFixed(1), step);
         };
         paint();
         bar.classList.remove('hidden');
@@ -1023,7 +1175,7 @@
         // 書き込みはメインスレッドの担当（唯一の正を割らないため）
         const statements = db.splitStatements(sql);
         if (statements.some(st => !db._isReadOnlyStatement(st))) {
-            showToast(i18nT('ワーカー実行は参照系の文だけです。書き込みは Run を使ってください。'), true);
+            showToast(i18nT('ワーカー実行は参照系の文だけです。書き込みは「実行」を使ってください。'), true);
             return;
         }
         setBgRunning(true);

@@ -19,7 +19,12 @@
       const { T, q, t, rowsOf: rows, oneOf: one, numEq: same, expect, expectDeep, val, sum, cnt, uniq,
               byKey } = makeTestKit('V36');
       const njoin = (L, R, pred) => { let n = 0; for (const l of L) for (const r of R) if (pred(l, r)) n++; return n; };
-      const sjoin = (L, R, pred, f) => { let s = 0; for (const l of L) for (const r of R) if (pred(l, r)) s += f(l, r); return s; };
+      // 突き合う組が 1 つも無ければ SQL の SUM は NULL（標準どおり。v2.0 で 0 から戻した）
+      const sjoin = (L, R, pred, f) => {
+          let s = 0, n = 0;
+          for (const l of L) for (const r of R) if (pred(l, r)) { s += f(l, r); n++; }
+          return n === 0 ? null : s;
+      };
       const nleft = (L, R, pred) => { let n = 0; for (const l of L) { let m = 0; for (const r of R) if (pred(l, r)) m++; n += (m || 1); } return n; };
 
       // ----------------------------------------------------------------

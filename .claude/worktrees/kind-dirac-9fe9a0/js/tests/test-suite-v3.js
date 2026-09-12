@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v3] - v1.2 機能追加・修正の回帰テスト
+    // [Test Suite v3] - 相関サブクエリ・再帰 CTE・一時表・比較演算・SHOW 系
     //   1. V3Corr: 相関サブクエリ (EXISTS / NOT EXISTS / IN / スカラ、UPDATE/DELETE)
     //   2. V3Rec : WITH RECURSIVE（数列 / 木構造 / 循環 / 反復キャップ）
     //   3. V3Val : VALUES 句の式評価と DEFAULT キーワード
@@ -42,7 +42,7 @@
             const r = db.executeQuery("DELETE FROM v3c_p WHERE NOT EXISTS (SELECT 1 FROM v3c_c WHERE v3c_c.pid = v3c_p.id)");
             const c = db.executeQuery("SELECT COUNT(*) AS c FROM v3c_p");
             db.executeQuery("DROP TABLE v3c_c, v3c_p");
-            return !r.error && r.data[0].Message.includes('1 rows deleted') && c.data[0].c === 2;
+            return !r.error && r.data[0].Message.includes('1 row deleted') && c.data[0].c === 2;
         }},
         { name: "V3Corr: Scalar Update Set Value", fn: () => {
             db.executeQuery("CREATE TABLE v3c_agg (uid INTEGER, total INTEGER)");
@@ -50,8 +50,8 @@
             const r = db.executeQuery("UPDATE v3c_agg SET total = (SELECT SUM(o.amount) FROM orders o WHERE o.user_id = v3c_agg.uid)");
             const v = db.executeQuery("SELECT uid, total FROM v3c_agg ORDER BY uid");
             db.executeQuery("DROP TABLE v3c_agg");
-            // u1: amount 1+1=2 / u2: 2 / u5: 注文なし → 本エンジンの SUM は空集合で 0 を返す
-            return !r.error && v.data[0].total === 2 && v.data[1].total === 2 && v.data[2].total === 0;
+            // u1: amount 1+1=2 / u2: 2 / u5: 注文なし → SUM は空集合で NULL（標準どおり）
+            return !r.error && v.data[0].total === 2 && v.data[1].total === 2 && v.data[2].total === null;
         }},
         errCase("V3Corr: Correlated In From Rejected", "SELECT * FROM (SELECT o.user_id FROM orders o WHERE o.user_id = users.id) t", 'not supported in FROM/JOIN'),
         errCase("V3Corr: Nested Correlated Rejected", "SELECT COUNT(*) AS c FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND EXISTS (SELECT 1 FROM products p WHERE p.id = o.product_id))", 'Nested correlated'),
@@ -223,7 +223,7 @@
         errCase("V3Cmp: NULL In Composite PK Rejected", "INSERT INTO v3cmp (a, b, v) VALUES (3, NULL, 'n')", 'NOT NULL'),
         errCase("V3Cmp: Batch Internal Duplicate Rejected", "INSERT INTO v3cmp (a, b, v) VALUES (5, 5, 'p'), (5, 5, 'q')", 'constraint failed'),
         errCase("V3Cmp: Update Into Conflict Rejected", "UPDATE v3cmp SET b = 2 WHERE a = 1 AND b = 1", 'PRIMARY KEY constraint failed'),
-        { name: "V3Cmp: Update To Free Slot OK", sql: "UPDATE v3cmp SET b = 9 WHERE a = 2 AND b = 1", check: r => r.data[0].Message.includes('1 rows updated') },
+        { name: "V3Cmp: Update To Free Slot OK", sql: "UPDATE v3cmp SET b = 9 WHERE a = 2 AND b = 1", check: r => r.data[0].Message.includes('1 row updated') },
         { name: "V3Cmp: REPLACE On Composite Conflict", fn: () => {
             const r = db.executeQuery("REPLACE INTO v3cmp (a, b, v) VALUES (1, 2, 'replaced')");
             const q = db.executeQuery("SELECT v FROM v3cmp WHERE a = 1 AND b = 2");

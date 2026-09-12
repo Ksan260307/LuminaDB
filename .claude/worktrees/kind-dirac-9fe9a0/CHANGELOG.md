@@ -4,1177 +4,1304 @@ LuminaDB のバージョンごとの追加・修正の記録です。現在の�
 
 ---
 
-## 構文・エンジンの変更
+### v2.0 — 答えが変わる版。「該当なし」を 0 と書くのをやめた
 
-### v1.14 で追加した構文（抜粋）
+**この版は既存のクエリの結果を変えます。** 上げる前に下の 4 点を確かめてください。
+
+| 変わること | v1.53 まで | v2.0 |
+|---|---|---|
+| 空集合・全 NULL の `SUM` / `AVG` | `0` | `NULL`（標準どおり） |
+| `STDDEV` / `VARIANCE` / `CORR` / `REGR_*` | 小数 4 桁へ丸める | 丸めない |
+| `1 IN ('1', '2')` | `false` | `true`（`=` に揃えた） |
+| `SELECT *` の見出し | 小文字へ畳む | 書かれた綴りのまま |
+
+#### 「該当なし」が 1 という数字になっていた
 
 ```sql
--- 連結演算子 / キャスト演算子 / ILIKE / 行コンストラクタ
-SELECT name || ' (' || age::TEXT || ')' AS label FROM users WHERE name ILIKE 'a%';
-SELECT * FROM users WHERE (id, age) IN ((1, 25), (2, 30));
-
--- 列を選び直す短縮記法（DuckDB / Snowflake 風）
-SELECT * EXCLUDE (age) FROM users;
-SELECT * REPLACE (age * 2 AS age) FROM users;
-SELECT age, COUNT(*) FROM users GROUP BY ALL;
-
--- 各グループの先頭 1 行 / 同値を含めた上位 n 件
-SELECT DISTINCT ON (user_id) user_id, amount FROM orders ORDER BY user_id, amount DESC;
-SELECT * FROM users ORDER BY age DESC FETCH FIRST 3 ROWS WITH TIES;
-
--- 複数表の UPDATE / DELETE
-UPDATE orders o SET amount = amount + 1 FROM users u WHERE o.user_id = u.id AND u.age > 30;
-DELETE FROM orders USING users WHERE orders.user_id = users.id AND users.age > 90;
-
--- ユーザー定義スカラー関数（呼び出し箇所へ式として展開される）
-CREATE FUNCTION tax(amount) RETURNS FLOAT AS RETURN ROUND(amount * 1.1, 2);
-SELECT price, tax(price) AS with_tax FROM products;
-
--- カタログ / 表関数 / 派生表
-SELECT COLUMN_NAME, DATA_TYPE, COLUMN_KEY FROM information_schema.columns WHERE TABLE_NAME = 'users';
-SELECT value FROM STRING_SPLIT('a,b,c', ',');
-SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(id, label);
+SELECT SUM(amount) + 1 FROM orders WHERE 1 = 0;
+-- v1.53: 1     ← 該当 0 件なのに数字が出る
+-- v2.0:  NULL
 ```
 
-### v1.15 で追加した構文（抜粋）
+空集合の `SUM` / `AVG` が 0 だったのは、**PIVOT の空セルを 0 で埋める**動作が
+それに乗っていたためです。ですが代償が大きすぎました——注文の無い顧客の売上が
+「0 円」として帳票に出る、`SUM(x) + 1` が「該当なし」を 1 と書く、そして
+`MIN` / `MAX` / `STDDEV` / `GROUP_CONCAT` は同じ場合に NULL を返すので、
+**7 つの集約のうち 2 つだけが違う**という内部矛盾でもありました。
+
+集約は標準へ戻し、0 が要る `PIVOT` の空セルだけ `COALESCE(..., 0)` を掛けています
+（`SUM` のみ。`AVG` や `MIN` の空セルを 0 と書くと「平均 0 円」という別の意味に
+なるので、そちらは NULL のままです）。
+
+**上げるときに直すところ**: `SUM` / `AVG` の結果を数として使っている箇所に
+`COALESCE(..., 0)` を足してください。
 
 ```sql
--- 日付演算 / 照合順 / 全文検索
-SELECT DATE '2026-01-31' + INTERVAL 1 MONTH AS eom, NOW() - INTERVAL '7 days' AS week_ago;
-SELECT * FROM users WHERE name COLLATE NOCASE = 'alice' ORDER BY name COLLATE NUMERIC;
-SELECT name, MATCH(name) AGAINST('alice bob') AS score
-FROM users WHERE MATCH(name) AGAINST('+alice -bob' IN BOOLEAN MODE);
-
--- 欠測を飛ばして前の値を引く（IGNORE NULLS）
-SELECT id, LAG(v) IGNORE NULLS OVER (ORDER BY id) AS carried FROM readings;
-
--- JSON をそのまま表として扱う（API 応答の取り込みに）
-SELECT * FROM JSON_TABLE('[{"id":1,"nm":"a"},{"id":2,"nm":"b"}]', '$[*]'
-                         COLUMNS (id INT PATH '$.id', nm TEXT PATH '$.nm')) t;
-
--- 大きな表の概算集計（REPEATABLE で再現可能）
-SELECT AVG(price) FROM products TABLESAMPLE (10 PERCENT) REPEATABLE (42);
-
--- ストアドプロシージャの制御構造
-CREATE PROCEDURE grade(s) AS BEGIN
-  DECLARE g TEXT;
-  IF s >= 90 THEN SET g = 'A';
-  ELSEIF s >= 70 THEN SET g = 'B';
-  ELSE SET g = 'C';
-  END IF;
-  RETURN g;
-END;
-CALL grade(85);   -- 'B'
-
--- 更新時刻の自動記録 / イントロスペクション
-CREATE TABLE audit (id INTEGER PRIMARY KEY, v INTEGER,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP);
-PRAGMA table_info(audit);
-SELECT type, name FROM sqlite_master;
-EXPLAIN (FORMAT JSON) SELECT * FROM users;
+SELECT c.name, COALESCE(SUM(o.amount), 0) AS total
+FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
+GROUP BY c.name;
 ```
 
-### v1.16 で追加した構文（抜粋）
+#### 標準偏差が 0.00005 の分布で「0」と出ていた
 
-```sql
--- カーソル + 例外ハンドラ（MySQL ルーチンの定番形）
-CREATE PROCEDURE archive() AS BEGIN
-  DECLARE done INT DEFAULT 0;
-  DECLARE uid INT;
-  DECLARE c CURSOR FOR SELECT id FROM users WHERE age > 30;
-  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
-  OPEN c;
-  read_loop: LOOP
-    FETCH c INTO uid;
-    IF done = 1 THEN LEAVE read_loop; END IF;
-    INSERT INTO archived (id) VALUES (uid);
-  END LOOP;
-  CLOSE c;
-END;
+`STDDEV` / `VARIANCE` / `CORR` / `COVAR_*` / `REGR_*` は小数 4 桁へ丸めていました。
+品質管理や単価のばらつきを見る用途では、4 桁で切ると答えが 0 になります。
+丸めは呼ぶ側の判断なので、`ROUND(STDDEV(x), 4)` と書いてください。
 
--- 業務エラーを明示的に上げる / 受け止める
-CREATE PROCEDURE withdraw(amount) AS BEGIN
-  IF amount <= 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'amount must be positive'; END IF;
-  RETURN amount;
-END;
+#### `1 = '1'` は真なのに `1 IN ('1','2')` は偽だった
 
--- 期間の重なり / 時系列バケット / JSON 述語
-SELECT (DATE '2026-01-01', DATE '2026-06-01') OVERLAPS (DATE '2026-03-01', DATE '2026-09-01') AS conflicts;
-SELECT TIME_BUCKET(INTERVAL 1 HOUR, ts) AS bucket, SUM(amount) FROM events GROUP BY TIME_BUCKET(INTERVAL 1 HOUR, ts);
-SELECT AGE(DATE '2028-03-15', DATE '2026-01-20') AS gap;      -- '2 years 1 mon 24 days'
-SELECT * FROM docs WHERE body IS JSON OBJECT AND JSON_EXISTS(body, '$.meta.id');
+比較演算子は型が違えば数として寄せますが、`IN` だけが完全一致で判定していました。
+CSV 由来の列は数字も文字列で入るので、**`=` で拾える行が `IN` では黙って落ちて**
+いたことになります。`IN` を `=` と同じ規則に揃えました
+（32 件以上のリストの速い経路も、型が 1 種類なら従来どおりの速さです）。
 
--- 実 DB 向けスクリプトの互換構文
-SELECT * FROM main.users WHERE id = 1 FOR UPDATE;
-CREATE INDEX idx_adult ON users (age) WHERE age >= 18;
-WITH c AS MATERIALIZED (SELECT id FROM users) SELECT COUNT(*) FROM c;
-EXPLAIN QUERY PLAN SELECT * FROM users WHERE id = 1;
+暗黙の変換・NULL の扱い・`COLLATE` の一覧を [docs/TYPES.md](docs/TYPES.md) に
+まとめました。書いてある 32 件はすべて実測して確かめています。
+
+#### `SELECT *` だけが列名を小文字にしていた
+
+```
+CSV: OrderID,CustName  →  取り込み  →  書き出し  →  orderid,custname
 ```
 
-### v1.35 — 画面表示の日本語 / 英語切り替え（既定は日本語）
+`SELECT OrderID` と書けば綴りは残るのに、`SELECT *` だけが小文字を返していました。
+表名・列名は今までどおり小文字で照合しますが、**書かれた綴りを覚えておいて**
+`SELECT *` / `DESCRIBE` / `SHOW CREATE TABLE` / `information_schema` / CSV の
+書き出しではそのまま返します。保存と復元でも保ちます。
 
-サイドバー見出しの **「JP / EN」** で表示言語を切り替えられるようにした回です。
-選択は `localStorage` に残り、次に開いたときも同じ言語で表示されます。
-テストは `test-suite-v64.js`（34 件）を追加し、全体で 52,655 件になりました。
+#### 選べるようにしたもの
 
-**作り**
+- **`SET division_by_zero = null | error`** — 既定は今までどおり `NULL`（MySQL 方式）。
+  経理のように「割れないものを空欄にされると困る」用途は `error` にできます。
+  `%` と `DIV` にも効きます（`SAFE_DIVIDE` は名前のとおり常に NULL）
+- **`COLLATE KANA`** — 全角・半角、ひらがな・カタカナを同じに見る照合。
+  日本語の名簿で「サクラ」「さくら」「ｻｸﾗ」が別物として並ぶのを揃えます。
+  漢字の読み順（ICU の `ja` 照合）は作れないので、読み仮名の列を作ってください
 
-- **日本語を原文として扱う**。HTML には日本語がそのまま書いてあり、英語のときだけ辞書
-  （[`js/ui/i18n-en.js`](js/ui/i18n-en.js)、330 件）で差し替える。JS を切っても日本語は読める。
-- 辞書のキーは**日本語の原文そのもの**。キー名を別に発明すると HTML と辞書の二重管理になり、
-  必ずどちらかがずれる。
-- 静的な文言は DOM を歩いて拾う。**子が `<span>` / `<code>` / `<kbd>` だけの要素は
-  innerHTML ごと 1 単位**として訳すので、「文の途中に `<code>` が挟まる」文章が切れない。
-- JS が組み立てる文言は `i18nT('日本語')` で包む。`i18nT('保存エラー: {0}', e.message)` の
-  ように `{0}` へ引数が入り、**訳文では語順を変えてよい**
-  （例: 「{0} 表中 {1} 表を書き込み」→「{1} of {0} tables written」）。
-- 原文は WeakMap へ控えてから差し替えるので、何度でも往復できる。
+#### 黙って壊れていたもの
 
-**訳さないもの**
+- **2^53 を超える整数リテラル**を書くと警告が出るようになりました。値は倍精度なので
+  `9007199254740993` は `...992` へ丸まります。18 桁の受注番号は `TEXT` 列へ
+- **`CHAR(0)` を含むセルを CSV へ書き出す**と、Excel はそこでセルを切ります。
+  値は書き換えず、何セルあったかを書き出したあとに知らせます
+- **`information_schema.statistics` だけが主キーを落としていた** — 索引の実体は
+  使われた時点で作られるので、宣言しただけの主キーが出ていませんでした。
+  同じ表について `columns` は `PRI` と言い `table_constraints` も `PRIMARY KEY` と言うのに、
+  `statistics` だけが「索引は無い」と答えていた状態です
+- **`EXPLAIN` の `GROUP BY` の見積り**が「半分に減る」という当てずっぽうでした。
+  1,000 行を 10 群にまとめるクエリで 500 行と出ます（50 倍のずれ）。
+  索引のキー数、無ければ先頭 1,000 行の相異なり数から見積もるようにしました
+- **綴りの違う照合順**（`ORDER BY s COLLATE ja_JP`）が
+  「Column 's COLLATE ja_JP' not found.」という別の話にすり替わっていました
 
-| 対象 | 理由 |
-| --- | --- |
-| 表名・列名・結果セル・クエリ履歴・実行ログ・ER 図 | 利用者のデータであって画面の文言ではない。`data-i18n-skip` を付けた領域は走査しない |
-| SQL エンジンのエラーメッセージ | 元から英語。DB のエラーは言語設定で変わらないほうが検索しやすい |
-| トースト（出した後の通知） | 出す時点の言語で組み立てる。後から訳し直しても意味が無い |
+#### この版の作業中に自分で作り込み、乱択が拾った不具合
 
-**踏んだ落とし穴**
-
-- 翻訳関数を短く `t()` にしたら、このコードベースが `t` を「テーブル」「タブ」の局所変数として
-  広く使っているため**静かに隠れて `TypeError`** になった。`tr()` も `<tr>` 用の変数と衝突したので
-  `i18nT()` に落ち着いた。
-- 一度英語にした要素は「日本語らしさ」では見つからないので、**原文を控えてある要素は
-  いまの中身が何語でも走査対象に含める**必要がある（でないと日本語へ戻せない）。
-- 辞書は読みやすさのため改行入りで書いてあるが、引くときは空白を畳んだ形になる。
-  畳んだ別名を作っておかないと**複数行の SQL 例だけが黙って訳されない**。
-
-**追加したテスト**（`test-suite-v64.js`）— 既定が日本語であること、切り替えが `localStorage` と
-`<html lang>` に反映されること、**英語表示で日本語が残っていないこと**（通常画面・全モーダル・
-データ画面の 5 タブ・コマンドリファレンスを機械的に走査）、日本語→英語→日本語で原文へ戻ること、
-5 往復しても崩れないこと、`i18nT` の引数差し込みと未登録語のフォールバック、
-辞書の `{0}` の個数が原文と訳で一致すること、表名・結果セル・エンジンのエラーが訳されないこと。
-
-### v1.34 — 保存まわりのボタンを 1 つの画面へまとめ、それぞれに説明を付けた
-
-サイドバーに 6 つ並んでいたボタン（`Save DB` / `Load DB` / `Clear DB` / `Open File` / `Save` / `Save As`）を
-データ画面へ移し、**1 件ずつ「何をするか・どこに残るか・戻せるか」を書いた**回です。
-テストは `test-suite-v63.js`（59 件）を追加し、全体で 52,621 件になりました。
-
-**なぜ**
-
-名前だけが並んでいて、**どれを押せばデータが残るのかが読み取れなかった**のが問題でした。
-`Save DB` は「このブラウザの中だけ」、`Save` は「ディスク上のファイル」で、
-消える条件も持ち出せるかどうかも違うのに、見た目は同じ 6 つのボタンでした。
-実際には 1 秒後に自動保存されているので、そもそも押す必要が無いことも画面からは判りませんでした。
-
-**どうしたか**
-
-- サイドバーの入口は「データ — 保存 / 読み込み / 入出力」ボタン 1 つだけにした。
-- データ画面のタブを 3 枚から 5 枚へ。先頭 2 枚が今回移した分:
-  - **このブラウザ** … 今すぐ保存 / 保存した状態を読み込む / 保存データを消して初期化。
-    冒頭で「自動保存が動いていること」「IndexedDB は他の端末から見えないこと」を伝える。
-  - **ファイル** … 開く / 上書き保存 / 名前を付けて保存。開いているファイル名を常に表示し、
-    File System Access API が無いブラウザでは「ダウンロードとファイル選択に切り替わる」ことを明示する。
-- **保存状態を可視化**した。サイドバーの 1 行が、保存待ちなら橙・書き込み済みなら緑を示す。
-  データ画面には「いまのデータ: n 表 / m 行」と前回保存の内訳（差分保存なので書いた表数）を出す。
-- ボタンが 1 段深くなったぶん、**近道を用意**した: <kbd>Ctrl</kbd>+<kbd>S</kbd> でこのブラウザへ、
-  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> でファイルへ保存（開いていれば上書き）。
-
-**追加したテスト**（`test-suite-v63.js`）— 入口が 1 つであること、移した 6 つがすべてモーダルから届くこと、
-**6 つ全部に見出しと 30 文字以上の説明が付いていること**、破壊的な操作が赤で「戻せません」と書いてあること、
-タブとペインが 1 対 1 であること、保存状態の表示が実際のデータ量に追随すること、
-`Ctrl+S` がブラウザ既定の動作を止めること、元からある 3 タブが壊れていないこと。
-
-### v1.33 — 他DBにあって足りていなかった命令の実装
-
-実 DB 向けのスクリプトを流したときに「構文エラー」で止まっていた綴りを洗い出し、
-**文 16 種・集計 3 種・スカラー関数 18 種**を実装した回です。
-テストは `test-suite-v62.js`（2,503 件）を追加し、全体で 52,562 件になりました。
+**同じ形の式を 2 回目に書くと、1 回目の答えが返っていました。**
 
 ```sql
--- 文
-CREATE DATABASE shop;  USE shop;  DROP DATABASE shop;        -- SCHEMA と同じ名前空間
-ALTER VIEW v_adults AS SELECT id, name FROM users WHERE age >= 18;
-CREATE TEMPORARY VIEW v_tmp AS SELECT id FROM users;         -- 保存・エクスポート対象外
-CREATE UNLOGGED TABLE staging (a INT);                       -- UNLOGGED は受理して無視
-CREATE INDEX idx ON users USING BTREE (name);                -- USING <方式> も受ける
-EXPLAIN VERBOSE SELECT * FROM users;
-SET @@session.sql_mode = 'strict';   RESET ALL;   RESET statement_timeout;
-DO NEXTVAL('seq_id');                                        -- 式を評価して結果を捨てる
-EXECUTE IMMEDIATE 'SELECT ? AS a' USING 7;                   -- PREPARE 不要のその場実行
-REFRESH MATERIALIZED VIEW CONCURRENTLY mv_daily;
-PRAGMA foreign_keys = OFF;                                   -- SET FOREIGN_KEY_CHECKS と連動
-SHOW COLUMNS FROM users LIKE '%name%';   SHOW ENGINES;   SHOW CREATE INDEX idx;
-DESCRIBE users age;                                          -- 列を 1 つだけ
-CHECKSUM TABLE users;   REPAIR TABLE users;
-SELECT id FROM users ORDER BY age USING >;                   -- USING < / > は ASC / DESC
-
--- 集計
-SELECT EVERY(age >= 18) AS all_adult,                        -- BOOL_AND の別名（SQL標準）
-       PRODUCT(qty) AS total,                                -- 非NULLの総乗（無ければ NULL）
-       APPROX_COUNT_DISTINCT(dept) AS depts                  -- 厳密な COUNT(DISTINCT) を返す
-  FROM users;
-
--- スカラー関数
-SELECT BTRIM('xxhixx', 'x'), ENCODE('abc', 'base64'), ORD('あ'), UNISTR('\0041'),
-       CONTAINS(name, 'a'), TIMEDIFF(t2, t1), YEARWEEK(hired), JULIAN_DAY(hired),
-       PERIOD_ADD(202401, 3), PERIOD_DIFF(202406, 202401),
-       CONVERT_TZ(ts, 'UTC', '+09:00'), LOCALTIME, LOCALTIMESTAMP,
-       JSON_SEARCH(doc, 'one', 'alpha'), JSON_MERGE_PRESERVE(a, b),
-       ARRAY_DISTINCT(xs), ARRAY_CAT(xs, ys), ARRAY_REVERSE(xs);
+SELECT YEAR('1972-06-20');   -- 1972
+SELECT YEAR('1988-11-16');   -- 1972  ← 1 回目の答え
+SELECT YEAR('1999-01-02');   -- 1999  （3 回目からは正しい）
 ```
 
-決めた仕様と、そう決めた理由:
+原因は、0 除算の設定を**式ライブラリが返す物へ足した**ことです。返す名前の一覧は
+そのまま生成コードの先頭（分割代入）になるので、そこへ 1 つ足すと生成コードの形が
+変わります。設定はライブラリの外へ出しました。
 
-| 決めたこと | 理由 |
-| --- | --- |
-| `CREATE DATABASE` / `USE` は名前を記録するだけ。存在しない名前の `USE` は**拒否**する | 単一スキーマなので実体は作れない。黙って受けると以後の表参照と食い違う |
-| `APPROX_COUNT_DISTINCT` は近似せず厳密値を返す | 全てメモリ上にあり概算の利点が無い。名前の互換だけを提供する |
-| `PRODUCT` は非 NULL が無ければ `NULL`（`SUM` の 0 とは違う） | 「掛ける値が無い」ことを 1 と区別したいため |
-| `LOCALTIME` / `LOCALTIMESTAMP` は `NOW()` と同義（MySQL 準拠） | PostgreSQL の時刻のみ版とは違う。README に明記した |
-| `BTRIM(s, NULL)` は `NULL`、`BTRIM(s)` は空白除去 | 引数の省略と NULL の明示を区別する（PostgreSQL と同じ厳格さ） |
-| `ENCODE` / `JSON_SEARCH` / `CONVERT_TZ` の**キーワード引数はコンパイル時に検査**する | 実行時 throw は行評価の catch に飲まれて黙って NULL になるため（`AT TIME ZONE` と同じ扱い） |
-| `TEMPORARY VIEW` は IDB 保存・SQL エクスポートの対象外 | 一時表と揃える。「セッション限り」と言った以上、保存してはいけない |
-| `RESET ALL` は `read_only` に触れない | 外部公開時の保護を `RESET` で外せてしまうため。解除は `SET read_only = OFF` に限る |
+**53,519 件も 47,556 件も緑のまま**でした。見つけたのは乱択で、しかも既定の種
+（987654）では一度も当たらず、**種を 2 に変えた 1 回目**で出ました。
+種を固定していた（この版で直した #69）ことの実例です。
 
-### v1.32 — 特殊なクエリ構成の総当たりテストと、そこで出た欠陥の修正
+`test/fuzz.mjs` は種を選べるようになり（`all 12345` / `all random`）、
+落ちたときは再現用のコマンドを出します。同じ形の式を続けて書く検査を
+`test-suite-v74.js` の H 節（6 件）に足しました。
 
-「普通は書かないが書ける」形——深い入れ子・極端な幅・縮退したデータ・端の値・
-名前の衝突——を機械的に組み立てる約 8,800 件のテスト（`test-suite-v57.js` 〜 `v61.js`）を
-追加した回です。全体で 50,059 件になりました。
+#### 検査そのものの説明
 
-| 症状 | 直した内容 |
-| --- | --- |
-| **ビューに対して行コンストラクタで絞り込む**と（`SELECT ... FROM ビュー WHERE (a, b) IN ((1, 2))`）、「CTE の列リストが 2 個だが 3 列返る」という無関係なエラーになっていた。ビューを `FROM (SELECT ...)` へ展開したあと、続く `WHERE` を**派生表の別名**、その後ろの `(a, b)` を**列リスト**と読んでいた | 派生表の直後に来ても別名になり得ない語（`WHERE` / `GROUP` / `ORDER` / `JOIN` …）を別名として受けない |
+`docs/TESTING.md` を足しました。内訳・時間・どこで回っているか、そして
+**見ていないもの 4 つ**（分岐の網羅／検査の偏り／長時間のメモリ／他の時間帯での画面）
+を書いてあります。
 
-**追加したテスト**
+| 回すもの | 件数 | 時間 |
+|---|---|---|
+| 実ブラウザ | 53,519 | 56 秒 |
+| SQL だけ | 47,556 | 41 秒 |
+| 乱択 | 10,750 通り | 4 秒 |
+| 全部 | | **2 分ほど** |
 
-- **v57 深さと幅**: 派生表・CTE 連鎖・関数・括弧・`CASE`・副問い合わせを 1 段ずつ 80 段まで、
-  SELECT 項目・`IN` リスト・演算項・`WHEN`・`ORDER BY` キー・結合表数を 1 個ずつ 320 個まで掃引する。
-- **v58 縮退したデータと境界**: 0 行 / 1 行 / 全 NULL / 全同値 / 重複だらけ / 全部負 / 2 値だけ /
-  1 行だけ値あり など 11 通りの表 × 集約・まとめ方・`LIMIT` × `OFFSET` の 15 × 15 格子・
-  述語 42 種・並べ替え・結合・集合演算・ウィンドウ 18 種。期待値は JavaScript の模型から求める。
-- **v59 句とスコープの相互作用**: 副問い合わせを置ける 17 か所 × 7 形、名前の衝突、
-  句の同時使用、相関の位置、結合条件の特殊形、ウィンドウと `GROUP BY` / `QUALIFY`。
-- **v60 極端な値と型**: 桁あふれ・負のゼロ・整数の上限・極小、サロゲートペア・制御文字・
-  長大文字列、1900〜2999 年の日付、型の混在、JSON の特殊な形、丸めと精度。
-- **v61 実行条件の不変性**: 同じ 56 本のクエリを、索引 6 通り・行の挿入順 4 通り・
-  トランザクションの内外・ビュー / 一時表 / CTE 経由・式キャッシュが温まった状態で流し、
-  答えが 1 文字も変わらないことを確かめる。
+74 本のスイートのうち **34 本（5,963 件・約 11%）が実ブラウザ専用**です。
 
-### v1.31 — 「書き味」の総当たりテストで出た欠陥の修正
+#### 時間で判定する検査を安定させました
 
-同じ意味のクエリを**書き方だけ変えて**投げ、結果が 1 文字も変わらないことを確かめる
-約 11,200 件のテスト（`test-suite-v51.js` 〜 `v56.js`）を追加する過程で見つかった欠陥を直した回です。
-「整形したら答えが変わる」たぐいの、いちばん気づきにくい種類の不具合が並びます。
+`V21Pf incremental save beats full` は 1 回の計測で速さを比べていて、GC が挟まった
+ときに落ちていました（実際に「1 度落ちて 2 回通る」状態でした）。3 回測って中央値で
+比べます。主張は変えず、判定だけ安定させました。
 
-**整形しただけで黙って誤った値を返していたもの**
+#### 混ぜられない書き方を名指しします
 
-| 症状 | 直した内容 |
-| --- | --- |
-| `SELECT id, sal *\n2 + 1 AS x` のように **SELECT 項目を複数行で書くと式の前半が消えていた**（この例は全行が `3` になる）。別名を切り出す正規表現が先頭に固定されておらず、`.` が改行に一致しないため改行の後ろから一致していた | 先頭を固定し、任意の文字クラスで受ける |
-| **複数行に整形した `CASE`** が誤答していた。`THEN 'hi'\nELSE 'lo'` は WHEN 節が 1 つも取れず全行 `'lo'`、`ELSE 'lo'\nEND` は ELSE ごと消えて全行 `NULL` | `WHEN` / `ELSE` の切り出しを改行込みで受ける |
-| **`OVER (...)` の中で改行する**と「ウィンドウ関数は項目全体でなければならない」というエラー。`ORDER BY sal\nDESC` と書くと **`DESC` が黙って無視**されて並び順が変わっていた | ウィンドウ呼び出しと `PARTITION BY` / `ORDER BY` の切り出しを改行込みで受ける |
-| `GROUP_CONCAT(name ORDER\nBY id ...)` の `ORDER BY` が引数の一部として扱われていた | 2 語以上のキーワードは語の間の空白を `\s+` で照合する |
-| `WHERE 基底表の条件 AND 結合先の条件 OR 別条件` で**行が黙って消えていた**。述語の押し下げが「深さ 0 の `OR` があれば分割しない」保護を失っていた（同名メソッドが別ファイルで二重定義され、後から読み込まれる素朴な実装が上書きしていた） | 用途ごとに名前を分け、保護のある実装が使われるようにする |
-| `CONSTRAINT pk_x PRIMARY KEY (id)` と**名前を付けた主キー宣言**が列定義として解析され、`constraint` という幻の列が増えて表そのものが壊れていた（以後の `INSERT` が「列数と値の数が合わない」で通らない） | 名前付きの表制約として受ける（`UNIQUE` / `CHECK` / `FOREIGN KEY` は元から対応済み） |
-
-**実 DB では書けるのに断られていたもの**
-
-| 書き方 | 直した内容 |
-| --- | --- |
-| `COUNT(*) FILTER ( WHERE c)`（開き括弧の後ろに空白や改行） | 文の `WHERE` は括弧の深さ 0 のものだけを見る |
-| `ABS (x)` / `COUNT (\n *\n )`（関数名と開き括弧の間の空白）。「関数 ABS は存在しません。ABS の間違いでは？」という意味不明なエラーになっていた | 構文語（`IN` / `EXISTS` / `NOT` …）以外は空白を詰めてから写像する |
-| `name LIKE '%' \|\| key \|\| '%'` / `LIKE CONCAT('A', '%')` / `LIKE pat_col` / `LIKE ('A%')` | `LIKE` / `ILIKE` の右辺に式を書けるようにする（従来は文字列リテラルと副問い合わせのみ） |
-| `CAST(SUBSTRING(CAST(d AS TEXT), 1, 4) AS INT)`（2 段以上入れ子の `CAST`） | 括弧の対応を見て内側から畳む（深さ制限つきの正規表現をやめた） |
-| `WHERE x IS NOT DISTINCT FROM e.col`（相関副問い合わせの中） | 句の区切りでない `FROM`（`IS DISTINCT FROM` / `EXTRACT(… FROM …)` / `TRIM(… FROM …)`）を均してから外側参照を探す |
-| `FROM t, cte`（CTE をカンマ結合で並べる） | `FROM` 句の範囲を見て、カンマ区切りの項目も CTE として解決する |
-| `WHERE d BETWEEN '2021-01-01' AND '2022-12-31'`（結合先の表の列に対して） | 述語の押し下げで `BETWEEN … AND …` の `AND` を区切りと数えない |
-| `RANK() OVER (PARTITION BY c.tier …) … GROUP BY c.tier`（修飾名の区画） | 集計後の行には修飾なしの出力名しか無いので、修飾を落として解決する |
-| `OVER (ORDER BY SUM(x) DESC NULLS LAST)`（`GROUP BY` 結果に対する窓） | 末尾の `NULLS FIRST\|LAST` も外してから式を取り出す |
-
-**テスト側の整理**
-
-- 各スイートが同じ形で持っていた道具立て（テストの登録・結果の取り出し・値の比較・
-  文字列リテラルを避けた変換・模型作り・フィクスチャの片付け）を
-  [`js/tests/test-helpers.js`](js/tests/test-helpers.js) の `makeTestKit()` へ集約した。
-  **60 本中 45 本のスイートがこれを使う**形になり、同じ関数の写しが 400 行あまり消えている。
-  古いスイートは `const { T, check: push, err, t: fn } = makeTestKit('V20');` のように
-  元の呼び名へ別名を付けて受け取るので、本文はそのまま。
-  意図して違う実装（v16 の `sum`、v23 の `val`、v35 の `col`、v40 の `expectNear` など）は
-  各スイートに残してある。
-- 配列リテラルで定義を並べるスイート（`test-suite.js` / `v2`〜`v12` など）向けに、定型テストを作る
-  工場関数 `errCase` / `okCase` / `successCase` / `valCase` を同じファイルへ用意し、
-  **232 件**の「拒否されるべき文」「`Result: 'Success'` を返す文」を 1 行の呼び出しへ寄せた。
-  エラー文の照合規則（大小文字を無視した部分一致）が全スイートで揃う。
-- スイートを 1 本だけ回すランナー [`test/run-suite.mjs`](test/run-suite.mjs) を常設した
-  （`bun test/run-suite.mjs v51` / `all`）。SQL だけで完結するスイートはこれで数十秒、
-  1 本なら 1 秒前後で回るので、エンジンを触ったらまずこれ、最後に実ブラウザ、という順で使う。
-
-### v1.30 — コマンド全網羅テストで出た欠陥の修正
-
-実装済みコマンド（`SHOW FUNCTIONS` が返す関数 296 種と、文レベルの全コマンド）を
-機械的に総当たりする約 9,900 件のテスト（`test-suite-v43.js` 〜 `v50.js`）を
-追加する過程で見つかった欠陥を直した回です。回帰テストは `test-suite-v49.js`。
-
-**黙って誤った値を返していたもの**
-
-| 症状 | 直した内容 |
-| --- | --- |
-| `NULL AND FALSE` が NULL、`NULL OR FALSE` が FALSE になっていた（SQL では順に FALSE・NULL）。`AND`/`OR` を JS の `&&`/`||` へそのまま置き換えていたため、**左辺が NULL のときだけ**答が食い違う。`NOT` で包むと真偽が反転し、本来除かれる行が `WHERE` を通っていた | `__and3` / `__or3` を新設し、3 値論理として畳む。右辺は関数で受け取り、左辺だけで答が決まるときは評価しない（相関サブクエリを無駄に実行しない） |
-| `-1 BETWEEN 0 AND 10` が `-1`、`-1 IN (0,1,2)` が `-1` を返していた。左辺に符号・括弧・算術式を書くと真偽値ではなく数値が出る。`WHERE` では `-1` が真扱いになり行が通る | `BETWEEN` / `IN` の左辺を「被演算子を算術演算子でつないだ並び」として取る |
-| `SQRT(-1)` / `ASIN(2)` / `MOD(1,0)` / `EXP(1000)` などが **NaN・Infinity** を返していた。JSON では `null` に見えるのに `IS NULL` では捕まらず、`COUNT` には数えられて `SUM` には無視される | 非有限な数値は NULL へ揃える（実DBはどれも NULL）。`FLOAT` 列も桁あふれした値を受け付けない |
-| `ROUND(x, NULL)` / `TRUNC` / `TRUNCATE` が丸めた値を、`LEFT(s, NULL)` / `RIGHT` / `LPAD` / `RPAD` が空文字を返していた | 桁数・長さが NULL なら結果も NULL |
-| `DATE` と宣言した列が時刻まで保持し、読み出すと `'2024-03-15 00:00:00'` になっていた。`CAST(x AS DATE)` は日付だけを返すので、同じ日付が二通りの綴りで出ていた | `DATE` 列は格納時に日付へ丸め、読み出しも日付だけにする（時刻が要るなら `TIMESTAMP` / `DATETIME`） |
-| `INT` / `BIGINT` / `SMALLINT` の列が型検査を素通りし、小数も文字列も入っていた（`INTEGER` と綴ったときだけ検査されていた）。`VARCHAR` 列に `''` を入れると NULL になっていた（`TEXT` では `''` のまま） | 宣言型を正準名へ寄せてから検査する |
-| `COUNT(a, b)` が余分な引数を黙って捨て、`NTILE()` が全行を第 1 バケットにしていた。`WIDTH_BUCKET(1,0,10)` など引数個数表に無い関数は個数を間違えても NULL を返していた | `COUNT` とウィンドウ関数に引数個数の検査を入れ、引数個数表へ 60 種以上を追加 |
-| `TO_CHAR(ts, 'DD')` だけが NULL を返していた（`'DD-MM'` は通る）。`D` と `G` は数値書式の文字でもあるため、`'DD'` が丸ごと数値書式と判定されていた | 値が数値でなければ日付として整形する |
-| `CAST(x AS INTEGR)` のような綴り違いが**何も変換せずに成功**していた | 知らない型名は拒否する（`CREATE DOMAIN` / `CREATE TYPE` で定義した名前は基底型として通す） |
-| `INITCAP('a,b,c')` が `'A,b,c'`、`INITCAP('foo-bar')` が `'Foo-bar'` になっていた | 語の区切りを「英数字以外すべて」にする（PostgreSQL / Oracle と同じ） |
-| `BEFORE INSERT` / `BEFORE UPDATE` トリガーの `SET NEW.col = ...` が**何も起きていなかった**。左辺まで現在値へ置換され、意味のない文として捨てられていた | 代入として解釈し、これから書き込む行へ反映する |
-| `CREATE TABLE t (a INT, a INT)` が成功し、宣言より列の少ない表ができていた | 重複した列名を拒否する |
-| 0 件の `CREATE TABLE AS SELECT` / `SELECT INTO` が**列まで失っていた** | 0 行でも出力列名から列を作る |
-| `PARTITION BY CONCAT(a, CAST(x AS TEXT))` のように `OVER` 句が 2 段以上入れ子になると式が途中で切れていた。`OVER (ORDER BY CAST(x AS TEXT))` も「括弧が閉じていない」になっていた | `OVER (...)` の切り出しを括弧の深さで数える。`OVER` 内の `ORDER BY` 項目は空白で切らず、末尾の `ASC`/`DESC`/`NULLS ...` だけを外す |
-
-**誤りを知らせるようにしたもの**
-
-| 症状 | 直した内容 |
-| --- | --- |
-| 式の実行時エラーがすべて NULL へ丸められ、**意図して投げたエラーまで消えていた** | `__sqlError` を立てた例外と文の時間上限だけは丸めずに外へ出す |
-| `DATE_TRUNC('fortnight', d)` / `DATE_PART('dayofyear', d)` が黙って NULL を返していた | 単位名が誤っていれば、使える単位を並べて知らせる |
-| `DATEPART(bogus, d)` が「関数 DATEPART は存在しません。DATEPART の間違いでは？」という自分自身を候補に挙げるエラーになっていた | 単位名を名指しして知らせる |
-| `LAG(id)` を `OVER` 無しで書くと「列 lag が見つかりません」になっていた | ウィンドウ関数には `OVER` が要ると知らせる |
-| `INSERT INTO t (cols) WITH c AS (...) SELECT ...` が「1 行より多い」という的外れなエラーになっていた | `INSERT` の後ろに置いた `WITH` も展開する |
-
-### v1.29 — 総当たりテストで出た欠陥の修正
-
-「列 × 演算子 × 定数」で機械的に組んだ約 10,000 件の総当たりテスト（`test-suite-v36.js` 〜 `v41.js`）を
-追加する過程で見つかった欠陥を直した回です。回帰テストは `test-suite-v42.js`（44 件）。
-
-| 症状 | 直した内容 |
-| --- | --- |
-| `CROSS APPLY` / `LATERAL` の本体にある**文字列リテラルが失われ**、条件が実行時エラーになって「0 件」という誤答を返していた（数値だけの条件は正しく動くので気づきにくい） | 相関値の差し込みと本体の実行を同じ文字列表へ通す。差し込む値が文字列なら退避してトークンで置く |
-| `SELECT a.id AS id FROM a JOIN b ON …` が「列 id が曖昧」として拒否されていた。別名は出力名であって列参照ではない | 曖昧列の検査を「別名を外した式」に対して行い、`HAVING` / `ORDER BY` / `QUALIFY` では SELECT の出力名を検査対象から外す |
-| `GROUP BY` の結果に対して `ROWS` フレームが使えず、グループごとの累計（`SUM(SUM(v)) OVER (ORDER BY g ROWS UNBOUNDED PRECEDING)`）が書けなかった | 集計後の行に対しても `ROWS` フレームを評価する。`RANGE` / `GROUPS` はピア判定が要るため引き続き断る（文言も実態に合わせた） |
-| 0 件になった派生表・CTE が**列まで失い**、`SELECT SUM(v) FROM (SELECT v FROM t WHERE 偽) z` が「列 v が無い」になっていた | `SELECT` の結果に出力列名を持たせ、行が無くても列だけは作る |
-
-### v1.28 — 大型クエリを書いて当たった取りこぼしの修正
-
-1,700 件の大型クエリテスト（`test-suite-v34.js`）を書く過程で見つかった欠陥を直した回です。
-回帰テストは `test-suite-v35.js`（106 件）。
-
-**黙って誤っていたもの**
-
-| 症状 | 直した内容 |
-| --- | --- |
-| `LAG(x, n, default)` / `LEAD(x, n, default)` の**第 3 引数が無視され**、範囲外の行が既定値ではなく `NULL` になっていた | 既定値を式としてコンパイルし、パーティションの外に出た行で評価する（`IGNORE NULLS` 併用時・`GROUP BY` 結果に対する窓でも同じ） |
-| `GROUP_CONCAT(x, 'sep')`（SQLite 形）が区切り文字を**連結する値として**扱い `"\|,\|,\|"` を返していた | 第 2 引数を区切り文字として読む（`SEPARATOR` 構文・`STRING_AGG`・`LISTAGG` は従来どおり） |
-| `SUM(a, b)` のように 1 引数の集計へ余分な引数を渡すと、カンマ式として**最後の値だけ**が黙って使われていた | 引数がちょうど 1 個の集計は個数を検査して明示エラーにする |
-| `DATE(x) + 1` が `NULL` に落ちていた（`DATE '...' + 1` は正しく動くのに） | `DATE()` / `STR_TO_DATE()` / `MAKEDATE()` を日付を返す関数として日付演算の対象に加える |
-
-**実 DB では書けるのに断られていたもの**
-
-| 書き方 | 直した内容 |
-| --- | --- |
-| `SELECT region AS k … GROUP BY region ORDER BY region` | 出力名が別名に変わっていても、`SELECT` の元の式から別名へ読み替えて解決する。`OVER (PARTITION BY … ORDER BY …)` の中も同様 |
-| `SELECT v - LAG(v) OVER (ORDER BY id)` のように**式の一部**に書いたウィンドウ関数 | ウィンドウ呼び出しを隠し列へ切り出し、外側の式を行ごとに評価する（`ROUND(...)` / `COALESCE(...)` / `CASE` の中、複数のウィンドウの足し算も可） |
-| `ROUND(AVG(x) FILTER (WHERE c), 2)` / `HAVING COUNT(*) FILTER (...) > n` / 1 項目に 2 つの `FILTER` | `FILTER` を集計呼び出しの一部として切り出す。末尾の切り出しは括弧の対応で境界を決める（貪欲マッチで条件部が壊れていた） |
-| `SUM(v) FILTER (WHERE c) OVER (...) s`（`AS` を省いた別名） | 修飾を呼び出しの一部として飲み込み、`FILTER` をウィンドウ関数名と誤認しないようにする |
-| `CREATE TABLE t AS WITH … SELECT …` | CTE 付きの本体も CTAS として受ける（従来は CHECK 制約のエラー文になっていた） |
-| `GROUP BY GROUPING SETS (())` | 空のグループ化キー＝総計 1 行として扱う（`ROLLUP()` / `CUBE()` は従来どおり拒否） |
-| `WHERE JSON_OBJECT('a', id) IS JSON` | `IS JSON` の左辺が関数呼び出しのときは式のまま評価する |
-| `CROSS APPLY … CROSS APPLY …`（2 つ目が外側の列を見られない・同じ列名が上書きされる） | 実体化後も左側の別名を残し、右側の列名が衝突したら別名を付けて両方残す |
-| `FROM (SELECT …) z CROSS APPLY (… z.col …)` / 派生表の**中**の `APPLY`・`LATERAL` | 括弧の内側にある `APPLY` を先に展開し、左側が派生表の形でも別名と行を解決する |
-| `FROM ((SELECT …) UNION (SELECT …)) t` | `FROM` 直後の括弧の中が「枝を括弧で包んだ集合演算」なら枝の括弧を外して均す |
-
-### v1.27 — 「黙って壊す・黙って誤る」箇所の一斉修正
-
-12 の観点でエンジンと画面を監査し、**再現できた欠陥だけ**を直した回です。共通しているのは
-「エラーも警告も出さないまま、データを失うか、もっともらしい誤答を返す」という性質でした。
-
-**データを失う・原子性が壊れる**
-
-| 症状 | 直した内容 |
-| --- | --- |
-| 失敗した `REPLACE INTO` が **削除だけ**を残した | 削除を伴う `REPLACE` を暗黙セーブポイントで囲み、入れ直しが失敗したら消した行を戻す |
-| `TRUNCATE` が外部キーを一切見ず、子行を親の無い状態にできた（同じ `DELETE` は拒否されるのに） | 既定 `RESTRICT` で拒否、`CASCADE` で子表も空にする。自己参照は許可 |
-| `ROLLBACK` が `ON UPDATE CURRENT_TIMESTAMP` 列と生成列を戻さず、値が消える／古い値が残って **UNIQUE 違反の状態**になった | `UPDATE` の COW 対象を「その文が書き得る全列」へ拡張 |
-| AFTER トリガーの失敗で「文はエラーなのに変更は残る」 | トリガーを持つ表に限り適用区間を暗黙セーブポイントで囲い、失敗時に巻き戻す |
-| FK `ON UPDATE CASCADE` の波及値が子表の `CHECK` / `UNIQUE` / `NOT NULL` を通らなかった | 親を書く**前**に子側を検証（`skipFk` で FK だけ除外） |
-
-**問い合わせ・型の誤り**
-
-```sql
-EXPLAIN DELETE FROM t WHERE id = 1;   -- 以前: 計画ではなく本体を実行して行が消えた → 明示エラー
-SELECT * FROM a JOIN b ON a.id = b.typo_id;  -- 以前: 0 件（LEFT なら右側全 NULL）→ 列名エラー
-SELECT CONCAT(f, ' ', l) FROM t;      -- 以前: 列名が CONCAT(f, __STR_0__, l) → 書いたとおりの式
-SELECT (SELECT a FROM t) AS s;        -- 以前: 先頭行を黙って採用 → "more than 1 row"
-SELECT a FROM t WHERE a NOT IN (SELECT b FROM u);  -- u に NULL があると行を返していた → 空（標準どおり）
-SELECT AVG(x) FROM t;                 -- 以前: 常に小数2桁（0.000001 台が 0 に）→ 倍精度のまま
-SELECT SUM(flag) FROM t;              -- BOOLEAN / 数値文字列を 0 扱い → 1/0・数値として集計
-SELECT DATE('2024-03-15 23:30:00');   -- 以前: ローカル時刻解釈で 9 時間ずれた ISO 文字列 → '2024-03-15'
-SELECT HOUR('12:34:56');              -- 以前: NULL（自分が作った TIME 値を読めなかった）→ 12
-SELECT COUNT(*) FROM t WHERE ok = 1;  -- BOOLEAN 列で 0 件（`ok > 0` は真）→ 6 つの比較演算子が一致
-SELECT CHAR_LENGTH('😀');             -- 以前: 2、SUBSTRING は文字化け → コードポイント単位
-SELECT * FROM t WHERE a IN (SELECT a, b FROM t);  -- 余分な列を黙って捨てた → 列数エラー
-SELECT * FROM t WHERE;                -- 以前: 条件無しとして全行 → 構文エラー
-SELECT * FROM t WHERE SUM(b) > 5;     -- 以前: "Column 'sum' not found." → HAVING を案内
-CREATE TABLE t (v INT CHECK (v IN (SELECT id FROM p)));  -- 定義時の結果に凍結された → 定義時に拒否
-CREATE TABLE c (y INT REFERENCES p(x));  -- x が一意でないと CASCADE が生きた子を消した → 定義時に拒否
+```js
+db.query('SELECT * FROM t WHERE a = ? AND b = :b', [1]);
+// Parameter binding failed: the statement mixes '?' with named parameters
+// (found ':b' left over). Use one style for the whole statement.
 ```
 
-**トランザクション文**
+以前は「Malformed expression: a = 1 AND b = :b」という、何が悪いのか判らない
+構文エラーになっていました。文字列リテラルの中の `?` や `:name` は取り違えません。
 
-```sql
-ROLLBACK WORK;         -- 以前: 拒否した上にトランザクションを開いたままにした（最悪の取り違え）
-ROLLBACK TRANSACTION;  -- 同上。どちらも受理する
-RELEASE SAVEPOINT sp1; -- sp1 より後に作った sp2 も一緒に消える（SQL 標準）
+#### 安全面で書いていなかったこと
+
+`SECURITY.md` に足しました。
+
+- **読み取り専用は 2 段階**。`SET read_only = ON` は `SET read_only = OFF` で外せます。
+  外から触れる場所（`postMessage` / `iframe` / 利用者が SQL を書ける画面）では
+  `LuminaDB.readOnly(true, { lock: true })` を使ってください
+- **共有リンクに SQL が載ります**。URL の断片はサーバへ送られませんが、
+  受け取った人の閲覧履歴とチャットの本文には残ります。値を含む SQL は値ごと配られます
+- **保存の鍵の置き場と寿命**。同じ IndexedDB の `keys` ストアに、**取り出せない鍵**
+  として置きます。ブラウザのサイトデータを消すと鍵ごと消え、**控えはありません**。
+  守れるのは「同じ端末の別のアプリがファイルを覗く」形だけで、同一オリジンの
+  JavaScript からは読めます
+
+#### データを持っているだけの人に、入口がありませんでした
+
+ファイルを落とせる場所は「データ」画面を開いて「読み込み」タブへ切り替えた先の
+破線の枠だけでした。**その画面へ辿り着くには、落とせることを先に知っている
+必要がある**——順番が逆になっています。画面のどこへ落としても受けるようにし、
+表計算からコピーした**タブ区切りの貼り付け**も受けるようにしました
+（受けるのは「2 行以上あり、見出しが 2 列以上に割れ、本文の列数が揃うもの」だけ。
+ただの文章や SQL を貼っても開きません）。
+
+`.xlsx` を落としても黙って何も起きなかったので、「CSV で保存し直してください」と
+言うようにしました。並んでいた 2 つの「ファイルを選ぶ」も名前を分けました。
+
+#### 初回の画面に、操作が 55 個ありました
+
+そのどれから始めればよいかを言う文が 1 つもありませんでした（`Help` は
+**コマンドの一覧**であって使い方ではありません）。表が空のときの案内は
+よくできているのに、初回は見本データが入っているので**誰も見ません**。
+
+初回だけ短い帯を出します。**「あなたのブラウザの中だけで動きます。データは
+どこにも送られません」**と、`自分のデータを入れる` / `見本で試す` /
+`書き方を見る` の 3 つだけ。閉じたら二度と出ません。初回のエディタも 3 表の
+JOIN から 1 文にし、JOIN の見本は帯の「見本で試す」へ移しました（押せば実行まで
+進むので、読む前に動くものが見られます）。
+
+`Begin` / `Commit` / `Rollback` は畳みました。既定のままで全部動くので、
+初回から要る人はいません。実装や中身の名前もやめました（元の語は `title` と
+コマンドパレットの検索語に残してあります）。
+
+| 前 | 後 |
+|---|---|
+| 実行計画 | 試し読み |
+| ⧉ ワーカー | ⧉ 裏で実行 |
+| ER図 | つながり図 |
+| 辞書 | 列の一覧 |
+
+**初回に見えている操作 55 → 37 個。**
+
+#### ホバーを待っている操作がありました
+
+結果の表で、並べ替えの `⇅` と列の要約の `▾` は `opacity-0` で、**カーソルを
+載せるまで見えません**。触る機械にはホバーが無いので、そこに無いのと同じです。
+薄く出しておいて、近づいたら濃くします。
+
+「押せない」の表し方も変えました。`disabled` を立てると押しても何も起きないので、
+理由を知る手段が `title` だけになります——灰色のボタンにカーソルを載せて説明を
+読む人はまずいません。押せる形のまま残して、押されたら理由を言います。
+
+#### 危ない実行のあと、何が起きたかが残ります
+
+`WHERE` なしの全行更新の警告は、トーストと（**既定で閉じている**）コンソールに
+しか出ていませんでした。トーストを閉じたら、何が起きたかの記録が画面から消えます。
+結果の上に残るようにしました。
+
+参照されていない表は `DROP TABLE` で確認なしに消え、1 秒後には自動保存が
+確定させていました。`WHERE` なしの DML と同じ退避の仕組みへ載せました。
+**確認ダイアログは足しません**——「はい」を押す癖が付くだけで、戻せるほうが
+実際に助かります。
+
+取り消しは 1 段から **5 段**にしました。危ない文を 2 つ続けて流すと、1 段では
+1 つ目の退避が 2 つ目に上書きされ、最初の `DELETE` にはもう戻れませんでした。
+慌てているときほど続けて流すので、そこが効かないのは痛いところです。
+
+#### そのほか
+
+- いま見ている表を左の一覧で示します（`aria-current`。描き直しても残ります）
+- エラーは日本語の説明を英語の本文より先に出します（英語は技術的な詳細として下へ）
+- 保存状態の行を押すと、保存先と消える条件へ行けます
+- 結果の表が横スクロールできることを、縁の影で示します
+- 結果バーの 13 個のうち、毎回は使わない 5 つを「そのほか」へ畳みました
+
+#### 同じ引数の集約を、その数だけ走らせていました
+
+`SELECT SUM(f), AVG(f) FROM t` は `f` を 2 回走査し、そのうえで
+`LUMINA_EXACT_SUM`（十進の桁を読んで正確に足す）を 2 回呼んでいました。
+
+**値を集めるところだけ控えても速くなりませんでした。** 費用の主は和のほうで、
+そちらも控えて初めて効きました。20 万行、同じ回の中で「集約 1 個」を 1.00 として:
+
+| 問い合わせ | 前 | 後 |
+|---|---|---|
+| `SUM(f), AVG(f)` | ×1.45 | **×0.89** |
+| 同じ式の集約 4 つ | ×2.65 | **×0.86** |
+| `GROUP BY` ＋ `SUM, AVG` | ×4.58 | **×2.20**（`SUM` 単独と同じ） |
+| `SUM(f), SUM(id)`（別の式） | — | ×1.27（**共有しません**） |
+
+**値を共有する変更**なので、共有してはいけない形を厚めに固定しました——
+`DISTINCT` 付き・`FILTER` 付き・別の引数式はそれぞれ独立に走ること、
+群をまたいで持ち越さないこと、NULL しか無い群が NULL のままであること。
+
+#### 表の先頭を覗くのに、全件数えるのと同じだけかかっていました
+
+`LIMIT` の打ち切りは「行オブジェクトを組む手前」までは効いていましたが、
+**行ポインタを行数ぶん作るところ**は最後まで走っていました。
+
+| 5 万行 6 列 | 前 | 後 |
+|---|---|---|
+| `SELECT * FROM t LIMIT 10` | 8.1ms | **0.2ms** |
+| `SELECT * FROM t LIMIT 100` | — | 0.6ms |
+| （参考）`SELECT COUNT(*) FROM t` | 8.3ms | 変わらず |
+
+表を開いて先頭を見るのは画面でいちばん多い操作です。打ち切ってよい条件は
+狭く取りました——**間違えると黙って行が減る**ので、「先頭から k 個だけで
+確実に足りる」と証明できる形だけです（結合なし・WHERE なし・並べ替えなし・
+選択リストに括弧が 1 つも無い、など）。`ORDER BY` が付けば全件見ます。
+打ち切ってはいけない 9 形を検査で固定しました。
+
+#### 打ち間違いの助言が、文の頭にしか出ていませんでした
+
+```
+前:  SELECT id FROM t GROPU BY id   → Syntax error in FROM clause near 'BY id'.
+後:  SELECT id FROM t GROPU BY id   → … near 'BY id'. Did you mean 'GROUP'?
 ```
 
-**ブラウザ DB として足りなかったもの**
+`FORM` / `WEHRE` / `GROPU` / `ORDR` / `HAVNG` はどれも素通りしていました。
+最初に書いたときは**残りかすの先頭語**に助言を当てて、
+`FROM users WEHRE id = 1` に「Did you mean 'ON'?」を出しました——打ち間違えた語は
+**別名として食われていて**、残りかすは `id = 1` だったためです。
+**誤った助言は無いより悪い**ので、当てる先を「直前に別名として食われた語」に
+変えました。
 
-```sql
--- 相互参照する 2 表（社員↔部署）に初回の行を入れる／一括取り込みの逃げ道。
--- 1 に戻すとき全表を検査し直すので、不整合が黙って残ることはない（MySQL より厳しい）
-SET FOREIGN_KEY_CHECKS = 0;
-INSERT INTO dept VALUES (1, 100);
-INSERT INTO emp  VALUES (100, 1);
-SET FOREIGN_KEY_CHECKS = 1;
+#### 検査の名前がぶつかっていました
+
+失敗の報告は名前しか出しません。同じ名前が 2 つあると、**どちらのことか判りません**。
+静的に数えると `t('… ' + n + ')')` のような組み立てが重複に見えるので、
+**組み上がった名前**で数える検査を足しました（`Meta: test names are unique`）。
+11 件見つかって、全部直しました。
+
+あわせて、`fn` 形式のテストが返した文字列を失敗の理由として出すようにしました。
+これまで何を返しても「UI or Local Storage Test Failed」に潰れていて、
+**`fn` 形式は throw する以外に理由を伝える手段がありませんでした**。
+
+#### 索引の 13 行が版数しか語っていませんでした
+
+`test/INDEX.md` は「いつ入ったか」ではなく「どこで何を守っているか」から引くための
+索引ですが、78 行のうち 13 行は `v1.9 機能追加の回帰テスト` としか書いていません
+でした。中身を読んで書き直しました（例: `DECODE / NVL2 などの条件関数・日付・数値・
+文字列・実行ログ`）。見出しは各ファイルが自分で書いているので、直したのはそちらです。
+
+#### 名前を素で innerHTML へ入れていないか、lint が見ます
+
+表名を素で差し込んでいた 6 か所は直しましたが、**次に足す人が同じことをします**。
+`innerHTML` の代入の右辺だけを見て、`tbl` / `table` / `col` / `name` のような
+**データ由来の名前**が `escapeHtml` を通っていなければ落とします（#18）。
+
+最初に書いたときは「`innerHTML` の行から 40 行以内」を見て、少し下にある
+**SQL のテンプレート**（`SELECT * FROM ${table}`）を HTML と取り違えて誤検出を
+2 件出しました。誤検出のある検査は、そのうち誰も読まなくなります。
+
+#### そのほか
+
+- CSV の見出しが使えないときのエラーが、`shift()` の後の**データ行**を見せていました
+  （`column 1 gives ''`）。見出しを取り置き、書いてあった見出しと、そのまま渡せる
+  `columns` の値を出します
+- 差分保存の内訳（`saveStats`）が数字を持っているだけで画面に出ていませんでした。
+  「直近の保存は 5 表中 1 表だけを書きました。」を保存領域の行に添えます
+- 実行時のエラー文が英語なのは仕様ですが、そう書いてある場所が docs の中にしか
+  ありませんでした。リファレンスの入口に置きました
+
+#### コントラストを測る検査を入れたら、1 件見つかりました
+
+この検査を書いた動機は、**こちらが測り方を間違えたこと**です。`luminaSetTheme()` を
+呼んだ直後に測ると `transition-colors` がまだ動いていて、`getComputedStyle` は
+「途中の色」を返します。それで一度「Help が 1.96:1」という結論を出しかけました
+（実際は 7.56:1）。落ち着くのを待ってから測る、という手順ごと検査に固定しました。
+
+入れたら、本物が 1 件出ました。**実行ログの件数の札が、エラーのときだけ 3.76:1**
+でした（`bg-red-500` に白文字・10px。AA は 4.5:1）。
+
+```
+ログ n 行   bg-gray-700  + text-gray-200   8.33  ○
+警告 n 件   bg-amber-400 + text-amber-900  5.43  ○
+エラー n 件 bg-red-500   + text-white      3.76  ×  ← いちばん読ませたい札
 ```
 
-- **ディスク上のファイルとして開く / 保存する**（File System Access API）。サイドバーの
-  `Open File` / `Save` / `Save As`。IndexedDB はサイトデータを消すと失われ別端末へ持ち出せないので、
-  通常のアプリと同じ「開く→編集→上書き保存」ができる導線を追加しました。
-  未対応ブラウザ（Firefox / Safari / `file://`）ではダウンロードとファイル選択に自動で落ちます。
+「エラーがあります」と伝える札が、いちばん読みにくいという形でした。`bg-red-600`
+（4.90:1）へ変えました。
 
-**画面**
+#### 後から足したモーダルが、監視から漏れていました
 
-- **Tailwind CDN が読めないと 9 個のモーダルが全部開いた状態で積まれ、操作不能**だった
-  （オフライン・社内プロキシで実測）。`.hidden` を含む最小限のフォールバックを内蔵し、
-  読み込み失敗を知らせる帯を出すようにしました。CDN が生きているときの見た目は変わりません。
-- 複数文スクリプトが**別の文の結果を「答え」として表示**していた（末尾の SELECT が 0 件だと
-  途中の結果に落ちる）。末尾の結果セットを出し、結果セットが複数あるときは**タブで全部見られる**ように。
-- `SELECT note AS Result FROM t` のように `Result` という別名の列があるだけで、
-  書き出し・コピーの 5 ボタンが理由も出さず無効化されていた（判定を結果の形に統一）。
-- 補完が `t.` の後ろで何も出さず、無関係な表の列を混ぜていた。修飾子付きはその表の列だけ、
-  修飾子なしは「この文の表の列 → 表名 → キーワード」の順に並べます。
-- 編集可セルのダブルクリックで、詳細モーダルが開いた編集欄に被さって入力が失われた。
-- セルの**文字列内容**で成功/失敗色を塗っていたため、`record deleted by ops` のようなただのデータが
-  緑に、`customer not found in CRM` が赤地になっていた。結果の形で判定するようにし、
-  `NULL` / 文字列 `'null'` / 空文字を `[NULL]` / `null` / `[empty]` で区別します。
+モーダルの一覧は宣言（`role="dialog"`）から集める作りにしてありますが、
+**class の変化を観測する側だけが、読み込み時に居たものへ固定**されていました。
+後から DOM へ足したモーダルは、Esc も閉じ込めも背景の inert も効きません——
+「登録し忘れで 1 枚だけ挙動が違う」という、この作りが避けたかった状態そのものです。
+`body` 全体を見て、足されたら一覧へ入れて観測も始めます。
 
-**後半（v32 で「未着手」としていた項目）**
+#### 無印のグローバルに歯止めを置きました
+
+この画面を開くと `window` に **515 個**増え、`lumina*` が付いているのは 104 個だけです。
+残り 411 個は無印で、251 個は `saveDB` `loadDB` `showToast` `escapeHtml` `setLang`
+`applyTheme` `formatSql` `addTab` のような短い一般名です。埋め込んだ先と名前が
+ぶつかると、**後から読まれた側が黙って勝ちます**。
+
+411 個を今すぐ改名することはしません（呼び出し側が数千か所あります）。
+**増えないようにします**（lint #17）。上限を超えたら、`lumina` を前置するか、
+意図して増やしたのなら上限を上げる——どちらも意識的な行為になります。
+
+#### 「推定」を名乗る数字が 2 つありました
+
+`SHOW STATUS` の `est_memory_kb` は**確保済み容量**で数え、`SHOW TABLE STATS` の
+`estimated_bytes` は**入っている行数**で数えます。容量は倍々で伸びるので、
+実測で 50,031 行のとき **5,984KB と 2,409KB**、2.5 倍ずれました。どちらも正しく、
+測っているものが違います。片方だけ見て「見積もりが合わない」と読まれないよう、
+両方のコードと [PERFORMANCE.md](docs/PERFORMANCE.md) に何の数かを書きました。
+
+#### 英語の玄関が、日本語の部屋へ通じていました
+
+`README.en.md` からの文書へのリンク 21 本が、すべて日本語のみの文書を指していました。
+採用してよいか決めるのに要る 3 つを訳しました。
+
+| 訳した | 何のため |
+|---|---|
+| [SECURITY.en.md](SECURITY.en.md) | `unsafe-eval`・値の渡し方・保存データ・**控えは信頼できない入力** |
+| [docs/LIMITS.en.md](docs/LIMITS.en.md) | 規模・SQL・保存・速さ・見ていないもの・直さないもの |
+| [docs/API.en.md](docs/API.en.md) | エンジン 17 個と画面まわり込み 60 個の別 |
+
+残りは日本語のままですが、`README.en.md` のリンクに **JA** を添え、
+「どれが英語か」の表を置きました。**黙って日本語の部屋へ通す**のをやめる、
+というのがここの目的です。
+
+#### 失敗の印が `OTHER` に寄せ集まっていました
+
+`errorCode` は機械が読むためのものなのに、「関数がありません」「集約を入れ子にした」
+「`ORDER BY` の位置が範囲外」「副問い合わせの列数が合わない」が全部 `OTHER` でした。
+分岐したくても分岐できません。
+
+| 問い合わせ | 前 | いま |
+|---|---|---|
+| `SELECT SUM(COUNT(*)) FROM t` | `OTHER` | `AGGREGATE` |
+| `SELECT * FROM t WHERE COUNT(*) > 1` | `OTHER` | `AGGREGATE` |
+| `SELECT nosuchfn(1)` | `OTHER` | `ROUTINE_NOT_FOUND` |
+| `ORDER BY 99` | `OTHER` | `LIMIT` |
+| `LIMIT -1` / `OFFSET -1` / `LIMIT 1+1` | `OTHER` / 素通り / SYNTAX | `LIMIT` |
+| `FROM t a JOIN t a` | （通っていた） | `SYNTAX` |
+| `IN (SELECT id, name ...)` | `OTHER` | `TYPE` |
+| 細工した控えの復元 | （通っていた） | `INVALID_BACKUP` |
+
+`ROUTINE_NOT_FOUND` は綴りの取りこぼしでした——`'X' not found` は拾うのに、
+関数だけ `'X' does not exist` と書いてあって当たっていませんでした。
+
+#### `GROUP BY` に無い列を選べることを書いていませんでした
 
 ```sql
--- 修飾なしの曖昧な列名を拒否する（MySQL 1052 / PostgreSQL / SQLite と同じ）。
--- 従来は「最初に見つかった表」を黙って採っていた。SELECT / WHERE / ON / HAVING /
--- QUALIFY / ORDER BY のいずれでも検出する
-SELECT SUM(amount) FROM orders o JOIN payments p ON o.id = p.id;
---> Column 'amount' is ambiguous: it exists in orders and payments. Qualify it ...
-
--- 組み込み関数の引数個数を検査する（従来は黙って NULL / 変な値 / 列そのものが消えた）
-SELECT ABS();      --> Incorrect parameter count ... 'ABS': got 0, expected 1
-SELECT POWER(2);   --> ... 'POWER': got 1, expected 2
-SELECT ABS(POWER(2));  -- 入れ子も個別に検査する
--- EXTRACT(YEAR FROM d) / CAST(x AS INT) / TRIM(BOTH ' ' FROM x) のように
--- キーワードで引数を区切る綴りは対象外（誤って弾かないため）
-
--- 16 進リテラル。従来はこの綴りを知らず、ソーステキストがそのまま列へ入っていた
-SELECT X'48656C6C6F';        --> 'Hello'（MySQL と同じく UNHEX と同義）
-SELECT HEX(X'48656C6C6F');   --> '48656C6C6F'（往復する）
-SELECT X'4';                 --> Invalid hex literal: odd number of digits
-
--- ALTER TABLE ADD CHECK の 3 値論理。NULL を含む行を違反と判定していたため、
--- INSERT では通る制約を後から付けられなかった
-ALTER TABLE t ADD CONSTRAINT c CHECK (a < 100);   -- a に NULL があっても通る
-
--- DECIMAL(p,s) / VARCHAR(n) を格納時にも適用する（従来は宣言が単なる飾りだった）
-CREATE TABLE m (price DECIMAL(10,2), code VARCHAR(3));
-INSERT INTO m VALUES (123.4567, 'abc');   --> price は 123.46（CAST と同じ丸め）
-INSERT INTO m VALUES (1, 'abcdefgh');     --> Data too long for column 'code'
+SELECT k, v FROM t GROUP BY k;     -- v は群の先頭行のもの
+SELECT name, COUNT(*) FROM users;  -- name は表の先頭行のもの
 ```
 
-- **EXPLAIN の充実**: 各段に行数の見積り列 `Rows` が付き、`DISTINCT` / `WINDOW` /
-  `AGGREGATE` の段が出るようになりました。派生表・CTE は内部名 `__tmp_16026` ではなく
-  `<derived table>` / `CTE 'c'` と表示され、`Details` に内部トークン `__STR_0__` が漏れません。
+MySQL の既定と同じで、PostgreSQL ならエラーです。**黙って任意の 1 行を返す**という
+意味なので、[DIVERGENCES.md](docs/DIVERGENCES.md) に書きました。断る側へ寄せると
+既存の問い合わせが一斉に落ちるため、ふるまい自体は維持します。
 
-**述語の押し下げ（この回で最大の性能改善）**
+#### 保存領域への接続を 1 本にしました
 
-`WHERE` のうち「基底表の列だけを見る条件」を、結合の**前**に適用するようになりました。
-従来は必ず結合の後に評価していたため、絞り込みが効く問い合わせでも全行を結合していました。
+`initDB()` は呼ばれるたびに `indexedDB.open()` していました（呼ぶ側は 5 か所。
+自動保存は数秒おきに通ります）。開いた接続を閉じてもいません。積み上がること自体より
+重いのは、**版を上げた日に別のタブが固まる**ことです。IndexedDB は「古い版の接続が
+開いたままだと、新しい版の `open` は待つ」仕様で、その待ちは `onblocked` でしか
+観測できません。無ければ `await` が永久に返らない——保存も読み込みも、何も言わずに
+返ってこない状態になります。
 
-```sql
--- 20 万行 × 20 万行。a.id < 200 は 200 行しか通らない
-SELECT COUNT(*) FROM big a JOIN big b ON a.k = b.k WHERE a.id < 200;
--- 変更前: 5,004ms ／ 変更後: 21ms（237 倍）
--- 同じ意味を派生表で書いた場合（18ms）とほぼ同じになりました
+接続は 1 本に保ち、`onblocked` と `onversionchange` を置きました。前者は
+「ほかのタブを閉じてください」と出し、後者は**こちらから場所を空けます**
+（閉じないと相手が固まる）。接続が落ちたら掴んだ参照も捨てます。
+
+#### macOS で「Ctrl」と案内し続けていました
+
+キーの受け側は 24 個ぜんぶ `metaKey` を見ています（Cmd + Enter は前から効きます）。
+合っていなかったのは**表記のほう**で、「Ctrl +」の直書きが 146 か所、Cmd / ⌘ は
+1 か所しかありませんでした。
+
+146 か所を書き換えて回るのは選びませんでした。原文（日本語）は英語辞書のキーその
+ものなので、そこへ機械ごとの分岐を入れると辞書が機械の数だけ要ります。代わりに、
+**描き終わったあとに `<kbd>` と `title` / `aria-label` の中の「Ctrl」「Alt」だけを
+差し替えます**（`js/ui/platform-keys.js`）。言語を切り替えると原文が書き戻るので、
+`i18nRerender` の一覧に載せて掛け直します。macOS 以外では何もしません。
+
+#### 狭い画面で、実行ボタンが画面の外にありました
+
+幅 375px（iPhone の縦）で測ると、実行ボタンの右端が x=397 にありました。
+**いちばん押すボタンが押せない**状態です。外側の箱は折り返す設定でしたが、
+実行まわりを束ねている内側の箱が `nowrap` のままでした。
+
+#### 届かない分母を出していました
+
+```
+前:  50 / 50,000 件を表示（画面に出す件数 100 まで）
+後:  50 / 100 件を表示（全 50,000 件中）
 ```
 
-`RIGHT` / `FULL JOIN` では未マッチ行の扱いが変わるため押し下げません。深さ 0 に `OR` がある式、
-相関サブクエリを含む条件も対象外です。`EXPLAIN` は `FILTER (pushed down)` として区別して表示します。
-押し下げの前後で結果が変わらないことは、4 種の結合 × 22 種の条件＋3 表結合・集計・DISTINCT・LIMIT の
-**98 通りを変更前のエンジンと突き合わせて 0 件差分**であることを確認しています。
+表示件数の設定が 100 なら、どれだけスクロールしても 100 までしか増えません。
+届かない 50,000 を分母に置いて、届く 100 のほうを括弧へ入れていました。
+数えているものが 2 つあるなら、進む先を分母に置きます。
 
-**そのほかこの回で見つけて直したもの**
+#### Node で読めるかを誰も確かめていませんでした
 
-```sql
--- 空の表（または絞り込みで空になった結果）では式が一度も評価されないため、
--- 列名の誤りが「エラーではなく 0 件」になっていた
-SELECT nosuchcol FROM empty_table;   --> Column 'nosuchcol' not found.
+`package.json` は `engines.node >= 18` と書いているのに、CI は bun しか回して
+いませんでした。「Node 18 で動く」は誰も確かめていない約束です。Node 18 と最新の
+2 つで、`import`（ESM）と `require`（CommonJS）の両方を通すようにしました。
 
--- ダブルクォートは文字列リテラルなので表名にならないが、内部トークンが露出していた
-SELECT * FROM "some table";
---> Table 'some table' not found. (Note: "..." is a string literal ... )
+`bun tools/bench.mjs` も CI に載せました。**落とすためではありません**——CI の機械は
+手元より遅く回ごとにぶれるので、しきい値を置くと嘘の赤が出ます。記録が残ることに
+意味があります（`PERFORMANCE.md` の数字が現実から離れたときに、いつからかが判る）。
 
--- ALTER TABLE ADD CHECK が NULL 行を違反と判定していた（INSERT では通るのに）
-ALTER TABLE t ADD CONSTRAINT c CHECK (a < 100);
+版数は `package.json` と `LUMINA_VERSION` の 2 か所にあり、突き合わせが
+ありませんでした。lint が見ます（#16・16 種類に）。
+
+#### 書いていなかったこと
+
+`SECURITY.md` に 2 つ足しました。**控えのファイルは信頼できない入力である**ことと、
+**この画面の CSP は飾りではない**こと（上の穴が「HTML は入ったが実行されなかった」で
+済んだのは CSP が止めたからで、`'unsafe-inline'` を足すとそれが無くなります）。
+同じ DB を複数のタブで開いたときの規則——**後から保存したほうが勝つ**、行単位の統合は
+しない、既定では読み込み直さない——も表にしました。
+
+#### 外から来た控えを、外から来たものとして扱っていませんでした
+
+控えのファイルは人づてに渡ります。`restoreBackup` はそれを検査せずに読んでいたので、
+細工した控えを渡すと `x<img src=x onerror=...>` という**名前の表**を作れました。
+画面の一覧は表名を innerHTML へ入れるので、**その要素は実際に DOM へ入ります**
+（実行は CSP が止めました。つまり止めていたのが CSP 1 枚だけ、という状態です）。
+しかも一度入ると `DROP TABLE` が同じ名前検査で弾くので**消せません**。
+
+断るのは入口（`importFromIDB`）にしました。復元は DB を置き換える操作なので、
+使えない名前が 1 つでもあれば**丸ごと断ります**（一部だけ入れるほうが危ない。
+断ってもファイルは手元に残ります）。保存領域からの読み込みだけは断らず、
+その表を飛ばして名前を控えます——既に汚れた領域を全損にしないためです。
+飛ばしたことは黙らずに知らせます（次の自動保存で保存領域からも消えるので、
+消える前に言う必要があります）。
+
+画面側でも表名を `escapeHtml` に通しました。入口を塞いだあとも、
+**3 つ離れた層にある識別子の規則に寄りかかる**書き方は残るからです。
+
+#### CSV がカンマ区切りだと決めつけていました
+
+`importCSV` / `inspectCSVHeader` はカンマ決め打ちで、**独・仏ロケールの Excel が
+書く `;` の CSV**、TSV、縦棒区切りは 1 列に潰れていました。しかも潰れた 1 列を
+`usable: true` と返すので、呼び手が確かめても緑に見えます。取り込み画面には
+自動判定があったので、**同じファイルで画面と API の結果が違う**状態でした。
+
+判定は 1 本にまとめて API 側へ置き、画面もそれを呼びます。画面にあった
+「1 行目の区切り文字を数える」判定は、**見出しにだけ区切り文字が入っている形**
+（`a;b` という見出しで本文は 1 列）に騙されます。候補ごとに実際に解析して、
+見出しが 2 列以上に割れ、かつ本文の列数が過半数で揃うものだけを採ります。
+区切りを明示して 1 列に潰れたときは、割れる候補を `delimiterHint` で添えます。
+
+#### `LIMIT` と `OFFSET` が黙って読み替えていました
+
+| 書いたもの | 前 | いま |
+|---|---|---|
+| `LIMIT 2.5` | 黙って 2 件 | 2 件 ＋ 警告 `LIMIT_TRUNCATED` |
+| `OFFSET 1.5` | 黙って 1 | そのまま ＋ 警告 `OFFSET_TRUNCATED` |
+| `OFFSET -1` | 素通り（0 扱い） | エラー |
+| `LIMIT -1` | エラー | エラー（変わらず） |
+| `LIMIT 1+1` | `Syntax error in FROM clause near '+1'` | `LIMIT takes a plain number or ALL` |
+
+`LIMIT -1` を断っておきながら `OFFSET -1` は素通りさせていました。`LIMIT 1+1` は
+`1` だけを食って `+1` を残し、その残りが FROM 句の判定へ落ちるので、
+**無関係な場所を指すエラー**が出ていました。
+
+#### 同じ別名を 2 回書けてしまいました
+
+```
+SELECT * FROM t a JOIN t a ON 1 = 1
 ```
 
-**この回で意図的に残したもの**
+これが 25 行（5 × 5）を返しながら、**列は左側の 3 つだけ**という結果になっていました。
+右側の表は結合には効いているのに、どの列も名指しできません。MySQL も PostgreSQL も
+`Not unique table/alias` で断ります。同じようにしました。
 
-- クエリのキャンセル（実行中の停止）。エンジンは同期実行なので、真の中断には Worker 経路への
-  移行が必要です。現状の歯止めは「1 文あたりの実行時間の上限」（既定 30 秒）。
-- 空集合の `SUM` / `AVG` が `0`（標準は `NULL`）。既存の仕様として記録済みで、
-  PIVOT の空セルもこの挙動に依存しているため変更していません。
-- `X'..'` は「バイト列そのもの」ではなく `UNHEX()` と同義の文字列として扱います
-  （BLOB 型を持たないため）。ASCII 範囲では `HEX()` と往復しますが、
-  0x80 以上のバイトは UTF-8 として復号されるので、生バイトの保存には向きません。
+#### ワーカーへ逃がすと答えが変わりました
 
-### v1.26 — 区切り識別子 / GROUPING SETS の入れ子 / ダンプの完全性
+`sync()` は**表だけ**を送っていました。ワーカー側は新しいエンジンなので設定は既定のまま——
 
-v1.25 で「未対応」と書いた 2 件を片付け、あわせて SQL ダンプの欠損を直しました。
+```
+SET division_by_zero = error;  SELECT 7/0;
+    本体     エラー（DIVISION_BY_ZERO）
+    ワーカー  NULL                 ← 同じ問い合わせ・違う答え
 
-```sql
--- 1. バッククォートで囲めば予約語も識別子として使える（MySQL 形式）
-CREATE TABLE t (`order` INTEGER, `select` TEXT);
-SELECT `order`, `select` FROM t WHERE `order` = 1;
--- v1.25 までは素通しで、`order` という名前の列が作られたり
--- `col name` が `col で切れたりしていた（黙って壊れる）
-CREATE TABLE t (`col name` INTEGER);   -- 識別子として使えない名前は明示エラー
-CREATE TABLE "my tbl" (a INT);         -- ダブルクォートは文字列。バッククォートを使うよう案内する
-
--- 2. GROUPING SETS の中に ROLLUP / CUBE / 入れ子の GROUPING SETS を書ける
-SELECT a, SUM(v) FROM t GROUP BY GROUPING SETS (ROLLUP(a));
-SELECT a, b, SUM(v) FROM t GROUP BY GROUPING SETS ((a,b), ROLLUP(a));
--- v1.25 までは "Function 'ROLLUP' does not exist." になっていた
+SET @greeting = 'hi';  SELECT @greeting;
+    本体     'hi'
+    ワーカー  NULL
 ```
 
-**3. SQL ダンプがスキーマの完全なバックアップになった。** `Export SQL` は表・データ・索引・ビュー・
-シーケンスしか書き出しておらず、**トリガー・ユーザー定義関数・プロシージャ・コメントを黙って捨てて**いました。
-これらも出力し、索引は登録した名前で書き出します（PRIMARY KEY / UNIQUE 由来の暗黙索引は重複して出しません）。
-書き出したダンプがそのまま空の DB へ流し込めることをテストで固定しています。
+画面には「ワーカーで実行」のボタンがあります。押すと答えが変わる状態でした。
+0 除算の設定・ユーザー変数・外部キー検査・セッション設定を一緒に送ります。
+写しが古いかどうかを見る指紋にもセッションを入れました（設定だけ変えたときに
+指紋が動かないと、古い設定のまま答えます）。
 
-**画面: 表の右クリックメニュー。** これまで SQL を手で書くしか到達手段の無かった操作をツリーから辿れます
-— データを見る（先頭100行）／件数を数える／DDL を表示／列の一覧／列プロファイル／スキーマを編集／表名をコピー／表を削除。
-削除だけは実行せずエディタへ下書きします（取り返しがつかないため）。
+#### 型が実物から 37 個ぶんずれていました
 
-### v1.25 — 算術の NULL 伝播 / 日付型の分離 / ウィンドウの既定フレーム
+`window.LuminaDB` の公開メンバーは 60 個ありますが、`types/luminadb.d.ts` の
+`LuminaDBAPI` は 23 個しか宣言していませんでした。`rows()` `row()` `value()`
+`pluck()` `csv()` `explain()` `prepare()` `backup()` `restoreBackup()` `subscribe()`
+`migrate()` `snapshot()` `eachBatch()` `cursor()` … **実在するのに型エラーになる**
+メソッドが 37 個あったことになります。
 
-v1.24 で「未着手」と明記した 3 件を片付けた回です。いずれも **エラーにならず値だけが違う** 種類の不具合でした。
+原因ははっきりしていて、lint の #12 が「`types/luminadb.d.ts` にも足してください」と
+**文言で頼んでいるだけ**で、検査していませんでした。頼むのをやめて数えます
+（#15）。両方向を見るので、型にあって実物に無いものも落ちます。lint は 15 種類に。
 
-```sql
--- 1. 算術も NULL を伝播する（v1.24 までは JS の挙動で NULL が 0 になっていた）
-SELECT amt * qty, amt - qty, -qty FROM s;   -- qty が NULL の行はすべて NULL
-SELECT AVG(amt*qty), MIN(amt*qty), COUNT(amt*qty) FROM s;
---   旧: 366.67 / 0 / 3   ← NULL 由来の 0 が最小値に選ばれ、平均の分母にも数えられていた
---   新: 550    / 200 / 2
-SELECT 10 / 0, 10 % 0;    -- 旧: Infinity / NaN → 新: NULL（MySQL と同じ）
+#### 英語表示でも、説明の吹き出しだけ日本語で残っていました
 
--- 2. DATE は「日付だけ」、DATETIME / TIMESTAMP は「日付＋時刻」
-SELECT CAST('2026-01-02 13:45:00' AS DATE);       -- 2026-01-02（旧: 時刻が残っていた）
-SELECT CAST('2026-01-02 13:45:00' AS DATETIME);   -- 2026-01-02 13:45:00
-SELECT CAST(at AS DATE) AS d, COUNT(*) FROM events GROUP BY CAST(at AS DATE);  -- 日次集計が成立する
--- 比較は「文字列の並び」ではなく時刻で行うので、表記が違っても同じ瞬間なら一致する
-SELECT DATE '2026-01-02' = TIMESTAMP '2026-01-02 00:00:00';   -- true
+`data-i18n-skip` は「**中身の文字**は JS が描き直すので触るな」という印です。
+ところが走査はその要素で丸ごと引き返していたので、印の付いた入れ物（68 個）の
+**下にある `title` / `placeholder` / `aria-label` が枝ごと**訳から漏れていました。
 
--- 3. ORDER BY だけを書いた OVER 句の既定フレームは RANGE ... CURRENT ROW（SQL 標準）
-SELECT day, SUM(amt) OVER (ORDER BY day) FROM sales;
---   旧: 10, 30, 35（行単位＝ROWS 相当。同じ日の途中経過が出ていた）
---   新: 30, 30, 35（同じ並び順の行はまとめて同じ値）
--- パーティション全体が欲しいときはフレームを明示する（実DBと同じ作法）
-SELECT LAST_VALUE(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t;
+英語表示にしたときに日本語のまま残る属性は、表と結果を出した状態で **135 個**。
+そのうち大半は辞書に訳が入っていて、使われていないだけでした。検索欄・置き換え欄・
+表の一覧・エディタタブ・コマンドパレットの候補——**読み上げが読む名前**が
+そこに含まれます。文字だけを飛ばし、属性は印の内側でも集めるようにして
+**135 → 11** になりました。残りは言語切り替えボタン自身の説明（両言語併記）と、
+結果の列見出しのように描き直しが要るものです。
+
+#### 言語を切り替えたときの描き直しが、2 か所だけ空振りしていました
+
+`i18nRerender()` は 14 個の描画関数を**名前で**呼びます。まだ読み込まれていない
+段階でも落ちないよう `typeof window[fn] === 'function'` で守ってありますが、
+`renderConsole` と `renderEditorTabs` は**そういう名前のグローバルが存在せず**、
+そのガードに守られてずっと黙って飛ばされていました（実体は console.js の中の
+関数と、`renderTabs`）。実行ログとエディタタブだけが日本語のまま残る原因です。
+名前で呼ぶ以上、**呼べなかったことは何も言わずに済んでしまいます**。
+
+#### macOS で Ctrl + ` だけが効きませんでした
+
+ショートカットは 24 個あり、`metaKey` を見る作りになっています。
+`js/ui/console.js` の 1 か所だけが `ctrlKey` しか見ておらず、
+macOS では**コンソールの開閉だけ**が効きませんでした。
+
+#### 自動保存がコンソールを埋めていました
+
+数秒おきに `console.log("Database auto-saved.")` を出していました。
+利用者が自分のログを読むときに邪魔になるうえ、その 1 行だけが英語の直書きでした
+（`idbT()` を通っていない）。「いつ書けたか」は画面の保存状態に出ているので消しました。
+
+#### ワーカーで例外が飛んだときだけ `errorCode` が落ちていました
+
+エンジンの失敗には機械が読む印（`errorCode`）が付きます。**普通の失敗は
+`{ error, errorCode }` という結果として返る**ので、ワーカー越しでも印は無事でした。
+落ちていたのは、それとは別に**本当に例外が飛んだ経路**だけです。
+構造化複製では Error の独自プロパティが渡らないので、ワーカー側で別に載せ、
+メイン側で付け直します。いまのところ稀にしか通らない経路ですが、
+「実行した場所で失敗の形が変わる」という差は残さないほうがよいので直しました。
+
+#### CI が 7 本中 4 本しか回していませんでした
+
+`test/timezone.mjs`（時間帯 6 つ）・`test/esm-smoke.mjs`（配る形）・
+`test/no-network.mjs`（通信ゼロ）は、書いたきり CI に載っていませんでした。
+どれも数秒〜十数秒なので、ブラウザの用意を使い回して同じジョブに載せました。
+
+さらに **乱択の種を回すようにしました**。ここが既定の種 1 本だけだったあいだ、
+CI は「種を変えたときだけ出る壊れ方」を**構造的に踏めません**でした。この版で
+見つけた `__divCfg`（式が 2 回目に前回の答えを返す）は、既定の種では一度も
+当たらず種 2 の 1 回目で出たものです。緑のまま壊れていた期間がありました。
+種は固定値（1 / 2 / 3）にしてあります——落ちた回を手元でそのまま再現できます。
+
+同じジョブに `concurrency` を付けました。続けて push したとき、結果を使わない
+古い回が最後まで走っていました。
+
+ci.yml の注記から**件数を消しました**。「必ず古くなるので直すときは README も」
+という注意書きごと古くなっていた（47,451 / 53,413 と書いてあった）ので、
+件数は生成物のほうだけに置きます。
+
+#### 索引の前書きだけが止まっていました
+
+`test/INDEX.md` は生成物ですが、表のすぐ上の「スイートは入った順（`v2` … `v73`）」
+だけが手書きでした。表は動くのにその 1 行が止まり、v75 まであるのに v73 と
+書いてある状態です。ここも数えて埋めるようにしました（いまは `v2` … `v75`、
+全 78 本・4,669 件）。
+
+#### 名前の無い入力と、通さずに publish できる状態
+
+名前を訊くモーダルの入力に読み札が無く、読み上げでは「編集テキスト」としか
+言われませんでした。見出しと注記を結び付けてあります。隠してあるファイル入力
+2 つにも名前を付けました。`package.json` には `prepublishOnly` が無く、
+`check` も `lint` も通さずに publish できました。`files` からは
+`CHANGELOG.en.md` が抜けていました。
+
+#### lint が 14 種類に
+
+`14. HTML の閉じ忘れ` を足しました。`LuminaDB.html` は 1,300 行・500 要素超で、
+閉じ忘れた `div` はブラウザが黙って直すので、画面が崩れて初めて気づきます。
+
+---
+
+#### 制限を 1 ページに
+
+採用してよいか決める人が、README の末尾・`DIVERGENCES`・`SECURITY`・`PERFORMANCE` を
+渡り歩かないと全体像を掴めませんでした。[docs/LIMITS.md](docs/LIMITS.md) に
+**規模・動く場所・SQL・保存・速さ・検査で見ていないもの・直さないと決めたもの**を
+1 ページで並べ、詳しい理由へのリンクを添えました。
+
+#### 変更履歴が長すぎました
+
+52 版で 3,590 行あり、開いても最新の版に辿り着けませんでした。直近 3 版だけを
+`CHANGELOG.md` に残し、49 版ぶんを `docs/CHANGELOG-archive.md` へ移しました。
+`CONTRIBUTING.md` に「4 版目を足すときは、いちばん古いものを移す」と書いてあります。
+
+#### 見本の CSV が LF になっていました
+
+`examples/*.csv` は「Excel が書く CSV」に合わせて CRLF で作ってあるのに、
+`.gitattributes` が LF へ均していました。**その CSV が示そうとしていたこと自体を
+黙って打ち消していた**ので、`-text` を付けて byte のまま保つようにしました。
+
+#### 転んだ経路で一時表が残らないこと
+
+`PIVOT` / 派生表 / CTE / `APPLY` / `VALUES` / `information_schema` は、どれも
+`__tmp_` の一時表へ実体化してから読みます。名前が決め打ちなので、転んだときに残ると
+**次の文が前の文の残骸を拾います**。成功と失敗の 9 通りで 0 個であることを固定しました。
+
+#### 「開くだけ」なのに、開ける場所が無かった
+
+README には画面写真が 1 枚も無く、触れる場所もありませんでした。文章だけで
+判断してもらうのは無理があります。
+
+- **画面写真**を置きました（日本語・英語）。`bun tools/screenshot.mjs` で撮り直せます。
+  ヘッドレスのブラウザで問い合わせを 1 本流し、結果が出た状態を撮るので、
+  **写真の中身も毎回ソースから作られます**
+- **公開デモの出し方**を [docs/DEPLOY.md](docs/DEPLOY.md) に。`.github/workflows/pages.yml`
+  を同梱してあり、GitHub Pages の設定を 1 か所変えれば出ます（既定では何も公開されません）。
+  出るものには検査スイートも含めてあるので、**来訪者がその場で 53,519 件を回せます**
+- **`file://` で開いたときに使えないもの**（ワーカー・保存の暗号化・`postMessage`）を
+  表にしました。ブラウザ側の制限であって、この道具の不足ではありません
+
+#### 業務データで一周する例
+
+見本の 3 表は「開いてすぐ SQL が書ける」ためのもので、**実務の形ではありません**。
+
+```
+examples/sales.csv      受注 600 行（地域・販路・商品・数量・単価・値引率）
+examples/payments.csv   入金 587 行
 ```
 
-あわせて直したもの:
+**わざと合っていません**——入金の無い受注が 13 件、金額の合わない受注が 1 件。
+取り込む → 突き合わせる → 集計する → グラフにする → 書き出す、までを
+3 分で一周します（[examples/README.md](examples/README.md)）。
 
-```sql
--- ON DELETE / ON UPDATE SET DEFAULT が綴りを解釈されず、黙って RESTRICT に落ちていた
-CREATE TABLE c (id INT, pid INT DEFAULT 9, FOREIGN KEY (pid) REFERENCES p(id) ON DELETE SET DEFAULT);
-DELETE FROM p WHERE id = 1;   -- c.pid が 9 に戻る（旧: 削除そのものが拒否されていた）
+途中で「別名に日本語は使えない」という間違いをわざと通してあります。実際に踏むので。
 
--- COMMENT ON がトランザクションの undo ログに載っておらず ROLLBACK で戻らなかった
-BEGIN; COMMENT ON TABLE t IS 'x'; ROLLBACK;   -- 元のコメントに戻る
+#### 誰のための道具か、何と比べるか
+
+README の先頭に置きました。
+
+- **読者像**: SQL は書けるが、そのためにサーバーを立てたくない人
+- **比較表**: 比べる相手は SQLite ではなく、DB Browser for SQLite / DBeaver /
+  sql.js / DuckDB-Wasm / スプレッドシートです。**アプリを入れられない端末で動く**のが
+  前 2 つとの違い、**画面が付いている**のが後 2 つとの違い。数百万行の分析なら
+  DuckDB-Wasm のほうが向いている、とも書きました
+- **名前が指す 3 つ**（画面 / エンジン / `window.LuminaDB`）を区別しました。
+  主は画面です
+
+#### 「どこまでなら使ってよいか」を書きました
+
+| | 目安 |
+|---|---|
+| 行数 | 数万〜数十万行（20 万行 6 列で約 120MB） |
+| 1 回の問い合わせ | 20 万行の走査で 5〜50ms |
+| 同時に触る人 | **1 人** |
+
+そのうえで「使ってよい形」と「まだ勧めない形」を並べました。
+**唯一の control 記録としての保管は勧めません**——ブラウザのサイトデータを消せば
+鍵ごと消え、控えはありません。
+
+#### 書ける SQL の全量が、リポジトリから読めます
+
+592 の例が画面の中にしかありませんでした。採用を検討する人はまずリポジトリを見るので、
+順序が逆です。`docs/SQL.md` を `js/ui/help.js` から**自動生成**するようにしました
+（`bun run check` がずれを見ます。2 か所に書けば必ずずれるので、写します）。
+
+あわせて `docs/API.md`（入口の一覧。エンジンの 17 個と画面の 50 個超を分けて）、
+`docs/FEATURES.md`（15 のモーダルの棚卸し。「見直し」印を付ける場所）を足しました。
+
+#### 外へ出ないことを、検査で示します
+
+```
+bun test/no-network.mjs
+  静的  : js/ 42 ファイル・HTML・CSS に外部ホストへの参照なし
+  CSP   : default-src 'self' / connect-src 'none' / form-action 'none' / object-src 'none'
+  実行中: 要求 44 件、すべて自分のオリジン
 ```
 
-**画面: 1 文あたりの実行時間の上限**（既定 30 秒）。ブラウザ内 DB はクエリが UI スレッドを占有するため、
-書き間違えた結合ひとつでタブが永久に固まります。トランザクションバー右側の「上限」で変更・解除でき、選択は保存されます。
+「外部ホストへの参照はゼロ」は、これまで作者の申告でしかありませんでした。
+静的にも、実ブラウザで画面を一通り触ったうえでも確かめます。
 
-### v1.24 — NULL の 3 値論理と、データ入出力 UI の整理
+#### 一人に依存していること
 
-v1.24 の中心は **NULL の扱い**です。v1.23 まで、SQL 式は素の JavaScript 演算子へ写像されていました。
-JS は `null` を数値文脈で 0 に、等値比較で `null === null` を真にするため、**エラーを出さずに間違った行を返して**いました。
+`CONTRIBUTING.md` に**最初の 1 つに向いている仕事**を並べました（8 件）。
+どれも半日で終わり、確かめ方が決まっているものです。
 
-```sql
--- すべて v1.23 までの挙動 → v1.24 の挙動
-SELECT * FROM t WHERE v < 100;      -- v が NULL の行も返っていた → 返らない
-SELECT * FROM t WHERE v >= 0;       -- 同上                        → 返らない
-SELECT * FROM t WHERE v = NULL;     -- NULL 行に一致していた       → 0 件（UNKNOWN）
-SELECT * FROM t WHERE v <> 10;      -- NULL 行を含んでいた         → 含まない
-SELECT * FROM t WHERE NOT (v = 10); -- NULL 行を含んでいた         → 含まない
-SELECT * FROM t WHERE v BETWEEN -5 AND 5;   -- NULL 行が混入       → 0 件
-SELECT * FROM t WHERE v NOT IN (10, NULL);  -- 行を返していた      → 0 件（SQL 標準）
-SELECT * FROM t WHERE s NOT LIKE 'x';       -- NULL 行を含んでいた → 含まない
-SELECT NULL = NULL, 1 = NULL;               -- true, false        → NULL, NULL
+#### 画面で見つけた不具合
 
--- CHECK 制約も 3 値論理に。UNKNOWN は違反ではない
-CREATE TABLE t (a INT, b INT CHECK (b > 0));
-INSERT INTO t (a) VALUES (1);   -- v1.23 までは必ず失敗していた → 通る
-INSERT INTO t VALUES (2, -1);   -- 違反はこれまで通り拒否
+表示言語を切り替えても、**結果の脚注（「10 / 10 件を表示」）だけ日本語のまま**でした。
+描き切ったあとの再描画は「もう足す行が無い」ところで早々に帰るので、脚注を直す経路に
+辿り着けていませんでした。脚注の更新を切り出して、言語の切り替えから呼びます。
 
--- 反結合が NULL で潰れなくなった
-SELECT o.id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM coupons c WHERE c.code = o.coupon);
+---
+
+#### 「約 26ms」は 4 倍ずれていました
+
+README の「20 万行の走査 + `LIKE` が実測で約 26ms」には、**どの機械で、どんな形の
+行で、何回測ったのか**がどこにも書いてありませんでした。測り直せるようにしてから
+測ったところ、`LIKE '%語%'` は **112ms** でした。
+
+`bun tools/bench.mjs` を足しました。環境（CPU・実行系・行数）を先頭に出し、
+どれも 3〜7 回の中央値を取ります。README の数字は、その出力を環境ごと引いた表に
+置き換えました。
+
+そして測ってみると、直せるものが 2 つありました。
+
+| すること（20 万行） | v1.53 | v2.0 |
+|---|---|---|
+| `LIKE '%語%'` | 112 ms | **31 ms** |
+| `LIKE '語%'` | 95 ms | **44 ms** |
+| 日付の範囲で絞る | 210 ms | **51 ms** |
+
+どちらも「行ごとに同じものを作り直していた」ぶんです。`LIKE` のパターンは行が
+変わっても同じなのに **20 万回 `RegExp` を組み立て直して**いました。日付の比較は
+行ごとに `Date` を 2 つ作っていましたが、同じ書き方の ISO 日時どうしは文字列のまま
+比べても順序が変わりません。
+
+#### 索引が効いたかどうかが結果に出ます
+
+```js
+db.executeQuery("SELECT * FROM sales WHERE region = 'R3'").indexUsed
+// -> 'sales(region)'   索引が効いた。付かなければ全表走査
 ```
 
-`IS NULL` / `IS NOT NULL` / `IS UNKNOWN` は比較ではなく述語なので、これまで通り真偽を返します。
+「遅いのは索引が無いからか、行が多いからか」は、`EXPLAIN` を書き直さないと
+判りませんでした。
 
-その他の修正:
+なお `scannedRows` は名前に反して「走査した行数」ではなく**結果の行数（DML なら
+変更した行数）**です。走査した行数はどこでも数えていません（数えると走査そのものが
+遅くなるため）。型定義にそう書きました。
 
-```sql
--- 外部結合の未マッチ行が「列ごと欠落」していた（行によって列数が違う結果セット）
-SELECT * FROM a LEFT JOIN b ON a.k = b.bk;   -- 未マッチ側は NULL で揃うようになった
+#### 上限の根拠を測りました
 
--- ALTER TABLE の型指定が桁付き・方言別名を受けるようになった
-ALTER TABLE t MODIFY COLUMN a VARCHAR(50);   -- v1.23 までは構文エラー
-ALTER TABLE t MODIFY COLUMN b DECIMAL(12,4);
+画面に出す行数の上限（20,000）は、根拠のない数字でした。実際のページで
+`<tr>` に `<td>` を 6 つ並べたものを積む費用を測ると:
 
--- '__' で始まる表名は予約（作れてしまうと保存時に内部カタログと衝突して黙って消えた）
-CREATE TABLE __secret (a INT);   -- 明示的に拒否
+| 行数 | 時間 |
+|---|---|
+| 1,000 | 159 ms |
+| 5,000 | 497 ms |
+| **20,000** | **2,539 ms** |
+| 100,000 | 13,838 ms |
+
+1 行あたり約 0.13ms。20,000 行で 2.5 秒が「待てる」と「固まった」の境目です。
+（実際にはスクロールに合わせて少しずつ積むので、最初に出るのは 50 行です。）
+
+#### 直さないと決めたところも、測ってから決めました
+
+- **集約を N 個書くと N 回走査します**（1 つ 9ms、4 つ 43ms）。1 回にまとめれば
+  4 倍縮みますが、`FILTER` / `DISTINCT` / ウィンドウとの併用で経路が分かれていて、
+  集約の実行そのものを組み直すことになります。20 万行で 43ms なら実用上は困りません
+- **結合の構築側は常に右の表**です。「小さいほうで作る」が定石ですが、実測すると
+  **逆のほうが速い**（`big JOIN small` 14.5ms / `small JOIN big` 9.2ms）。
+  引く回数のほうが効くからで、定石どおりに直すと遅くなります
+- **10 分間の連続操作でメモリが増え続けないか**は、まだ検査になっていません。
+  分かっていないことは分かっていないと書いてあります
+
+測り方・上限の根拠・遅いままのところは [docs/PERFORMANCE.md](docs/PERFORMANCE.md) に
+まとめました。
+
+---
+
+#### 保守のための片づけ
+
+「ビュー越しの書き込み」という機能ひとつが、53,000 件の検査の**どこからも呼ばれて
+いませんでした**。カバレッジの数え方を直したところ（`if (` を関数として数えていた、
+別の検査が踏んでいる分を未通過に並べていた）、本当に踏まれていない関数が 31 個。
+その大半が更新可能ビューと INSTEAD OF トリガでした。
+
+`js/tests/test-suite-v75.js`（50 件）で埋めて、**83% → 98%** になりました。
+残る 2 個は「100 万回まわらないと通らない番人」など、通すこと自体に意味の無いものです。
+
+その過程で見つけたもの:
+
+- **`_atomicStatement` は誰からも呼ばれていませんでした。** 「文単位で原子的に実行する
+  包み」として残っていましたが、実際は呼び出し側が中身を直に書いています。消しました
+- **暴走した手続きのループが 2 分間タブを固めていました。** 番人は「100 万回まわったら
+  止める」だけで、空に近い `LOOP SET i = i + 1` は 100 万回に 4 分かかります
+  （実測 5.2 秒で 19,456 回）。既定の `statement_timeout` は 0（無制限）なので、
+  誰も止められませんでした。**時間でも止める**ようにして、5 秒で終わります
+
+#### 公開面を 26 個から 17 個へ
+
+`compileCondition` / `splitSelectClause` / `expandSubqueries` のような、SQL の
+テキストを組み立てる内側の手続きが、`_` の付かない名前で公開面に並んでいました。
+外から呼んでよいものと区別が付かないので、9 個を `_` 前置へ移しています
+（195 か所の書き換え。呼んでいたのはエンジン自身だけでした）。
+
+#### 5,666 行のファイルを 2 つに
+
+`engine-expression.js` を、**行を評価するための道具**（`engine-expr-lib.js`、
+3,245 行）と、**SQL のテキストを JavaScript へ組み立てる手続き**（2,438 行）に
+分けました。同じスコープに居るので、動きは変わりません。
+
+#### 失敗に種類の印が付きます
+
+```js
+const r = db.query(sql, params);
+if (r.errorCode === 'CONSTRAINT_UNIQUE') { ... }
 ```
 
-JS API:
+文言（`error`）は今までどおり英語のままで、**別の欄**に短い印が付きます
+（`TABLE_NOT_FOUND` / `CONSTRAINT_PRIMARY_KEY` / `TIMEOUT` など 28 種類）。
+500 か所に直書きされた文言を書き換えて回る代わりに、`{error}` を返す境目で
+文言から種類を引いています。
 
-- `LuminaDB.transaction()` に **async 関数**を渡すと、中の書き込みが走る前に COMMIT していた（原子性なし・例外も消える）。明示的なエラーで拒否するようにしました。
-- `LuminaDB.insert()` / `upsert()` / `importJSON()` が **先頭行のキーだけ**を列として使い、後続行にしかない項目を無警告で捨てていた。全行のキーの和集合を使います。
+#### lint が 8 種類から 13 種類へ
 
-### v1.23 で直した「黙って誤る」挙動と追加した構文（抜粋）
+この版で足したのは 5 つ。どれも**実際に踏んだ穴**です。
 
-v1.23 は新機能よりも **「エラーにならず、間違った結果を返していた箇所」** の修正が中心です。
+| 検査 | 何を止めるか |
+|---|---|
+| 9. 読み込まれない層 | エンジンのファイルの並びは 5 か所にある。1 つ漏らすとその入口だけが壊れる（この版で `engine-expr-lib.js` を切り出したとき、SQL スイートの並びを忘れて 47,053 件が落ちた） |
+| 10. 誰も呼ばない内部 | `_atomicStatement` のような取り残し |
+| 11. 生成コードの宛先 | `__abs(` へ書き換えて、その `__abs` がライブラリに無い状態（その関数だけ黙って NULL） |
+| 12. 公開面の広がり | `_` の付かないメソッドが増えたら落とす |
+| 13. 関数の登録漏れ | SQL の関数を 1 つ足すには 5 か所を触る。漏れたら落とす |
 
-```sql
--- 別名: AS を省いた後置別名と引用符付き別名（従来は JS の構文エラーが漏れていた）
-SELECT id x, COUNT(*) c FROM users GROUP BY id;
-SELECT id AS "row id", name AS "名前" FROM users;   -- 従来は列名が __STR_0__ になっていた
+「登録を 1 か所にまとめる」代わりに「漏れたら落ちる」で同じ保証を作っています。
 
--- 修飾スター
-SELECT u.* FROM users u JOIN orders o ON u.id = o.user_id;
+#### 書いていなかったこと
 
--- 出力列名の重複: 従来は後の列が前の列を黙って上書きしていた（＝データが消えていた）
-SELECT u.name, p.name FROM users u JOIN products p ON 1=1;   -- name, name_1
-SELECT * FROM users u JOIN products p ON 1=1;                -- id, name, age, id_1, name_1, ...
+- `docs/DIVERGENCES.md` に**どの DB に倣ったか**の一覧（24 行）。実行時に方言を
+  切り替える仕組みは無いので、その表が確定した振る舞いです
+- `CONTRIBUTING.md` に**これから**（機能追加より安定化へ）と**非目標**の表。
+  「直せるがやらないと決めたもの」を理由付きで並べてあります
+- 正規表現の入れ子量指定を断る判定は、**それ自体は 1 文字ずつの走査**で、
+  指数時間にはなりません（1,000 文字の上限いっぱいで実測 0.8〜7.7ms）。
+  コードにその実測値を書きました
 
--- 集合演算の枝を括弧で囲む書き方（従来は構文エラー）
-(SELECT id FROM users WHERE id < 3) UNION (SELECT id FROM users WHERE id > 8);
+#### 画面の 61% が、結果以外で埋まっていました
 
--- スカラー関数の修正（いずれも従来は黙って誤った値を返していた）
-SELECT LTRIM('xxhixx', 'x');        -- hixx  （第2引数が無視されていた）
-SELECT SUBSTRING('abcdef', -3);     -- def   （負の開始位置が効かなかった）
-SELECT LPAD('abcdef', 3, '-');      -- abc   （長い文字列を切り詰めていなかった）
-SELECT HEX('あ');                    -- E38182（UTF-16 単位で 1 バイトに潰れていた）
-SELECT UNHEX(HEX('あ'));             -- あ    （往復できなかった）
-SELECT TO_TIMESTAMP(1700000000);    -- 2023-11-14（ミリ秒として解釈していた）
-SELECT AGE(DATE '2020-01-01');      -- 正の期間（符号が逆だった）
-SELECT REGEXP_SUBSTR('a1b2c3', '[0-9]', 1, 2);   -- 2（position / occurrence が無視されていた）
+1280x800 で測ると、結果の表に残っていたのは **308px（画面の 39%）・9 行**でした。
+上に積まれていたのは見出し 61 + 初回の帯 51 + 編集欄 313 + 取引バー 37 + 結果バー 91。
 
--- SHA-2 系を追加
-SELECT SHA256('abc'), SHA224('abc'), SHA2('abc', 256);
+いちばん大きいのは編集欄で、**中身が 3 行でも 208px** でした（固定の高さ）。
+自分で高さを決めた人（つまみを動かした人）はそのまま、決めていない人だけ
+行数に合わせます。本文は折り返さない指定なので、行数は改行の数そのものです
+——見積もりが要りません。
 
--- スキーマ変更: メタデータの取り残しを修正
-CREATE TABLE t (a INT, b INT, c INT GENERATED ALWAYS AS (b * 2), CHECK (b > 0));
-ALTER TABLE t RENAME COLUMN b TO b2;   -- 生成列の式・CHECK の式・列順・索引名がすべて追随する
-                                       -- 従来は追随せず、以後この表へ一切挿入できなくなっていた
+| | 前 | いま |
+|---|---|---|
+| 編集欄（3 行の SQL） | 208px | **139px** |
+| 結果バー | 91px | 75px |
+| 取引バー | 37px | 33px |
+| 結果に残る高さ | 308px（39%） | **393px（49%）** |
+| 見える行数 | 9 行 | **13 行** |
 
--- 複合 UNIQUE INDEX は「組が一意」（従来は「各列が一意」として (1,3) まで拒否していた）
-CREATE UNIQUE INDEX ux ON t (a, b2);
+あわせて「⤢ 結果を広く」を足しました。1 押しで編集欄を畳み、**62%・17 行**に
+なります（もう一度押すと畳む前の高さへ戻ります）。設定の「結果の行の高さ」を
+「詰める」にすると、1 行 29px が 22px になって **18 行**入ります。
 
--- INSERT の未知列は拒否する（従来は黙って列を作っていた＝無言のスキーマドリフト）
-INSERT INTO users (id, nmae) VALUES (1, 'x');   -- Column 'nmae' not found. Did you mean 'name'?
+仕切り（つまみ）は 8px の当たり判定に 2px の線を 1 本引いただけで、**掴めるものに
+見えませんでした**。12px へ広げ、つまみも太く長くしました。
 
--- ALTER TABLE の複数アクション / INSERT OR <action>
-ALTER TABLE t ADD COLUMN d INT, ADD COLUMN e TEXT;
-INSERT OR REPLACE INTO t (a) VALUES (1);   -- REPLACE / IGNORE / ABORT / FAIL / ROLLBACK
+#### 数が 3 つ並ぶ脚注と、手掛かりの無い 0 件
+
+「50 / 100 件を表示（全 500 件中）」は、描いた数・描く上限・総数の 3 つが
+並んでいました。**一度に読ませる数は 2 つまで**にします。
+
+```
+読み込み中:  50 / 100 件を表示 — 下へスクロールすると続きを読み込みます
+上限まで来た: 100 件まで表示しました（全 500 件） — 続きを見るには「画面に出す件数」を増やしてください
 ```
 
-エラーメッセージも直しました。
+0 件のときは「該当する行はありません。」だけでした。**表が空**なのか
+**条件が厳しい**のかが分かれないので、文が読んでいる表の行数を添えます。
 
-| 入力 | v1.22 まで | v1.23 |
-|------|-----------|-------|
-| `SELECT LENGHT('abc')` | `Column 'lenght' not found.` | `Function 'LENGHT' does not exist. Did you mean 'LENGTH'?` |
-| `SELECT (1+2 FROM t` | `Unexpected token ';'. Expected ')' to end a compound expression.`（JS の言い回し） | `Malformed expression: (1+2 — check for unbalanced parentheses, an unclosed quote, or a missing operand.` |
-
-### v1.22 で追加した構文（抜粋）
-
-```sql
--- 日付演算（従来は文字列連結や NULL になっていた）
-SELECT DATE '2026-01-01' + 30                AS due;      -- 2026-01-31
-SELECT CURRENT_DATE - 7                      AS week_ago;
-SELECT DATE '2026-03-01' - DATE '2026-01-01' AS days;     -- 59
-SELECT nm, hire + 90 AS probation_end FROM emp;           -- 日付型の列にも効く
-
--- Oracle の階層問い合わせ
-SELECT nm, LEVEL, SYS_CONNECT_BY_PATH(nm, '/') AS path, CONNECT_BY_ISLEAF AS leaf
-FROM emp
-START WITH mgr IS NULL
-CONNECT BY PRIOR id = mgr
-ORDER SIBLINGS BY nm;
-
-SELECT name FROM users WHERE ROWNUM <= 3;                 -- 上位 n 件の定番
-SELECT nm FROM (SELECT nm FROM emp ORDER BY sal DESC) WHERE ROWNUM <= 3;
-
--- 分析関数
-SELECT nm, RATIO_TO_REPORT(sal) OVER (PARTITION BY dept)          AS share FROM emp;
-SELECT DISTINCT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY sal) OVER () AS median FROM emp;
-SELECT NTH_VALUE(nm, 2) FROM LAST OVER (ORDER BY id)              AS second_last FROM emp;
-SELECT MAX(sal) KEEP (DENSE_RANK FIRST ORDER BY hire)             AS earliest_hire_sal FROM emp;
-
--- DDL の取りこぼし修正・追加
-TRUNCATE TABLE t1, t2;                                    -- 以前は先頭 1 表しか空にしていなかった
-ALTER TABLE t ADD COLUMN len INTEGER GENERATED ALWAYS AS (LENGTH(nm)) STORED;
-CREATE INDEX ix ON t (nm) INCLUDE (v);
-CREATE INDEX CONCURRENTLY ix2 ON t (v);
-SET CONSTRAINTS ALL IMMEDIATE;
-SHOW SCHEMAS;
-SHOW TRANSACTION ISOLATION LEVEL;
-
--- upsert でも RETURNING が使える（実際に書き込んだ行だけ返る）
-INSERT INTO t (id, nm) VALUES (1, 'a') ON CONFLICT (id) DO NOTHING RETURNING id;
-INSERT INTO t (id, nm) VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET nm = 'b' RETURNING id, nm;
-
--- PostgreSQL の照合演算子
-SELECT * FROM t WHERE nm ~  '^A';      -- 正規表現
-SELECT * FROM t WHERE nm ~* '^a';      -- 大小無視
-SELECT * FROM t WHERE nm !~~ 'A%';     -- NOT LIKE
-SELECT CURRENT_CATALOG AS db;
+```
+該当する行はありません。users には 500 行あります。条件（WHERE）を緩めてみてください。
+該当する行はありません。users には 1 行も入っていません。先にデータを入れてください。
 ```
 
-### v1.21 で追加した構文（抜粋）
+列幅は掴んで広げられますが、**開き直すと毎回やり直し**でした。列名ごとに覚えます
+（別の問い合わせでも同じ列名なら効きます）。集計した結果には主キーが残らないので、
+行番号に触れるとその行の中身を説明として出します。
 
-```sql
--- GROUP BY の結果に対するウィンドウ関数（構成比・グループ内順位・累計）
-SELECT dept,
-       SUM(salary)                                            AS total,
-       ROUND(SUM(salary) * 100.0 / SUM(SUM(salary)) OVER (), 1) AS pct,
-       RANK() OVER (ORDER BY SUM(salary) DESC)                AS rk,
-       SUM(SUM(salary)) OVER (ORDER BY dept)                  AS running
-FROM emp GROUP BY dept;
+「📌 留める」は色とラベルで状態を示していましたが、そのボタン自身が「そのほか」の
+中に畳まれていて**開かないと見えません**でした。留めているあいだは、畳まれていない
+場所にも印を出します（押すとそのまま比較へ行きます）。
 
--- 列レベルの COLLATE が実際に効く（比較・IN・BETWEEN・ORDER BY・GROUP BY・DISTINCT・UNIQUE）
-CREATE TABLE m (id INTEGER PRIMARY KEY, nm TEXT COLLATE NOCASE UNIQUE);
-SELECT * FROM m WHERE nm = 'APPLE';        -- 'Apple' も一致する
-SELECT DISTINCT nm FROM m ORDER BY nm;     -- 大文字小文字を畳んで比較・整列する
+#### 打ち間違いは、必ず 1 回失敗してから判っていました
 
--- ORDER BY ALL / GROUPING_ID
-SELECT region, product FROM sales ORDER BY ALL DESC;
-SELECT region, product, SUM(amt), GROUPING_ID(region, product) AS gid
-FROM sales GROUP BY CUBE(region, product);
+書いている途中の文が読める形かどうかは、実行するまで分かりませんでした。
+`SELECT` 系は `EXPLAIN` に掛けて（計画を立てるだけで行は読みません）、
+編集欄の見出しの隣に出します。**判定できないものは緑にしません**——
+書き込む文には太鼓判を押さず、文の数だけ言います。
 
--- ALTER COLUMN の標準綴りと変換式、制約の改名
-ALTER TABLE t ALTER COLUMN amt SET DATA TYPE FLOAT;
-ALTER TABLE t ALTER COLUMN s TYPE INTEGER USING LENGTH(s);
-ALTER TABLE t RENAME CONSTRAINT uq_old TO uq_new;
-
--- 識別列への明示代入の扱いを選ぶ（SQL標準）
-INSERT INTO t (id, nm) OVERRIDING SYSTEM VALUE VALUES (99, 'a');  -- 与えた値を使う
-INSERT INTO t (id, nm) OVERRIDING USER VALUE   VALUES (99, 'b');  -- 捨てて自動採番
-
--- JOIN LATERAL ... ON TRUE（LEFT / INNER / CROSS）
-SELECT u.name, x.c FROM users u
-JOIN LATERAL (SELECT COUNT(*) AS c FROM orders o WHERE o.user_id = u.id) x ON TRUE;
-
--- 添字とスライス（SQL 準拠の 1 始まり。配列・文字列・JSON 共通）
-SELECT ARRAY[10, 20, 30, 40][2]    AS second;   -- 20
-SELECT ARRAY[10, 20, 30, 40][2:3]  AS slice;    -- [20, 30]
-SELECT ('hello')[2:4]              AS sub;      -- 'ell'
-
--- 致命的でない問題は「警告」として残る（実行は続行）
-UPDATE emp SET salary = 0;      -- WHERE なしの全行更新
-SHOW WARNINGS;                  -- 直前の文が出した警告を読む
-SHOW COUNT(*) WARNINGS;
+```
+SELECT * FROM ordrs        ⚠ まだ読めません   （説明に原文のエラー）
+SELECT * FROM orders       ✓ 読める形です
+SELECT 1; SELECT 2;        2 文 · ✓ 読める形です
+UPDATE t SET a = 1         （何も言わない）
 ```
 
-### v1.20 で追加した構文（抜粋）
+補完の候補は出るのに、**確定のしかたが画面のどこにも書いてありません**でした。
+候補の足元に「Tab で入れる ・ ↑↓ で選ぶ ・ Esc で閉じる」を出します。
+
+「試し読み」は `SELECT` なら実行計画、`UPDATE` / `DELETE` なら対象の行を出します。
+名前は 1 つなのに出すものが 2 つあるので、いまの文に合わせて説明を変えます。
+
+取り消しの「元に戻す」は、編集欄の `Ctrl+Z` と**同じ言葉で指す先が違い**ました。
+「データを元に戻す」に改め、戻したときも「表の中身を戻しました（編集欄の文字は
+変わりません）」と言うようにしました。
+
+#### 試すためのデータが、数字の羅列しかありませんでした
+
+テストデータは「ダミー行の生成」だけで、`examples/` の業務らしい CSV（受注 600 行・
+入金 587 行）は README にしか書いてありませんでした。かといって取りに行くことも
+できません——このページは `connect-src 'none'`（網へ出ない）です。**同じ形をその場で
+作ります**。種を固定してあるので、何度押しても同じ表になります。
 
 ```sql
--- 連結系集計の引数内 ORDER BY（PostgreSQL / Oracle の書き方）
-SELECT STRING_AGG(name, ',' ORDER BY salary DESC) AS names FROM emp;
-SELECT ARRAY_AGG(name ORDER BY id) AS arr FROM emp;
-
--- ORDER BY にウィンドウ関数を直書きできる（WHERE / GROUP BY は理由付きで拒否）
-SELECT name FROM emp ORDER BY ROW_NUMBER() OVER (ORDER BY salary DESC);
-
--- 値の並びからの一括更新（移行スクリプトの定番）
-UPDATE emp SET salary = v.s FROM (VALUES (1, 111), (2, 222)) AS v(i, s) WHERE emp.id = v.i;
-DELETE FROM emp USING (VALUES (9)) AS d(i) WHERE emp.id = d.i;
-
--- SELECT 句に書く集合返し関数と中置整数除算
-SELECT UNNEST(ARRAY[1, 2, 3]) AS v;
-SELECT GENERATE_SERIES(1, 12) AS month;
-SELECT salary DIV 1000 AS band FROM emp;
-
--- ドメインと列挙型（列制約として強制される）
-CREATE DOMAIN pos_int AS INTEGER CHECK (VALUE > 0);
-CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
-CREATE TABLE survey (id INTEGER, score pos_int, m mood);
-
--- ユーザー・ロール（権限は強制しないがスクリプトは通る）
-CREATE ROLE reporting;  GRANT SELECT ON emp TO reporting;  SHOW GRANTS;
-
--- 採番を維持したまま全消し
-TRUNCATE TABLE audit CONTINUE IDENTITY;
-
--- 再帰CTE の走査順と循環検出（循環グラフが上限エラーで落ちなくなる）
-WITH RECURSIVE t(id, nm) AS (
-  SELECT id, nm FROM tree WHERE pid IS NULL
-  UNION ALL SELECT e.id, e.nm FROM tree e JOIN t s ON e.pid = s.id
-) SEARCH DEPTH FIRST BY id SET ord
-SELECT id, ord FROM t ORDER BY ord;
-
-WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT g.b FROM g JOIN t ON g.a = t.n)
-CYCLE n SET is_cycle USING path
-SELECT n, is_cycle, path FROM t;
+-- 入金の無い受注 13 件（わざと突き合わない）
+SELECT s.* FROM sales s LEFT JOIN payments p ON p.order_id = s.order_id
+WHERE p.order_id IS NULL;
 ```
 
-**性能**: `IN (値, ...)` がインデックスを使うようになりました（従来は全表走査）。
-`EXPLAIN` にも `Index lookup of N value(s)` として出ます。
+書き出しは 6 通り（CSV・JSON・レポート・Markdown・TSV・INSERT）並んでいるだけで、
+**どれを選べばよいかの目安**がありませんでした。名前ではなく行き先を添えます
+（「Excel・表計算ソフトで開く」「課題票・チャット・レビューへ」など）。
 
-**修正**: 別名の無い定数列（`SELECT id, name, 0`）が JS の整数風キー順序で先頭へ回り、
-**出力列の順序が SELECT の並びと食い違っていた**のを修正しました。文字列定数で内部トークン
-`__STR_0__` が列名として露出していたのも併せて直しています（いずれも `columnN` になります）。
-集計の入れ子や WHERE でのウィンドウ関数など、実DBが拒否するものは理由の判る文言で拒否します。
+データ画面の 5 枚の札は平らに並んでいて、**保存の話が 2 枚に割れている**ことが
+読み取れませんでした。意味で束ねます: `残す: このブラウザ / DB ファイル` ｜
+`出し入れ: 読み込み / 書き出し` ｜ `見本・テストデータ`（読み込みが先。順番も逆でした）。
 
-### v1.19 で追加した構文（抜粋）
+#### 「設定」という名前だけでは、入るかどうかを決められません
 
-```sql
--- 複合列の外部キー（複合主キーを参照する定番形。従来は明示エラーだった）
-CREATE TABLE order_line (
-  order_id INTEGER, line_no INTEGER, sku TEXT,
-  FOREIGN KEY (order_id, line_no) REFERENCES shipment(order_id, line_no) ON DELETE CASCADE
-);
-ALTER TABLE order_line ADD CONSTRAINT fk_ship FOREIGN KEY (order_id, line_no) REFERENCES shipment(order_id, line_no);
+前の版で作った設定は 1 枚に積んであり、**開くまで何があるか判りません**でした
+（携帯ではデータのボタンまで 2 画面ぶんスクロールが要りました）。札にすると、
+開いた瞬間に中身の名前が 3 つ読めます。
 
--- シーケンスのオプションと ALTER
-CREATE SEQUENCE ticket START WITH 100 INCREMENT BY 10 MINVALUE 1 MAXVALUE 999 CYCLE;
-ALTER SEQUENCE ticket RESTART WITH 500;
-
--- DEFAULT に式を書ける（行ごとに評価される）
-CREATE TABLE audit (
-  id  INTEGER DEFAULT NEXTVAL('ticket'),
-  tag TEXT    DEFAULT UUID(),
-  n   INTEGER DEFAULT (1 + 2)
-);
-
--- MERGE の条件付き WHEN と、ソースに無い行への操作
-MERGE INTO target t USING source s ON t.id = s.id
-  WHEN MATCHED AND t.qty <> s.qty THEN UPDATE SET qty = s.qty
-  WHEN MATCHED AND s.qty = 0      THEN DELETE
-  WHEN NOT MATCHED AND s.qty > 0  THEN INSERT (id, qty) VALUES (s.id, s.qty)
-  WHEN NOT MATCHED BY SOURCE      THEN DELETE;
-
--- upsert の追加構文
-INSERT INTO counter (id, hits) VALUES (1, 5) ON DUPLICATE KEY UPDATE hits = hits + VALUES(hits);
-INSERT INTO counter (id, hits) VALUES (1, 5)
-  ON CONFLICT (id) DO UPDATE SET hits = EXCLUDED.hits WHERE counter.hits < EXCLUDED.hits;
-
--- ビューの列リスト（更新可能ビューのまま使える）
-CREATE VIEW v_user (uid, uname) AS SELECT id, name FROM users;
-UPDATE v_user SET uname = 'Bobby' WHERE uid = 2;
-
--- DDL とメタデータ
-ALTER INDEX ix_old RENAME TO ix_new;
-SHOW TABLE STATUS LIKE 'user%';
-CREATE TABLE snapshot_shape AS SELECT * FROM users WITH NO DATA;
-CREATE GLOBAL TEMPORARY TABLE scratch (a INTEGER);
+```
+表示  … 言語・配色・結果の行の高さ・実行ログの入口 ・ 既定へ戻す
+データ … 保存 / 読み込み / 入出力 ・ 最後に控えを取った日時
+キー操作 … よく使う 6 つと、全部の一覧への入口
 ```
 
-集計の入れ子（`MAX(SUM(x))`）は、内側が列名として解決されて判りにくいエラーになっていたのを、
-「入れ子にはできない・サブクエリで先に集計せよ」と伝えるメッセージに変えました。
+**変えられる場所には、戻せる場所も要ります**。配色を暗くして読みにくくなった人が、
+どれを触ったか思い出さずに済むよう「表示の設定を既定へ戻す」を置きました。
 
-### v1.18 で追加した構文（抜粋）
+画面（モーダル）は 16 枚になりました。開いているのがどれかはタブ名に出します。
+そして**ブラウザの「戻る」で閉じます**——これまで戻るボタンはこのページごと
+出て行っていて、書きかけの文と開いていた場所を失いました（履歴に積めない
+置かれ方では何もしません。積めないのに閉じる側だけ動かすと、閉じられない画面が
+できます）。
 
-```sql
--- 桁指定付きの型変換（DECIMAL は位取りへ丸め、VARCHAR/CHAR は長さで切り捨て）
-SELECT CAST(1.005 AS DECIMAL(10,2)) AS rounded;   -- 1.01（MySQL と同じ丸め）
-SELECT CAST(12345 AS VARCHAR(3)) AS truncated;    -- '123'
-SELECT CONVERT(DECIMAL(5,1), 3.14159) AS s;       -- SQL Server 形の引数順も可
+左上の検索は表と列しか引けませんでした。**名前を付けて残したクエリ**も引きます。
+`Tab` で辿れる場所は 53 個あり、その最初の 10 個がサイドバーです。編集欄への
+読み飛ばしはありましたが、**結果へ行く道と一覧へ戻る道**が無かったので足しました。
 
--- 更新可能ビュー: 単一表への射影＋選択なら INSERT / UPDATE / DELETE が通る
-CREATE VIEW v_active AS SELECT id, name FROM users WHERE age >= 30 WITH CHECK OPTION;
-UPDATE v_active SET name = 'Bobby' WHERE id = 2;  -- 基底表へ書き換えて実行
-INSERT INTO v_active (id, name) VALUES (99, 'x'); -- CHECK OPTION でビュー外の行は拒否
+#### 分母の無い数は、進み具合になりません
 
--- 集約ビューへも INSTEAD OF トリガーで書ける
-CREATE TRIGGER tg_sum INSTEAD OF INSERT ON v_totals FOR EACH ROW
-  INSERT INTO orders (user_id, amount) VALUES (NEW.user_id, NEW.total);
+保存の進み具合は「保存しています…（12 列）」でした。増えているのは判りますが、
+終わりが近いのかは判りません。置き場は前から `(done, total)` を渡していたのに、
+**受ける側が `done` しか見ていません**でした（「12 / 40 列」）。
 
--- 列レベルの外部キー宣言（従来は黙って制約が落ちていた）
-CREATE TABLE child (id INTEGER, pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
-CREATE TABLE child2 (id INTEGER, pid INTEGER REFERENCES parent);  -- 参照列は PK へ解決
+長い実行のあいだ動くものは経過秒だけでした。ワーカー（裏で実行）は 1 文ごとに
+進み具合を送るようにして、「14.2 秒 · 3 / 8 文」と出します。メインスレッドは
+同期で走るので途中の描き直しができません——長い実行のために用意した道が
+ワーカーなので、進み具合もそちらから出します。
 
--- JSON アクセス演算子と部分更新
-SELECT payload ->> 'name' AS name, payload -> 'tags' AS tags FROM events;
-SELECT payload #>> '{addr,city}' AS city FROM events;
-SELECT COUNT(*) FROM events WHERE payload @> '{"kind":"click"}';
-SELECT JSON_INSERT(payload, '$.seen', TRUE) FROM events;   -- 無いパスだけ書く
-SELECT JSON_REPLACE(payload, '$.seen', FALSE) FROM events;  -- 有るパスだけ書く
+表を作っても「できました」としか言わず、**一覧のどこに増えたのか**は自分で
+探すことになっていました。作った表・取り込んだ表は、一覧の中で一度光ります。
 
--- 真偽述語（3値論理: NULL は TRUE でも FALSE でもない）
-SELECT * FROM users WHERE (age > 30) IS NOT TRUE;
+#### 取り消せないものには、取り消せないと書くだけでは足りません
 
--- 名前付き制約とテーブル別名つき DML
-ALTER TABLE orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users(id);
-ALTER TABLE orders DROP CONSTRAINT fk_user;
-UPDATE orders o SET o.amount = o.amount + 1 WHERE o.order_id = 1001;
-DELETE FROM orders o WHERE o.amount = 0;
+初期化（全消去）は実行の取り消し（5 段）の対象外です——全部消したあとに戻す先が
+ありません。ふるまいは変えられないので、**消す前に控えを取る道**を確認画面へ
+置きました。最後に控えを取った日時も、そこと設定の両方に出します
+（7 日を超えると色が変わります）。自動保存はこのブラウザの中だけなので、
+端末が壊れたら一緒に消えます。
 
--- 行コンストラクタ IN のサブクエリ形
-SELECT * FROM orders WHERE (user_id, product_id) IN (SELECT user_id, product_id FROM archive);
+保存領域が 8 割を超えると色は変わっていましたが、**次に何をすればよいか**は
+どこにも書いていませんでした。いちばん場所を取っている表を名指しします。
 
--- 索引の並び順・式キーと配列の行展開
-CREATE INDEX ix_price ON products (price DESC, name ASC NULLS LAST);
-CREATE INDEX ix_lname ON users (LOWER(name));
-SELECT SUM(v) FROM UNNEST(ARRAY[1, 2, 3]) AS t(v);
-SELECT v, n FROM UNNEST(ARRAY['a','b']) WITH ORDINALITY AS t(v, n);
+実行ログの窓は前から隅を掴んで広げられました（CSS の `resize`）が、
+**次に開くと 420x45vh に戻って**いました。大きさも覚えます。置いた場所は
+画面の広さごとに分けます——パソコンで右下に置いた座標を携帯でも使うと、
+押し戻しで端に貼り付くだけです。
+
+#### 測って取り下げたもの（8 件）
+
+50 点のうち 8 点は、実際に測ると**既にできている**か、こちらの測り方が誤りでした。
+
+| | 主張 | 実際 |
+|---|---|---|
+| 4 | 仕切りの位置を覚えていない | `luminadb_editor_height` に保存済み |
+| 11 | 切られた印（…）が出ない | セルも見出しも `truncate`（省略記号は出る） |
+| 13 | 数値列と文字列列が同じ見え方 | 数は青・右寄せで区別されている |
+| 14 | 選択範囲の合計が出ない | 2 セル以上で「合計 / 平均 / 数値」が帯に出る |
+| 18 | 何文目が失敗したか判らない | 失敗した文の札は ⚠ と赤で出ている |
+| 22 | 直前の文へ戻る手段が履歴だけ | `Ctrl + ↑ / ↓` で巡回できる |
+| 38 | `Ctrl+S` に手応えが無い | 「IndexedDB にデータを保存しました。」が出る |
+| 46 | 携帯でサイドバーが閉じない | 中のボタンを押すと自動で畳む |
+
+---
+
+#### 新しい検査
+
+- `js/tests/test-suite-v74.js`（48 件）— 上の意味論を固定する
+- `test/timezone.mjs` — 日付の式 64 個を **6 つの時間帯**で評価して、答えが
+  1 文字でも違ったら落とす（320 通り）。53,463 件はすべて作者の `Asia/Tokyo` で
+  回っているので、UTC より西の端末で「1 月 1 日」が前日として集計される類の
+  ずれを見張るものがありませんでした
+
+---
+
+### v1.53 — npm から使う人のための版。値の渡し方と、配る物の輪郭
+
+プロダクト全体で 100 点を挙げ、そのうち**配布と API の 18 点**（と関連 2 点）を直しました。
+残りは着手していません。
+
+**npm から入れると、値を安全に渡す手立てが無かった**
+
+`LuminaDB.query(sql, params)` の中身は `js/api/api.js` にありました。このファイルは
+画面用で、`dist/luminadb.mjs`（npm から入る物）には**入っていません**。つまり
+`import { createDatabase } from 'luminadb'` した人に渡せるのは `executeQuery(sql)` だけ
+——値を入れたければ自分で文字列を組み立てるしかない、という状態でした。
+
+実装を `js/engine/engine-params.js` へ移し、エンジン自身に入口を付けました。
+
+```js
+db.query('SELECT * FROM t WHERE id = ?', [id]);
+db.query('SELECT * FROM t WHERE id IN (:ids)', { ids: [1, 3] });
+db.query(`SELECT * FROM ${db.quoteIdent(table)} WHERE id = ?`, [id]);
+db.queryOrThrow(sql, params);        // error を見忘れたら止まる
 ```
 
-追加したメタデータビュー: `INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS` /
-`CHECK_CONSTRAINTS` / `STATISTICS` / `TRIGGERS` / `PARAMETERS`、および
-`SHOW INDEX` / `SHOW KEYS`（`SHOW INDEXES` の MySQL 綴り）。
+`quoteIdent` は英数字と `_` 以外を弾きます（表名・列名は値として渡せないため）。
+`query` は**本物のバインド変数ではありません**——値をエスケープしてリテラルとして
+埋めます。そう書いた注意書きを型定義・README・`SECURITY.md` の 3 か所に置きました。
 
-### v1.17 で追加した構文（抜粋）
+**そして、その新しいファイルが画面で読み込まれていなかった**
 
-```sql
--- 配列とあいまい検索（クライアント側の名寄せ・検索に）
-SELECT ARRAY_TO_STRING(ARRAY[1, 2, 3], '-') AS joined;
-SELECT * FROM users WHERE id = ANY(ARRAY[1, 2, 3]);
-SELECT name, SIMILARITY(name, 'Alise') AS score
-FROM users WHERE LEVENSHTEIN(name, 'Alise') <= 2 ORDER BY score DESC;
+`js/engine/engine-params.js` を足したのに、`LuminaDB.html` の `<script>` にも
+ワーカーの `importScripts` にも並べていませんでした。SQL スイート（47,451 件）も
+`bun run check` も `lint` も緑のまま、実ブラウザの検査だけが
+`luminaBindParams is not defined` で 15 件落ちて教えてくれました。
 
--- 単回帰と最頻値
-SELECT REGR_SLOPE(price, stock) AS slope, REGR_R2(price, stock) AS r2 FROM products;
-SELECT MODE() WITHIN GROUP (ORDER BY age) AS most_common FROM users;
+同じ取りこぼしが起きうる場所が 3 つある（画面・ワーカー・ESM の生成物）ので、
+lint に 9 番目の検査を足しました。`js/` の下の実装ファイルが 3 つの並びに
+入っているかを見ます。実際に 1 か所ずつ抜いて、3 件とも報告されることを確かめました。
 
--- 欠測のない時系列（バケットを先に作って LEFT JOIN する定番形）
-SELECT d.value AS day, COUNT(o.order_id) AS n
-FROM GENERATE_SERIES(DATE '2026-01-01', DATE '2026-01-07', INTERVAL 1 DAY) d
-LEFT JOIN orders o ON DATE_BIN(INTERVAL 1 DAY, o.created_at) = d.value
-GROUP BY d.value ORDER BY day;
+**`createDatabase()` が、頼んでいない見本の 3 表を持って返ってきた**
 
-SELECT v, n FROM GENERATE_SERIES(10, 30, 10) WITH ORDINALITY AS t(v, n);
-SELECT NOW() AT TIME ZONE '+09:00' AS tokyo;
+```js
+const db = createDatabase();
+db.executeQuery('CREATE TABLE users (id INT, name TEXT)');
+// → { error: "Table 'users' already exists." }
+db.executeQuery('SELECT * FROM users');
+// → Alice, Bob, Charlie ... 覚えのない 10 行
+```
 
--- ウィンドウ関数の EXCLUDE と FILTER
-SELECT id, SUM(age) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                          EXCLUDE CURRENT ROW) AS others_total FROM users;
-SELECT id, SUM(age) FILTER (WHERE age > 25) OVER () AS adults_total FROM users;
+コンストラクタは `users` / `products` / `orders` を入れます。画面では
+「開いてすぐ SQL を書ける」ために要るものですが、部品として使う側には
+驚きにしかなりません。`createDatabase()` は**空で返す**ようにしました。
+画面と検査（53,413 件）はコンストラクタを直に使っているので、影響しません。
+見本が要るときは `createDatabase({ sampleData: true })`。
+
+**そして、その落とし方が相関サブクエリを黙って壊した**
+
+最初は `db.tables = {}` と辞書ごと差し替えました。ところが `tables` には
+相関サブクエリとシーケンス関数がエンジンへ戻るための**非列挙の後方参照**
+（`__engine__`）が張ってあり、差し替えると外れます。外れても文法は通り、
+式の評価が投げ、それが NULL に畳まれるので——
+
+```
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.g = o.g)
+→ 0 行（エラーも警告も無し）
+```
+
+SQL スイート 47,451 件も `bun run check` も緑のままで、**乱択だけ**が拾いました。
+落とし方を「中身だけ消す」に直したうえで、`executeQuery` の頭で参照が外れて
+いないかを見て、外れていたら張り直すようにしました（誰が差し替えても直ります）。
+
+**配る形を通る検査が 1 つも無かった**
+
+53,413 件はすべて `<script>` で読み込んだエンジンを見ていて、`dist/` も
+`index.mjs` も `index.cjs` も通りません。この版で通り抜けた 2 件はどちらも
+そこにありました。`test/esm-smoke.mjs`（25 件）を足しています——版数の一致、
+空で始まること、`query` / `quoteIdent` の一通り、相関サブクエリ、
+最小化した生成物、`require()` の入口。`bun run test:esm` で回します。
+
+**`package.json` が指していた先が 2 つとも存在しなかった**
+
+`homepage` が `./README.md`、`bugs.url` が `./docs/DIVERGENCES.md` でした。
+どちらも npm のページでは URL として扱われるので、辿れません。消しました。
+そのうえで、配布物の輪郭を引き直しています。
+
+- `exports` を書いた（`luminadb` / `luminadb/min` / `luminadb/package.json`）
+- `require('luminadb')` が通るように `index.cjs` を足した
+- `files` から画面（`js/` `css/` `LuminaDB.html`）と検査・道具を外した。
+  npm へ出るのは**エンジンだけ**（1.2MB の画面一式と 2.7MB の検査は入らない）
+- 最小化した生成物 `dist/luminadb.min.mjs` を足した（505 KB / gzip 151 KB）
+
+**配る物の大きさを、思い込みではなく測って書いた**
+
+`tools/build-esm.mjs` は文字数で「1175 KB」と言っていました。注釈が日本語なので
+実際のバイト数は 1328 KB です（12% ぶん少なく見えていた）。両方の道具をバイト数に
+直し、README には測った値を表で置きました。
+
+| 入口 | そのまま | gzip | brotli |
+|---|---|---|---|
+| `luminadb` | 1,328 KB | 336 KB | 247 KB |
+| `luminadb/min` | 505 KB | 151 KB | 124 KB |
+
+`sideEffects: false` を付けていますが、**一部だけ取り寄せることはできません**。
+生成物はエンジン全体を 1 つの関数に包んだ形なので、`LUMINA_VERSION` だけを
+import しても全部入ります。できない物をできるように読ませない書き方にしました。
+
+CDN から読む人のために `bun tools/sri.mjs` を足しました。大きさと sha384 を出します
+（版ごとに変わる値なので、リポジトリには書かず、その場で出します）。
+
+**書かれていなかった約束を書いた**
+
+- `SECURITY.md` — `unsafe-eval` が要ること（これは**設計上の制約として維持**します。
+  式エンジンは 5,607 行あり、47,451 件の検査が掛かっています）、CSP のハッシュは
+  配布先で HTML を書き換えると黙って合わなくなること、値の渡し方、保存の暗号化、
+  そして**脆弱性として扱わないもの**の一覧
+- `CONTRIBUTING.md` — 生成物と作り直しの対応表、コミット前に回す 5 つ、版数の付け方
+  （既存の問い合わせの結果が変わる変更は MAJOR）、`files` の線引き、
+  方針として直さないもの
+- `.gitattributes` / `.editorconfig` — 改行コードの混在（v1.50 で CSP のハッシュが
+  合わなくなった原因）を、これ以上増やさないため
+
+**直したこと（一覧）**
+
+`README.md` / `README.en.md` に npm・CDN・配布物の節を追加。ワーカーは
+リポジトリを取得した場合だけ使えること、`js/worker/` と `js/engine/` の位置関係を
+保つ必要があること、`file://` では動かないことを明記。型定義に新しい入口 4 つを追加し、
+`QueryResult` が成功と失敗で形が違うことを型の注釈に明示。`CHANGELOG.en.md` の
+壊れた相対リンクを修正。`SECURITY.md` を npm の配布物に追加。
+
+---
+
+### v1.52 — 八巡目。錠が掛かって見えないところと、自分で作った待ち時間
+
+50 点を挙げ、45 点を直しました。5 点は**測り方が誤り**でした（内訳は末尾）。
+
+**錠を掛けたのに、掛かって見えないどころか触れてしまう**
+
+`SET read_only = ON` の状態で、画面はこうなっていました。
+
+```
+[読み取り専用]  [✎ 編集可: users]     ← 同じ帯に、矛盾した 2 つの札
+＋ 行                                   ← 押せる（disabled: false）
+セルをダブルクリック → 入力欄が開く → Enter → 値は変わらず、何も告げない
+```
+
+`analyzeEditableSelect` は「結果の形」だけを見ていて、錠を見ていませんでした。
+錠の状態を、その結果が編集できるかどうかの**上位**に置きました。いまは
+「直接編集不可 — 読み取り専用にしています」と出て、行の操作も無効化され、
+無効化の理由もその場に書かれます。
+
+**自分で入れた待ち行列が、エラーを 12 秒待たせていた**
+
+v1.50 で「知らせが上書きで消える」のを直したとき、**エラーも並ばせて**しまいました。
+「元に戻す」付きの知らせは 12 秒出るので、その裏に回ったエラーは実測 12,143ms
+待たされます。押して何も起きず、忘れたころに理由が届く形でした。
+押したことの結末は待たせない——エラーと操作ボタン付きは、いま出ているものを
+畳んで先に出します（実測 12,143ms → 200ms 未満）。
+
+**途中まで当たったものを戻せない**
+
+4 文のスクリプトの 3 文目が転んでも、1・2・4 文目は当たったままです。
+それ自体は正しい（トランザクションではない）のですが、
+
+- 知らせは「3 / 4 文が成功」とだけ言い、**データが変わったこと**には触れない
+- 戻す手立ては用意されているのに、ここでは出てこない
+- そして「タブで切り替えられます」と言うのに、結果セットが無ければタブは 0 個
+
+書き込む文が混ざっていれば走らせる前に退避を取り、
+「成功した 2 文はすでに反映されています。［実行前へ戻す］」と出すようにしました。
+
+**ワーカーで走っているあいだ、前の答えが現在のもののように出ていた**
+
+17.8 秒かかる問い合わせで、結果領域には前のクエリの表がそのまま残り、
+「実行」の文字も変わらず、動くものは何もありませんでした（同期実行では「実行中…」になります）。
+薄くして作り直し中と分かるようにし、経過秒数を出し、ボタンの文字も揃えました。
+
+| | 直したこと |
+|---|---|
+| セルの詳細 | 次のクエリを実行しても開いたままで、消えた値を語り続けていた |
+| 選択の集計 | 次の結果へ持ち越され、1 セルの結果の隣に「10 セル · 合計 15」が出ていた |
+| 無効化の理由 | Commit / Rollback / ＋行 / －行 の 4 つが「何をするか」しか言わなかった |
+| プリペアド文 | 作っても画面のどこにも出なかった |
+| データ辞書 | 「全部の表と列を 1 枚で」と言いながら、ビューと索引が出ていなかった |
+| 節の見出し | すぐ上が「表」なのに、ここだけ INDEXES / SEQUENCES / PROCEDURES と英語 |
+| シーケンス | まだ採番していないと `null` という語が並んでいた |
+| リファレンス | 41,723px・58 節の文書で、カテゴリ選択が飛んだ直後に「58 カテゴリ」へ戻り、いまどこかを示すものが無かった |
+| 見出し | 画面全体で `H1: LuminaDB` の 1 つだけ。見出しで拾い読みする人には 1 塊だった |
+| ランドマーク | `<header>` に名前が無く、表の一覧を包む `<nav>` も無かった |
+| 装飾の図 | 見えている SVG 21 個すべてに `aria-hidden` が無かった |
+| `aria-rowcount` | 結果の総数を入れていたので、読み上げは 50,000 行と言うのに辿れるのは 2 万行だった |
+| 数の丸め | `0.1+0.2` は 0.3、`1/3.0` は 0.3333333333333333 と流儀が揃っていなかった |
+| 桁落ち | `12345678901234567890` が黙って `…567000` になっていた。印と説明を付けた |
+| 指数表記 | `1e+21` / `1e-9` だけ形が違って混ざっていた |
+| 真偽値 | `true` と文字列 `'true'` の違いが色だけだった（`✓ true` に） |
+| JSON のセル | 詳細を開くまで JSON だと分からなかった |
+| 実行時間 | 17,807.10 ms と 0.20 ms が同じ書式・同じ桁数だった |
+| 長い列名 | 80 文字の列名が 957px の柱になっていた（セルは切るのに見出しは切らない） |
+| 絞り込み | 大文字小文字の区別が無かった（エディタの検索にはある） |
+| レポート | 題が常に「LuminaDB の実行結果」で、暗い配色の指定も無かった |
+| 共有リンク | いま開いている URL の問い合わせ文字列を連れて行っていた |
+| 履歴の検索 | 全角で打つと当たらなかった |
+| スキーマ図 | 倍率が閉じると戻り、「全体を見る」でも位置が左端に残っていた |
+| コンソール | 絞り込みに「情報」「成功」が無く、絞り込み中も件数が全体を出していた |
+| 「元に戻す」の猶予 | 20 万行を書き換えたあとでも 12 秒で消えていた（30 秒に） |
+| スキーマ編集 | 既存表の「生成される DDL」が、実際には走らない `CREATE TABLE` だった |
+| 「もしかして」 | `o.id` に対して別の表の `id` を出していた（打った名前と同じに見える） |
+
+**作業中に自分で壊し、検査を足した**
+
+`const area` を同じ関数の中で 2 回書きました。素のスクリプトを `<script>` で
+並べる形なので、**そのファイルのグローバルが丸ごと消えます**。lint も
+SQL スイートも通り、実ブラウザの検査でようやく「`runQuery` が定義されていない」
+という遠い症状として出ました。lint に構文そのものの検査を足して、
+同じ壊し方をその場で落とすようにしました（`Cannot declare a let variable twice` で落ちることを確認）。
+
+**測り方が誤っていた 5 点**
+
+- **並べ替えの降順が効かない** — 効きます。再描画の前に DOM を読んでいました
+- **範囲選択の Ctrl+C が何もコピーしない** — 合成イベントで `activeElement` の条件を満たせていなかっただけ
+- **比較（diff）が列違いで無反応** — 「列の並びが違うので比べられません（留めた側 / いまの側）」と出ます
+- **SQL 取り込みの詳細がどこにも出ない** — データ画面から入れば「broken.sql: 3 / 4 件成功、1 件失敗 ✕ … → Table 'nosuch2' not found.」と出ます
+- **セル編集欄がセル幅を無視して広がる** — 列幅が広かっただけで、`cell − 8px` に収まっていました
+
+**確認**
+
+```
+実ブラウザ全件   53,413 / 53,413   PASS
+SQL スイート     47,451 / 47,451   PASS
+乱択             10,750 通り / 不一致 0
+bun run check / bun tools/lint.mjs   いずれも緑
+カバレッジ       エンジンの関数 287 個中 241 個（84%）
 ```
 
 ---
 
-## 運用機能・画面機能の変更
-
-### v1.14 で追加した運用機能
-
-ブラウザではクエリが UI スレッドを占有し、DB がページと同じ権限空間に置かれます。そこに効く 5 つの機能を追加しました。
-
-| 機能 | 用途 | SQL | JS API |
-|------|------|-----|--------|
-| **文単位タイムアウト** | 暴走クエリで画面が固まるのを防ぐ | `SET statement_timeout = 500` | `LuminaDB.timeout(500)` |
-| **読み取り専用モード** | iframe / 外部スクリプトへ安全に公開する | `SET read_only = ON` | `LuminaDB.readOnly(true, { lock: true })` |
-| **スナップショット** | 取り込み前に戻れる「メモリ内タイムトラベル」 | `CREATE / RESTORE / DROP SNAPSHOT s` | `LuminaDB.snapshot('s')` / `restore('s')` |
-| **ライブクエリ** | 書き込みに追従して UI を更新する | — | `LuminaDB.subscribe(sql, rows => ...)` |
-| **プロファイル / 遅いクエリログ** | どのクエリが重いかを可視化する | `SHOW PROFILE` / `SHOW SLOW QUERIES` | `LuminaDB.profile()` / `slowQueries()` |
-
-### v1.15 で追加した「ブラウザDBに必須」の 3 機能
-
-| 機能 | 解決する問題 | 使い方 |
-|------|--------------|--------|
-| **ワーカー実行** | クエリが UI スレッドを占有し、重い集計の間だけ画面が固まる | `LuminaDB.worker.*`（別スレッドの複製 DB で実行し、必要なら書き戻す） |
-| **スキーマ・マイグレーション** | 利用者の端末に古いスキーマが残り続ける | `LuminaDB.migrate([...])` + `PRAGMA user_version` |
-| **バックアップ入出力** | IndexedDB はブラウザを消せば消える。手元に取り出す経路が要る | `LuminaDB.download()` / `LuminaDB.backup()` / `LuminaDB.restoreBackup()` |
-
-```js
-// 1. 重いクエリを UI スレッドの外で走らせる（画面は固まらない）
-await LuminaDB.worker.start();
-await LuminaDB.worker.sync();                        // 現在の DB をワーカーへ複製
-const r = await LuminaDB.worker.query('SELECT g, COUNT(*) FROM big GROUP BY g');
-await LuminaDB.worker.pull();                        // ワーカー側で書いた結果を戻す
-LuminaDB.worker.stop();
-
-// 2. 版数を見て差分だけ適用する（途中で失敗したらスナップショットで自動ロールバック）
-LuminaDB.migrate([
-  { version: 1, up: 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)' },
-  { version: 2, up: 'ALTER TABLE notes ADD COLUMN tag TEXT' },
-  { version: 3, up: api => api.exec("INSERT INTO notes (id, body) VALUES (1, 'hello')") }
-]);
-// → { applied: [1, 2, 3], from: 0, to: 3 }
-
-// 3. 完全な状態（スキーマ・データ・ビュー・関数・版数）を 1 ファイルで往復
-LuminaDB.download('mydb.json');
-LuminaDB.restoreBackup(await file.text());
-```
-
-保存の排他は **Web Locks API** で直列化されるようになりました（従来の楽観ロックだけでは
-「バージョン読み取り → 書き込み」の間に他タブが割り込む窓が残っていました）。
-
-### v1.16 で追加した「ブラウザDBに必須」の 3 機能
-
-| 機能 | 解決する問題 | 使い方 |
-|------|--------------|--------|
-| **差分永続化** | 1 行変えただけでも DB 全体を再直列化・再暗号化していた | 自動（テーブル単位。`LuminaDB.saveStats()` で内訳を確認） |
-| **バッチ読み出し** | `rows()` は全件をメモリへ載せるので大きな表で破綻する | `LuminaDB.eachBatch()` / `LuminaDB.cursor()` |
-| **タブ間の追従・離脱保護** | 他タブの更新に気づけない / 未保存のまま閉じてしまう | `LuminaDB.autoReload(true)` と `beforeunload` ガード（自動） |
-
-差分永続化はテーブルごとに「変更世代 : 行数 : 容量」の指紋を持ち、前回保存と同じ表は
-書き直しません。60,000 行の DB で実測すると、初回の全保存 25ms に対し、小さな表を 1 つ
-更新しただけの保存は **2ms**（変更なしの保存は 1ms・書き込み 0 テーブル）です。
-
-### v1.24 で整理した画面機能
-
-サイドバーにあった **Export SQL / Import SQL / Import CSV / Test Data** の 4 ボタンは、
-説明が無く・場所を取り・押すまで何が起きるか判らないものでした。**Data** の 1 ボタンに集約し、
-中身をタブ付きのパネルへ移して、各操作に「何をするか・何が要るか」を書いてあります（`Ctrl+Shift+D`）。
-
-| タブ | 内容 |
-|------|------|
-| **書き出し** | SQL ダンプ（`CREATE TABLE` + `INSERT`）／全テーブルの JSON。書き出した表数と文字数を表示 |
-| **読み込み** | SQL ファイル（`;` 区切りで順に実行）／CSV ファイル。`.sql` `.csv` のドラッグ&ドロップにも対応 |
-| **テストデータ** | 既存のダミー行生成（対象表と行数） |
-
-あわせて入出力そのものも直しました。
-
-| 項目 | v1.23 まで | v1.24 |
-|------|-----------|-------|
-| SQL インポートの失敗 | 「N / M 件実行しました」だけで、**どの文がなぜ落ちたか判らなかった** | 失敗した文とエラー内容を一覧表示 |
-| CSV パーサ | 画面独自の簡易実装で、**引用符の中の改行で行が壊れた** | API 側の RFC 4180 パーサを共用（引用符内のカンマ・改行に対応） |
-| CSV の取り込み先 | 既存の表のみ・列数の完全一致が必須 | 「＋ 新しい表を作る」でヘッダーから表を作成し型を推定。取り込み前に既存行を消すオプションも |
-
-### v1.23 で追加・修正した画面機能
-
-| 機能 | 解決する問題 | 操作 |
-|------|--------------|------|
-| **スキーマ検索** | 表が増えるとサイドバーを目で探すしかなく、列名からは辿れなかった | サイドバーの検索欄。表名・列名の部分一致で絞り込み、列に当たった表は自動で展開する。`Esc` でクリア |
-| **エディタの高さ変更** | エディタが 128px 固定で、長い SQL が数行しか見えなかった | エディタ下端の境界をドラッグ（キーボードは矢印キー）。ダブルクリックで既定へ戻す。高さはブラウザに保存される |
-| **Explain ボタン** | 実行計画を見るには毎回 `EXPLAIN` を手で付けていた | エディタ上部の `Explain`（`Ctrl+Shift+E`）。カーソル位置の文の計画だけを出し、データは書き換えない |
-| **TSV コピー** | 結果を表計算ソフトへ貼る手段が無かった | 結果ツールバーの `Copy TSV` |
-| **行選択の解除（不具合修正）** | 行を選んでから並べ替え・絞り込みをすると、`− Row` が**別の行を削除**していた | 表示順が変わる操作で選択を解除する |
-| **書き出しが絞り込みに追従（不具合修正）** | 絞り込み中でも CSV / JSON / Markdown / INSERT は絞り込み前の全行を出していた | 画面に見えている行だけを書き出す |
-| **CSV の NULL 表現（不具合修正）** | すべての値を `"..."` で囲むため NULL と空文字が区別できなかった | 引用は必要なときだけ。NULL は空欄、空文字は `""` |
-
-### v1.22 で追加した画面機能
-
-| 機能 | 解決する問題 | 操作 |
-|------|--------------|------|
-| **列プロファイル** | 「この列に何が入っているか」を見るのに毎回 SQL を書いていた | テーブル行のグラフアイコン。行数・NULL 数と割合・相異なり数・最小/最大・平均・文字数の幅・出現上位 3 件を一覧する。列名クリックでその列の分布クエリをエディタへ |
-| **ER 図** | 外部キーの関係が画面のどこにも出ていなかった | サイドバー右上の `ER図`。親を上・子を下に並べ、外部キーを矢印で結ぶ。表クリックで `SELECT`、`Copy SVG` で図をコピー |
-
-### v1.21 で追加した画面機能
-
-| 機能 | 解決する問題 | 操作 |
-|------|--------------|------|
-| **エディタタブ** | 別のクエリを試すたびに書きかけを消すか、1 枚のエディタに積み上げるしかなかった | エディタ上部のタブ。`＋`（`Ctrl+Alt+T`）で追加、`×`（`Ctrl+Alt+W`）で閉じる、`Alt+1〜9` で切替。タブ名は SQL から自動で付き、ダブルクリックで手動命名できる。内容と undo 履歴はタブごとに保持され、ブラウザに保存されるのでリロードしても残る |
-| **警告のコンソール出力** | `IF EXISTS` で何もしなかった DDL や `WHERE` なしの全行更新が「成功」としか出なかった | 実行ログコンソール（``Ctrl+` ``）に `WRN` 行として出る。SQL からは `SHOW WARNINGS` で読める |
-
-### v1.20 で追加した画面機能
-
-| 機能 | 解決する問題 | 操作 |
-|------|--------------|------|
-| **結果グリッドの行追加・行削除** | セル編集はできても行の増減は SQL を書く必要があった | セルをクリックして行を選択 → `− Row` で削除、`+ Row` で既定値の行を追加。編集可能なグリッドでのみ有効で、キー値はプレースホルダで束縛される |
-| **クエリ履歴パネル** | `Ctrl+↑↓` の巡回だけでは「少し前のあの1文」に戻れなかった | `History` ボタンで一覧。検索で絞り込み、クリックでエディタへ読み込み、`Run` で即実行 |
-
-### v1.19 で追加した画面機能
-
-| 機能 | 解決する問題 | 操作 |
-|------|--------------|------|
-| **結果グリッドの直接編集** | 1 セル直すだけでも `UPDATE` を書く必要があった | セルを**ダブルクリック**して編集、Enter で確定・Esc で取消。単一表の SELECT でキー列（PK / UNIQUE）が結果に含まれるときだけ有効で、可否と理由はツールバーのバッジに出る。入力値は必ずプレースホルダでバインドするため、引用符やセミコロンを含む値も安全に保存される |
-| **Markdown / INSERT でコピー** | 結果を課題票へ貼ったり別DBへ移すのに手作業が要った | `Copy MD` は Markdown 表（`\|` と改行をエスケープ）、`Copy INSERT` は `INSERT` 文（引用符を二重化）としてクリップボードへ |
-| **ショートカット一覧** | 使える操作が画面から判らなかった | ツールバーの `?` ボタン、またはキーボードの `?`。Esc で全モーダルを閉じる |
-
-### v1.18 で追加した画面機能
-
-商用DBクライアント（DBeaver / pgAdmin / SSMS）で日常的に使う操作を揃えました。
-
-| 機能 | 解決する問題 | 操作 |
-|------|--------------|------|
-| **結果グリッドの絞り込み** | 数千行の結果から目的の行を探すのに、毎回 SQL へ `WHERE` を足していた | 結果上部の絞り込み欄（全列を対象に部分一致。件数は「絞り込み後 / 全件」で表示） |
-| **セル詳細ビュー** | 長いテキストや JSON がセル内で切れて読めなかった | セルをクリック → 型・長さ・生の値を表示（JSON はワンクリックで整形・コピー可） |
-| **スキーマツリーの展開** | 列名と制約を確認するのに `DESCRIBE` を打つ必要があった | テーブル名の左の ▶ で展開。列ごとに型と `PK` / `FK` / `UQ` / `NN` / `AI` / `GEN` のバッジを表示し、クリックでカーソル位置へ列名を挿入 |
-| **オブジェクト一覧の拡充** | ビューとトリガーしか一覧できなかった | Indexes / Sequences / Procedures / Functions のセクションを追加（ビューの `CHECK OPTION` も表示） |
-| **トランザクション操作バー** | `BEGIN` / `COMMIT` / `ROLLBACK` を毎回手で打ち、未確定かどうかが画面から分からなかった | Begin / Commit / Rollback ボタンと状態表示（未確定の変更数つき。トランザクション中は自動保存を止める） |
-| **カーソル位置の文だけ実行** | 複数文を書き溜めたエディタから 1 文だけ試せなかった | `Ctrl+Enter` でカーソル位置の文のみ実行（`Ctrl+Shift+Enter` は従来どおり全文）。文字列リテラル内の `;` は区切りとして扱わない |
-
-### v1.17 で追加したブラウザDB機能
-
-| 機能 | 解決する問題 | API |
-|------|--------------|-----|
-| **式コンパイルキャッシュ** | 同じ形のクエリを何百回も投げると、毎回の式コンパイルが支配的になる | 自動（`LuminaDB.cacheStats()` でヒット率を確認） |
-| **CSV 取り込み / 書き出し** | ファイルやフェッチしたテキストを表に落とす経路が JS API に無かった | `LuminaDB.importCSV()` / `exportCSV()` |
-| **タブのリーダー選出** | 複数タブで同じ定期処理が重複して走る | `LuminaDB.onLeader(cb)` / `isLeader()` |
-
-式キャッシュは式テキストをキーにした LRU（既定 500 件）です。ユーザー変数・`LAST_INSERT_ID()`・
-シーケンス・ユーザー定義関数など「実行時点の状態を式へ畳み込む」構文が含まれる場合はキャッシュしません。
-同一クエリの反復では実測で **約 2 倍** 速くなります。
-
-```js
-// CSV（RFC 4180: 引用符内のカンマ・改行・二重引用符に対応。空欄は NULL、型は列ごとに推定）
-LuminaDB.importCSV(await file.text(), 'sales', { create: true });
-LuminaDB.importCSV(text, 'sales', { replace: true, delimiter: ';' });
-const csv = LuminaDB.exportCSV('sales');
-
-// リーダータブだけが重い定期処理を担う（閉じると別タブが自動昇格）
-const handle = LuminaDB.onLeader(() => startBackgroundSync());
-handle.release();
-
-LuminaDB.cacheStats();  // { hits: 204, misses: 1, size: 1, max: 500, hitRate: 0.995 }
-```
-
-```js
-// 差分保存が効いているかの確認
-LuminaDB.saveStats();   // { tables: 5, written: 1, skipped: 4, removed: 0, full: false }
-
-// 大きな結果を一定件数ずつ処理する（ピークメモリは batch 件ぶんだけ）
-LuminaDB.eachBatch('SELECT * FROM big ORDER BY id', [], 1000, rows => render(rows));
-for (const row of LuminaDB.cursor('SELECT * FROM big ORDER BY id')) { /* ... */ }
-
-// 他タブの保存に自動追従（未保存の変更が無いときだけ読み直す）
-LuminaDB.autoReload(true);
-```
-
-```js
-// ライブクエリ: 結果が変わったときだけコールバックされる（無関係な書き込みでは呼ばれない）
-const sub = LuminaDB.subscribe('SELECT COUNT(*) AS c FROM users', rows => render(rows[0].c));
-sub.unsubscribe();
-
-// 読み取り専用で公開する（lock: true にすると SQL の SET read_only = OFF では解除できない）
-LuminaDB.readOnly(true, { lock: true });
-
-// 壊す前にスナップショットを取り、失敗したら戻す
-LuminaDB.snapshot('before_import');
-try { LuminaDB.importJSON('users', rows); } catch (e) { LuminaDB.restore('before_import'); }
-
-// JSON 入出力 / 決定的な乱数（テストデータの再現）
-LuminaDB.importJSON('metrics', [{ id: 1, v: 10 }], { create: true });
-const dump = LuminaDB.exportJSON(['metrics']);
-LuminaDB.query("SET seed = 0.42");   // 以降 RAND() が再現可能になる
-```
-
-```js
-await LuminaDB.storage();
-// { supported: true, usage: 12345678, quota: 9876543210, usagePercent: 0.12,
-//   persisted: false, estimatedBytes: 4096, tables: 3, rows: 20 }
-
-await LuminaDB.persist();   // { granted: true | false }
-```
-
-```sql
-SHOW STORAGE;    -- tables / rows / string_pool_bytes / estimated_bytes / estimated_mb ...
-SHOW SETTINGS;   -- セッション設定と実効分離レベル
-```
+**v1.51 以前**は [docs/CHANGELOG-archive.md](docs/CHANGELOG-archive.md) にあります
+（49 版ぶん）。直近 3 版だけをここに置き、それ以前は移す取り決めです。

@@ -1,6 +1,11 @@
     // ============================================================================
     // [DatabaseEngine IO] - IndexedDB 用ダンプ / SQL エクスポート / ダミーデータ生成
     // ============================================================================
+
+    // 使える識別子の形。engine-core.js の _unquoteBacktickIdents と同じ規則。
+    // 式ライブラリの外に置く（__EXPR_LIB の return へ足すと生成コードが変わる）
+    const LUMINA_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
     Object.assign(DatabaseEngine.prototype, {
 
       exportForIDB() {
@@ -16,6 +21,8 @@
             rowCount: t.rowCount, capacity: t.capacity,
             strPools: t.strPools, strMaps: t.strMaps, cols: Object.create(null),
             colTypes: t.colTypes,
+            // 書かれたとおりの列名。無い版の保存データから読んでも空になるだけで害はない
+            colLabels: t.colLabels,
             foreignKeys: t.foreignKeys,
             primaryKey: t.primaryKey,
             uniqueCols: t.uniqueCols,
@@ -30,15 +37,24 @@
             identityFloor: t.identityFloor || 1,
             collations: t.collations,
             colTypeSpec: t.colTypeSpec,
+            ftIndexes: t.ftIndexes,
             // 差分保存用の指紋。前回保存時と同じなら中身は書き直さない
             // （変更世代・行数・容量の3点。値の上書きは version、行の増減は rowCount が拾う）
             fp: `${t.version || 0}:${t.rowCount}:${t.capacity}`,
+            // 変更世代そのものも保存する。取り込み時に作り直すと採番が 0 から
+            // やり直しになり、保存済みの指紋と**偶然一致**して「変わっていない」と
+            // 判定されうる（実際 addColumn 2 回で colVersion が 2 になる表を読み直すと
+            // 1 に戻り、その後 1 回書き換えて 2 になった列が保存を飛ばされていた）
+            version: t.version || 0,
+            colVersion: Object.assign(Object.create(null), t.colVersion || {}),
             indexCols: Object.keys(t.indices)
           };
           for(const c of Object.keys(t.cols)) {
             dump[tName].cols[c] = {
               num: t.cols[c].num.slice(0, t.rowCount),
-              meta: t.cols[c].meta.slice(0, t.rowCount)
+              meta: t.cols[c].meta.slice(0, t.rowCount),
+              // 列単位の差分保存用の指紋。行数も混ぜるので、行の増減でも変わる
+              fp: `${(t.colVersion && t.colVersion[c]) || 0}:${t.rowCount}`
             };
           }
         }
@@ -57,11 +73,46 @@
         dump.__matviews__ = JSON.parse(JSON.stringify(this.matViews));
         dump.__functions__ = JSON.parse(JSON.stringify(this.functions));
         dump.__procparams__ = JSON.parse(JSON.stringify(this.procParams || {}));
+        dump.__tablelabels__ = Object.assign(Object.create(null), this.tableLabels || {});
         dump.__userversion__ = this.userVersion || 0;
         return dump;
       },
 
-      importFromIDB(dump) {
+      // dump のキーは**外から来た文字列**である。控えのファイルは人づてに渡るので、
+      // ここは信頼できない入力の入口だと考えること。
+      //
+      // 以前ここに名前の検査が無く、細工した控えを restoreBackup へ渡すと
+      // `x<img src=x onerror=...>` という名前の表を作れた。画面の一覧は表名を
+      // innerHTML へ入れるので、**その要素が実際に DOM へ入った**
+      // （実行は CSP が止めた。つまり止めていたのが CSP 1 枚だけ、という状態）。
+      // しかも一度入ると DROP TABLE が同じ名前検査で弾くので**消せない**。
+      //
+      // 断るのは入口。opts.strict なら投げ、そうでなければその表だけ飛ばして
+      // 名前を控える（既に汚れた保存領域を丸ごと読めなくしないため。飛ばす表は
+      // どのみち SQL から名指しできないので、使える形では何も失われない）
+      _invalidNamesIn(dump) {
+        const bad = [];
+        for (const tName of Object.keys(dump || {})) {
+          if (tName.startsWith('__')) continue;
+          if (!LUMINA_IDENT_RE.test(tName)) { bad.push(tName); continue; }
+          const dt = dump[tName];
+          const cols = (dt && dt.cols) ? Object.keys(dt.cols) : [];
+          const badCol = cols.find(c => !LUMINA_IDENT_RE.test(c));
+          if (badCol !== undefined) bad.push(tName + '.' + badCol);
+        }
+        return bad;
+      },
+
+      importFromIDB(dump, opts) {
+        const strict = !!(opts && opts.strict);
+        const badNames = this._invalidNamesIn(dump);
+        if (badNames.length && strict) {
+          const shown = badNames.slice(0, 3).map(n => "'" + n + "'").join(', ');
+          throw new Error(`Backup rejected: ${badNames.length} table or column name(s) are not usable identifiers (${shown}${badNames.length > 3 ? ', ...' : ''}). `
+              + 'LuminaDB identifiers may contain only letters, digits and underscores, and cannot start with a digit.');
+        }
+        const skipNames = new Set(badNames.map(n => n.split('.')[0]));
+        this.importSkippedNames = badNames;
         // 復元データのキーはユーザーデータ由来のため、null プロトタイプの辞書へコピーする
         this.tables = Object.create(null);
         this._attachEngineRef(); // 相関サブクエリ用のエンジン参照を張り直す
@@ -75,10 +126,12 @@
         this.matViews = Object.assign(Object.create(null), (dump && dump.__matviews__) ? JSON.parse(JSON.stringify(dump.__matviews__)) : {});
         this.functions = Object.assign(Object.create(null), (dump && dump.__functions__) ? JSON.parse(JSON.stringify(dump.__functions__)) : {});
         this.procParams = Object.assign(Object.create(null), (dump && dump.__procparams__) ? JSON.parse(JSON.stringify(dump.__procparams__)) : {});
+        this.tableLabels = Object.assign(Object.create(null), (dump && dump.__tablelabels__) || {});
         this.userVersion = (dump && typeof dump.__userversion__ === 'number') ? dump.__userversion__ : 0;
         // for..in ではなく Object.keys（汚染された Object.prototype のキーを拾わないため）
         for(const tName of Object.keys(dump)) {
           if (tName.startsWith('__')) continue;
+          if (skipNames.has(tName)) continue;    // 名前が使えない表は載せない（上の検査）
           const dt = dump[tName];
           const t = new Table(Math.max(dt.capacity, dt.rowCount));
           t.rowCount = dt.rowCount;
@@ -97,6 +150,7 @@
             t.strMaps[c] = map;
           }
           t.colTypes = Object.assign(Object.create(null), dt.colTypes || {});
+          t.colLabels = Object.assign(Object.create(null), dt.colLabels || {});
           t.foreignKeys = dt.foreignKeys || [];
           t.primaryKey = dt.primaryKey || null;
           t.uniqueCols = dt.uniqueCols || [];
@@ -111,6 +165,10 @@
           t.identityFloor = dt.identityFloor || 1;
           t.collations = Object.assign(Object.create(null), dt.collations || {});
           t.colTypeSpec = Object.assign(Object.create(null), dt.colTypeSpec || {});
+          t.ftIndexes = Object.assign(Object.create(null), dt.ftIndexes || {});
+          // 変更世代は addColumn などで進んでしまうので、列を作り終えてから戻す
+          if (typeof dt.version === 'number') t.version = dt.version;
+          t.colVersion = Object.assign(Object.create(null), dt.colVersion || {});
           t.rebuildIndices();
           // PK / UNIQUE の自動インデックスに加え、ユーザー作成インデックスも復元する
           [...(t.primaryKey ? [t.primaryKey] : []), ...t.uniqueCols, ...(dt.indexCols || [])].forEach(c => { if (t.cols[c]) t.createIndex(c); });
@@ -203,22 +261,42 @@
 
       // 複数文をまとめて実行する（スクリプト実行）。エラーがあっても後続の文を実行し、
       // 文ごとの結果と成功/失敗数を返す
-      executeScript(sqlText) {
+      // onStatement(done, total, sql) を渡すと、1 文終えるごとに呼ぶ。
+      // メインスレッドでは描き直す隙が無いので効かないが、ワーカーの中なら
+      // そこから進み具合を送れる（17 秒かかる実行で、動くものが
+      // 経過秒だけ、という状態を埋めるため）
+      executeScript(sqlText, onStatement) {
           const statements = this.splitStatements(String(sqlText == null ? '' : sqlText));
-          const results = statements.map(stmt => {
+          const report = typeof onStatement === 'function' ? onStatement : null;
+          const results = statements.map((stmt, i) => {
               const res = this.executeQuery(stmt);
+              if (report) { try { report(i + 1, statements.length, stmt); } catch (e) { /* 報告の失敗で実行を止めない */ } }
               return { sql: stmt, ...res };
           });
           const succeeded = results.filter(r => !r.error).length;
-          return { results, total: statements.length, succeeded, failed: statements.length - succeeded };
+          // 各文の警告をまとめて上へ返す。
+          //
+          // 1 文ずつ流すと `DELETE FROM t` は NO_WHERE 警告を返すのに、
+          // スクリプトにすると warnings がどこにも出ていなかった。
+          // うっかりの全件削除がいちばん起きるのは複数文を続けて流すときなので、
+          // 警告が消えるのはちょうど逆向きだった。どの文のものかも判るようにする
+          const warnings = [];
+          results.forEach(r => {
+              (r.warnings || []).forEach(w => warnings.push({ ...w, Statement: String(r.sql).replace(/\s+/g, ' ').trim().slice(0, 120) }));
+          });
+          const out = { results, total: statements.length, succeeded, failed: statements.length - succeeded };
+          if (warnings.length > 0) out.warnings = warnings;
+          return out;
       },
 
       // 単一テーブルの CREATE TABLE 文を組み立てる（SHOW CREATE TABLE / exportSQL 共用）
       buildCreateTableSQL(tName) {
           const t = this.tables[tName];
+          const tLabel = this.tableLabel ? this.tableLabel(tName) : tName;
           const cols = t.getColumnNames();
           const colDefs = cols.map(c => {
-              let def = c + (t.colTypes[c] && t.colTypes[c] !== 'ANY' ? ` ${t.colTypes[c]}` : '');
+              // 定義は書かれた綴りで出す。読み込み直せば同じ表に戻る
+              let def = t.label(c) + (t.colTypes[c] && t.colTypes[c] !== 'ANY' ? ` ${t.colTypes[c]}` : '');
               // 生成列は型のみ + GENERATED ALWAYS AS (expr) STORED（他の修飾は付かない）
               if (t.generatedCols && c in t.generatedCols) {
                   return def + ` GENERATED ALWAYS AS (${t.generatedCols[c]}) STORED`;
@@ -259,17 +337,50 @@
                   colDefs.push(`${chk.name ? `CONSTRAINT ${chk.name} ` : ''}CHECK (${chk.expr})`);
               });
           }
-          return `CREATE ${t.isTemp ? 'TEMPORARY ' : ''}TABLE ${tName} (${colDefs.join(', ')})`;
+          return `CREATE ${t.isTemp ? 'TEMPORARY ' : ''}TABLE ${tLabel} (${colDefs.join(', ')})`;
       },
 
-      exportSQL() {
-          let sqlLines = [];
+      // SQL ダンプの本体。1 文ずつ emit へ渡す。
+      //
+      // 従来は全部を配列へ積んで最後に join していたので、20 万行の表で 5.5MB の
+      // 文字列が 1 本できていた（配列と合わせて山が二重になる）。書き出し先が
+      // Blob なら断片の配列をそのまま渡せるので、連結を挟まずに済む
+      _exportSQLTo(emit) {
+          // 書き出した SQL は「読み戻せる」ことが前提の成果物。
+          //
+          // 新しいページには users / products / orders が最初から在るので、
+          // そのまま取り込むと 8 文中 6 文が `Table 'users' already exists.` /
+          // `PRIMARY KEY constraint failed` で落ちていた。自分の表 1 つを
+          // 書き出したつもりが「6 件失敗」と出るので、何が起きたのか判らない。
+          //
+          // 先頭で同名の表を落としてから作る。外部キーがあるので、
+          // **参照する側から先に**落とす（親を先に落とすと弾かれる）
+          {
+            const names = Object.keys(this.tables)
+                .filter(n => !n.startsWith('__tmp_') && !this.tables[n].isTemp);
+            const refs = Object.create(null);       // 表 -> それが参照している表
+            names.forEach(n => {
+                refs[n] = new Set((this.tables[n].foreignKeys || []).map(fk => fk.refTable).filter(r => names.includes(r) && r !== n));
+            });
+            // 「まだ誰からも参照されていない表」から順に取り出す。
+            // A が B を参照しているなら A を先に落とさないと弾かれる
+            const remaining = new Set(names);
+            const order = [];
+            while (remaining.size > 0) {
+                const free = [...remaining].filter(n =>
+                    ![...remaining].some(other => other !== n && refs[other].has(n)));
+                // 循環参照で 1 つも取れなくなったら、残りをそのまま出す（実害は無い）
+                const batch = free.length > 0 ? free : [...remaining];
+                batch.forEach(n => { order.push(n); remaining.delete(n); });
+            }
+            order.forEach(n => emit(`DROP TABLE IF EXISTS ${n};`));
+          }
           for (let tName in this.tables) {
               if (tName.startsWith('__tmp_')) continue;
               if (this.tables[tName].isTemp) continue; // TEMPORARY テーブルはエクスポート対象外
               const t = this.tables[tName];
               const cols = t.getColumnNames();
-              sqlLines.push(`${this.buildCreateTableSQL(tName)};`);
+              emit(`${this.buildCreateTableSQL(tName)};`);
 
               if (t.rowCount > 0) {
                   for (let i = 0; i < t.rowCount; i += 100) {
@@ -291,7 +402,7 @@
                           });
                           values.push(`(${rowVals.join(', ')})`);
                       }
-                      sqlLines.push(`INSERT INTO ${tName} (${cols.join(', ')}) VALUES ${values.join(', ')};`);
+                      emit(`INSERT INTO ${tName} (${cols.join(', ')}) VALUES ${values.join(', ')};`);
                   }
               }
 
@@ -306,7 +417,7 @@
               const implicitIdx = new Set([t.primaryKey].concat(t.uniqueCols || []).filter(Boolean));
               for (let c in t.indices) {
                   if (implicitIdx.has(c) && !namedIdx[c]) continue;
-                  sqlLines.push(`CREATE INDEX ${namedIdx[c] || `idx_${tName}_${c}`} ON ${tName} (${c});`);
+                  emit(`CREATE INDEX ${namedIdx[c] || `idx_${tName}_${c}`} ON ${tName} (${c});`);
               }
           }
           // ビュー定義を出力（プロシージャは本体に';'を含むためSQLエクスポート対象外）
@@ -314,13 +425,13 @@
               const meta = (this.viewMeta && this.viewMeta[vName]) || null;
               if (meta && meta.temp) continue;   // TEMPORARY VIEW はエクスポートしない
               const vm = (meta && meta.checkOption) ? ` WITH ${meta.checkOption} CHECK OPTION` : '';
-              sqlLines.push(`CREATE VIEW ${vName} AS ${this.views[vName]}${vm};`);
+              emit(`CREATE VIEW ${vName} AS ${this.views[vName]}${vm};`);
           }
           // シーケンス定義と現在値（SETVAL で再インポート時に採番位置を復元する）
           for (const sn in this.sequences) {
               const s = this.sequences[sn];
-              sqlLines.push(`CREATE SEQUENCE ${sn} START WITH ${s.start} INCREMENT BY ${s.increment};`);
-              if (s.value !== null) sqlLines.push(`SELECT SETVAL('${sn}', ${s.value});`);
+              emit(`CREATE SEQUENCE ${sn} START WITH ${s.start} INCREMENT BY ${s.increment};`);
+              if (s.value !== null) emit(`SELECT SETVAL('${sn}', ${s.value});`);
           }
           // ユーザー定義関数 / プロシージャ / トリガー / コメント。
           // 従来はどれも出力されず、SQL ダンプがスキーマの完全なバックアップに
@@ -330,26 +441,41 @@
           for (const fn in (this.functions || {})) {
               const f = this.functions[fn];
               const params = (f.params || []).map(p => (typeof p === 'string' ? `${p} ANY` : `${p.name} ${p.type || 'ANY'}`)).join(', ');
-              sqlLines.push(`CREATE FUNCTION ${fn}(${params}) RETURNS ${f.returns || 'ANY'} AS RETURN ${f.body};`);
+              emit(`CREATE FUNCTION ${fn}(${params}) RETURNS ${f.returns || 'ANY'} AS RETURN ${f.body};`);
           }
           for (const pn in (this.procedures || {})) {
               const body = this.procedures[pn];
               const stmts = Array.isArray(body) ? body : [String(body)];
               const params = (this.procParams && this.procParams[pn]) ? this.procParams[pn].join(', ') : '';
-              sqlLines.push(`CREATE PROCEDURE ${pn}(${params}) BEGIN ${stmts.map(x => `${x};`).join(' ')} END;`);
+              emit(`CREATE PROCEDURE ${pn}(${params}) BEGIN ${stmts.map(x => `${x};`).join(' ')} END;`);
           }
           for (const tn in (this.triggers || {})) {
               const tr = this.triggers[tn];
               const stmts = Array.isArray(tr.statements) ? tr.statements : [String(tr.statements)];
-              sqlLines.push(`CREATE TRIGGER ${tn} ${String(tr.timing).toUpperCase()} ${String(tr.event).toUpperCase()} ON ${tr.table} FOR EACH ROW BEGIN ${stmts.map(x => `${x};`).join(' ')} END;`);
+              emit(`CREATE TRIGGER ${tn} ${String(tr.timing).toUpperCase()} ${String(tr.event).toUpperCase()} ON ${tr.table} FOR EACH ROW BEGIN ${stmts.map(x => `${x};`).join(' ')} END;`);
           }
           for (const key in (this.comments || {})) {
               const i = key.indexOf(':');
               if (i === -1) continue;
               const kind = key.slice(0, i).toUpperCase(), target = key.slice(i + 1);
-              sqlLines.push(`COMMENT ON ${kind} ${target} IS ${this._quoteLiteral(this.comments[key])};`);
+              emit(`COMMENT ON ${kind} ${target} IS ${this._quoteLiteral(this.comments[key])};`);
           }
-          return sqlLines.join('\n');
+      },
+
+      // 互換のため 1 本の文字列を返す（外部 API とテストが使う）
+      exportSQL() {
+          const out = [];
+          this._exportSQLTo(s => out.push(s));
+          return out.join('\n');
+      },
+
+      // Blob へそのまま渡せる断片の配列（巨大な連結を作らない）。
+      // 行区切りを含めて返すので new Blob(parts) がダンプそのものになる
+      exportSQLParts() {
+          const parts = [];
+          let first = true;
+          this._exportSQLTo(s => { if (!first) parts.push('\n'); first = false; parts.push(s); });
+          return parts;
       },
 
       // ダミーデータ生成: 制約（PK/UNIQUE/FK/NOT NULL/型）を尊重した値を組み立て、

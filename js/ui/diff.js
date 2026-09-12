@@ -17,7 +17,7 @@
     function pinCurrentResult() {
         const rows = currentResultData;
         if (!Array.isArray(rows) || rows.length === 0) {
-            showToast(i18nT('留めておく結果がありません。'), true);
+            showToast(i18nT('ピン留めできる結果がありません。'), true);
             return null;
         }
         if (typeof isResultSet === 'function' && !isResultSet(rows)) {
@@ -31,7 +31,7 @@
             at: new Date()
         };
         renderDiffButtons();
-        showToast(i18nT('この結果を留めました（{0} 行）。次の実行と比べられます。', rows.length.toLocaleString()));
+        showToast(i18nT('この結果をピン留めしました（{0} 行）。次の実行と比べられます。', rows.length.toLocaleString()));
         return pinnedResult;
     }
 
@@ -66,7 +66,7 @@
         const bc = before.length ? Object.keys(before[0]) : [];
         const ac = after.length ? Object.keys(after[0]) : [];
         if (bc.length !== ac.length || bc.some((c, i) => c !== ac[i])) {
-            return { error: i18nT('列の並びが違うので比べられません（留めた側: {0} / いまの側: {1}）。', bc.join(', '), ac.join(', ')) };
+            return { error: i18nT('列の並びが違うので比べられません（ピン留めした側: {0} / いまの側: {1}）。', bc.join(', '), ac.join(', ')) };
         }
         const cols = bc;
         const key = inferDiffKey(before, after, cols);
@@ -131,7 +131,7 @@
     }
 
     function runDiff() {
-        if (!pinnedResult) { showToast(i18nT('先に結果を留めてください。'), true); return null; }
+        if (!pinnedResult) { showToast(i18nT('先に結果をピン留めしてください。'), true); return null; }
         const now = currentResultData;
         if (!Array.isArray(now) || now.length === 0) {
             showToast(i18nT('比べる相手の結果がありません。'), true);
@@ -171,7 +171,7 @@
         const changed = res.rows.filter(r => r.差分 === '変更').length;
         const when = pinnedResult.at.toLocaleTimeString();
         const html = `<div class="mb-3 shrink-0 rounded border border-blue-300 bg-blue-50 px-3 py-2 text-xs leading-relaxed text-blue-900">`
-            + `<div class="font-semibold mb-0.5">${escapeHtml(i18nT('留めた結果（{0}）との差分', when))}</div>`
+            + `<div class="font-semibold mb-0.5">${escapeHtml(i18nT('ピン留めした結果（{0}）との差分', when))}</div>`
             + `<div>${escapeHtml(i18nT('追加 {0} · 削除 {1} · 変更 {2} · 一致 {3}', added, removed, changed, res.same))}`
             + ` — ${escapeHtml(res.key
                   ? i18nT('{0} を鍵にして突き合わせました。', res.key)
@@ -187,22 +187,43 @@
         if (pin) {
             pin.setAttribute('aria-pressed', pinnedResult ? 'true' : 'false');
             pin.title = pinnedResult
-                ? i18nT('留めてある結果（{0} 行 / {1}）。もう一度押すと今の結果に置き換えます。',
+                ? i18nT('ピン留めしてある結果（{0} 行 / {1}）。もう一度押すと今の結果に置き換えます。',
                     pinnedResult.data.length.toLocaleString(), pinnedResult.at.toLocaleTimeString())
-                : i18nT('いまの結果を留める（あとで次の結果と比べる）');
+                : i18nT('いまの結果をピン留めする（あとで次の結果と比べる）');
             // 文字も変える。色と aria-pressed だけだと、
-            // 押したのか押していないのかが見た目からは読み取りにくい
-            pin.textContent = pinnedResult ? i18nT('📌 留めた') : i18nT('📌 留める');
+            // 押したのか押していないのかが見た目からは読み取りにくい。
+            // 書き換えるのは見出しの span だけ（ボタン直下には説明文の div も居る）
+            const pinLabel = document.getElementById('pinResultLabel');
+            if (pinLabel) pinLabel.textContent = pinnedResult ? i18nT('📌 ピン留め済み') : i18nT('📌 この結果をピン留め');
             pin.setAttribute('aria-label', pin.title);
             pin.classList.toggle('text-blue-700', !!pinnedResult);
             pin.classList.toggle('border-blue-300', !!pinnedResult);
             pin.classList.toggle('bg-blue-50', !!pinnedResult);
         }
         if (cmp) {
-            cmp.disabled = !pinnedResult;
             cmp.title = pinnedResult
-                ? i18nT('留めた結果といまの結果を比べる')
-                : i18nT('先に 📌 で結果を留めてください');
+                ? i18nT('ピン留めした結果といまの結果を比べる')
+                : i18nT('先に 📌 で結果をピン留めしてください');
+            // disabled にせず、押されたら理由を言う（results.js の setUnavailable と同じ考え方）。
+            // 灰色のボタンに説明が隠れていても、読む人はまずいない
+            cmp.disabled = false;
+            cmp.setAttribute('aria-disabled', pinnedResult ? 'false' : 'true');
+            cmp.classList.toggle('opacity-50', !pinnedResult);
+            cmp.dataset.why = pinnedResult ? '' : i18nT('先に 📌 で結果をピン留めしてください');
+        }
+        // ピン留めのボタンは「その他 ▾」の中にある。**開かないと見えない**ので、
+        // ピン留めしているあいだだけ、畳まれていない場所へ印を出す。
+        // 押すとそのまま比較へ行く（ピン留めした目的はたいていそれ）
+        const badge = document.getElementById('pinnedBadge');
+        if (badge) {
+            badge.classList.toggle('hidden', !pinnedResult);
+            badge.classList.toggle('flex', !!pinnedResult);
+            if (pinnedResult) {
+                const what = String(pinnedResult.sql || '').replace(/\s+/g, ' ').slice(0, 40);
+                badge.textContent = i18nT('📌 ピン留めした結果あり（{0} 行）· 比較',
+                    pinnedResult.data.length.toLocaleString());
+                badge.title = i18nT('{0} — 押すといまの結果と比べます', what || i18nT('ピン留めした結果'));
+            }
         }
     }
 
@@ -211,6 +232,8 @@
         const cmp = document.getElementById('diffResultBtn');
         if (pin) pin.addEventListener('click', pinCurrentResult);
         if (cmp) cmp.addEventListener('click', runDiff);
+        const badge = document.getElementById('pinnedBadge');
+        if (badge) badge.addEventListener('click', runDiff);
         renderDiffButtons();
     })();
 

@@ -311,7 +311,9 @@
         { name: "Edge: Select String quotes", sql: "SELECT category FROM test_a WHERE id = 777", check: r => r.data[0].category.includes("O'Reilly") || r.data[0].category.includes("O''Reilly") },
         { name: "Edge: Empty string compare", sql: "SELECT COUNT(*) as c FROM test_a WHERE category = '' OR category IS NULL", check: r => r.data[0].c === 0 },
         { name: "Edge: Very large LIMIT", sql: "SELECT * FROM test_a LIMIT 1000000", check: r => r.data.length === db.tables['test_a'].rowCount },
-        { name: "Edge: Negative OFFSET", sql: "SELECT * FROM test_a OFFSET -5", check: r => r.data.length === db.tables['test_a'].rowCount },
+        // 負の LIMIT を断っておきながら負の OFFSET は 0 扱いで通していた。揃える
+        { name: "Edge: Negative OFFSET", sql: "SELECT * FROM test_a OFFSET -5", isErrorExpected: true,
+          check: r => !!r.error && /OFFSET must not be negative/.test(r.error) },
         { name: "Edge: LIKE wildcard only", sql: "SELECT COUNT(*) as c FROM test_a WHERE category LIKE '%'", check: r => r.data[0].c === db.tables['test_a'].rowCount },
         { name: "Edge: LIKE empty pattern", sql: "SELECT COUNT(*) as c FROM test_a WHERE category LIKE ''", check: r => r.data[0].c === 0 },
         { name: "Edge: Math MAX on empty", sql: "SELECT MAX(id) as m FROM test_empty", check: r => r.data[0].m === null },
@@ -320,7 +322,9 @@
         { name: "Edge: COUNT on empty", sql: "SELECT COUNT(*) as c FROM test_empty", check: r => r.data[0].c === 0 },
         { name: "Edge: Window Func Empty", sql: "SELECT ROW_NUMBER() OVER(ORDER BY id) as rn FROM test_empty", check: r => r.data.length === 0 },
         { name: "Bnd: 0 Limit", sql: "SELECT * FROM test_a LIMIT 0", check: r => r.data.length === 0 },
-        { name: "Bnd: Float Limit", sql: "SELECT * FROM test_a LIMIT 2.5", check: r => r.data.length === 2 },
+        // 切り捨ては変えない（SQLite と同じ）が、黙って落とさず警告を添える
+        { name: "Bnd: Float Limit", sql: "SELECT * FROM test_a LIMIT 2.5",
+          check: r => r.data.length === 2 && (r.warnings || []).some(w => w.Code === 'LIMIT_TRUNCATED') },
         { name: "Bnd: Group by empty string", sql: "SELECT '' as e, COUNT(*) FROM test_a GROUP BY ''", check: r => r.data.length === 1 },
         { name: "Bnd: Long query string", sql: "SELECT * FROM test_a WHERE category = '" + "A".repeat(1000) + "'", check: r => r.data.length === 0 },
         { name: "Bnd: Insert massive numeric", sql: "INSERT INTO test_a (id, val) VALUES (9999, 1e308)", check: r => r.data[0].Message.includes('1') },
@@ -2677,6 +2681,9 @@
         ...getV73Tests(),
         ...getV74Tests(),
         ...getV75Tests(),
+        ...getV76Tests(),
+        ...getV77Tests(),
+        ...getV78Tests(),
 
         // Cleanup (New Features)
         { name: "Drop View Stats", sql: "DROP VIEW v_stats", check: r => true },
@@ -2701,6 +2708,27 @@
 
       let results = [];
       let passed = 0;
+
+      // 名前がぶつかっていないか。
+      //
+      // 3,461 件の名前は人が付けていて、**同じ名前が 2 つあると失敗の報告が
+      // どちらのことか判らない**（`--- failures ---` は名前しか出さない）。
+      // 静的に数えると `t('V34D LAG(val, ' + n + ')')` のような組み立てが
+      // 重複に見えるので、**組み上がった名前**で数える。
+      // 落とすのではなく 1 件のテストとして報告する（重複そのものは実害が小さい）
+      {
+        const seen = Object.create(null), dup = [];
+        for (const t of tests) {
+          const n = String(t && t.name);
+          if (seen[n]) { if (dup.indexOf(n) === -1) dup.push(n); }
+          seen[n] = true;
+        }
+        tests.unshift({
+          name: 'Meta: test names are unique',
+          fn: () => dup.length === 0
+              || (dup.length + ' duplicated name(s): ' + dup.slice(0, 20).map(n => JSON.stringify(n)).join(', '))
+        });
+      }
 
       for (const t of tests) {
         let status = "FAIL";
@@ -2728,7 +2756,9 @@
             if (res === true) {
                status = "PASS"; passed++;
             } else {
-               errMsg = "UI or Local Storage Test Failed";
+               // 文字列を返したらそれが理由。ここが固定文だったので、
+               // fn 形式のテストは throw する以外に理由を伝えられなかった
+               errMsg = (typeof res === 'string' && res) ? res : "UI or Local Storage Test Failed";
             }
           }
         } catch (e) {

@@ -179,12 +179,12 @@
       // ビューに無い列は既定値のまま（dept は NULL になるのでこの行はビューから外れる）
       push('V23Vw insert reached base table', "SELECT nm, dept FROM v23_emp WHERE id = 10", r => r.data[0].nm === 'v' && r.data[0].dept === null);
       push('V23Vw insert row outside view', "SELECT COUNT(*) AS c FROM v23_vx WHERE id = 10", r => r.data[0].c === 0);
-      push('V23Vw update through view', "UPDATE v23_vx SET sal = 111 WHERE id = 1", r => !r.error && r.data[0].Message.startsWith('1 rows'));
+      push('V23Vw update through view', "UPDATE v23_vx SET sal = 111 WHERE id = 1", r => !r.error && r.data[0].Message.startsWith('1 row '));
       push('V23Vw update reached base table', "SELECT sal FROM v23_emp WHERE id = 1", r => r.data[0].sal === 111);
       // ビューの WHERE の外にある行は更新対象にならない
       push('V23Vw update skips rows outside view', "UPDATE v23_vx SET sal = 999 WHERE id = 3", r => r.data[0].Message.startsWith('0 rows'));
       push('V23Vw row outside view unchanged', "SELECT sal FROM v23_emp WHERE id = 3", r => r.data[0].sal === 300);
-      push('V23Vw delete through view', "DELETE FROM v23_vx WHERE id = 2", r => !r.error && r.data[0].Message.startsWith('1 rows'));
+      push('V23Vw delete through view', "DELETE FROM v23_vx WHERE id = 2", r => !r.error && r.data[0].Message.startsWith('1 row '));
       push('V23Vw delete reached base table', "SELECT COUNT(*) AS c FROM v23_emp WHERE id = 2", r => r.data[0].c === 0);
       push('V23Vw delete skips rows outside view', "DELETE FROM v23_vx WHERE id = 3", r => r.data[0].Message.startsWith('0 rows'));
 
@@ -220,7 +220,7 @@
         db.executeQuery("CREATE VIEW v23_vn AS SELECT id, sal FROM v23_emp");
         const u = db.executeQuery("UPDATE v23_vn SET sal = sal WHERE id = 3");
         db.executeQuery("DROP VIEW v23_vn");
-        return !u.error && u.data[0].Message.startsWith('1 rows');
+        return !u.error && u.data[0].Message.startsWith('1 row ');
       });
       fn('V23Vw order by does not block updatability', () => {
         db.executeQuery("CREATE VIEW v23_vo AS SELECT id, sal FROM v23_emp ORDER BY sal DESC");
@@ -294,7 +294,7 @@
       });
       fn('V23Chk delete never violates check option', () => {
         const r = db.executeQuery("DELETE FROM v23_vck WHERE id = 20");
-        return !r.error && r.data[0].Message.startsWith('1 rows');
+        return !r.error && r.data[0].Message.startsWith('1 row ');
       });
       fn('V23Chk local keyword accepted', () => {
         db.executeQuery("CREATE VIEW v23_vckl AS SELECT id FROM v23_emp WHERE id > 0 WITH LOCAL CHECK OPTION");
@@ -450,10 +450,10 @@
         db.executeQuery("INSERT INTO v23_al VALUES (1,1,'x',100),(2,1,'y',200),(3,2,'z',300)");
         return true;
       });
-      push('V23Al delete with alias', "DELETE FROM v23_al e WHERE e.id = 3", r => !r.error && r.data[0].Message.startsWith('1 rows'));
+      push('V23Al delete with alias', "DELETE FROM v23_al e WHERE e.id = 3", r => !r.error && r.data[0].Message.startsWith('1 row '));
       push('V23Al delete with AS alias', "DELETE FROM v23_al AS e WHERE e.sal > 5000", r => !r.error && r.data[0].Message.startsWith('0 rows'));
       push('V23Al delete without alias unaffected', "DELETE FROM v23_al WHERE id = 999", r => !r.error);
-      push('V23Al update with alias', "UPDATE v23_al e SET e.sal = e.sal + 1 WHERE e.id = 1", r => !r.error && r.data[0].Message.startsWith('1 rows'));
+      push('V23Al update with alias', "UPDATE v23_al e SET e.sal = e.sal + 1 WHERE e.id = 1", r => !r.error && r.data[0].Message.startsWith('1 row '));
       push('V23Al update alias applied', "SELECT sal FROM v23_al WHERE id = 1", r => r.data[0].sal === 101);
       push('V23Al update AS alias unqualified set', "UPDATE v23_al AS e SET sal = 999 WHERE e.nm = 'y'", r => !r.error);
       push('V23Al update AS alias applied', "SELECT sal FROM v23_al WHERE id = 2", r => r.data[0].sal === 999);
@@ -576,7 +576,8 @@
         const txt = note ? note.textContent : '';
         els.resFilter.value = ''; els.resFilter.dispatchEvent(new Event('input'));
         currentResultData = bku; resultFilter = bkf; els.resFilter.value = bkf; renderDisplay(true);
-        return txt.includes('filtered from 2');
+        // 脚注は日本語が原文（英語表示のときだけ辞書で差し替わる）
+        return txt.includes('全 2 件から絞り込み');
       });
       fn('V23Ui filter clear button resets', () => {
         const bku = currentResultData, bkf = resultFilter;
@@ -591,7 +592,7 @@
         const bku = currentResultData;
         currentResultData = [{ note: 'hello world' }];
         renderDisplay(true);
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const open = !document.getElementById('cellModal').classList.contains('hidden');
         const col = document.getElementById('cellModalCol').textContent;
         const typ = document.getElementById('cellModalType').textContent;
@@ -605,7 +606,7 @@
         const bku = currentResultData;
         currentResultData = [{ j: '{"a":1,"b":[2,3]}' }];
         renderDisplay(true);
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const btn = document.getElementById('cellModalPretty');
         const visible = !btn.classList.contains('hidden');
         btn.click();
@@ -618,7 +619,7 @@
         const bku = currentResultData;
         currentResultData = [{ s: 'not json' }];
         renderDisplay(true);
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const hidden = document.getElementById('cellModalPretty').classList.contains('hidden');
         document.querySelector('#cellModal .closeModalBtn').click();
         currentResultData = bku; renderDisplay(true);
@@ -628,7 +629,7 @@
         const bku = currentResultData;
         currentResultData = [{ n: null }];
         renderDisplay(true);
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const v = document.getElementById('cellModalValue').textContent;
         const t = document.getElementById('cellModalType').textContent;
         document.querySelector('#cellModal .closeModalBtn').click();
@@ -639,7 +640,7 @@
         const bku = currentResultData, bkf = resultFilter;
         currentResultData = [{ a: 'aa' }, { a: 'bb' }, { a: 'cc' }];
         els.resFilter.value = 'cc'; els.resFilter.dispatchEvent(new Event('input'));
-        els.resArea.querySelector('#resultsTbody td').click();
+        els.resArea.querySelector('#resultsTbody td[data-r]').click();
         const v = document.getElementById('cellModalValue').textContent;
         document.querySelector('#cellModal .closeModalBtn').click();
         els.resFilter.value = ''; els.resFilter.dispatchEvent(new Event('input'));
@@ -651,7 +652,7 @@
         const bku = currentResultData;
         currentResultData = [{ p: '<img src=x onerror=window.__v23x=1>' }];
         renderDisplay(true);
-        const td = els.resArea.querySelector('#resultsTbody td');
+        const td = els.resArea.querySelector('#resultsTbody td[data-r]');
         const ok = td && td.children.length === 0 && td.dataset.r === '0' && td.dataset.c === '0' && window.__v23x === undefined;
         currentResultData = bku; renderDisplay(true);
         return !!ok;
@@ -727,7 +728,8 @@
         db.executeQuery("CREATE FUNCTION v23_tfn(x INTEGER) RETURNS INTEGER AS RETURN x + 1");
         renderTree();
         const txt = document.getElementById('tableTree').textContent;
-        const ok = ['Indexes', 'v23_tix', 'Sequences', 'v23_tseq', 'Procedures', 'v23_tproc', 'Functions', 'v23_tfn'].every(s => txt.includes(s));
+        // v1.52: 節の見出しは読み手の言葉。名前（利用者のデータ）はそのまま
+        const ok = ['索引', 'v23_tix', 'シーケンス', 'v23_tseq', '手続き', 'v23_tproc', '関数', 'v23_tfn'].every(s => txt.includes(s));
         db.executeQuery("DROP FUNCTION v23_tfn");
         db.executeQuery("DROP PROCEDURE v23_tproc");
         db.executeQuery("DROP SEQUENCE v23_tseq");
@@ -749,7 +751,7 @@
       // ============================================================
       fn('V23Tx idle state', () => {
         renderTxnState();
-        return document.getElementById('txnLabel').textContent === 'AUTOCOMMIT'
+        return /AUTOCOMMIT/.test(document.getElementById('txnLabel').textContent)
             && document.getElementById('txnBeginBtn').disabled === false
             && document.getElementById('txnCommitBtn').disabled === true
             && document.getElementById('txnRollbackBtn').disabled === true;
@@ -757,7 +759,7 @@
       fn('V23Tx begin flips state and buttons', () => {
         document.getElementById('txnBeginBtn').click();
         const ok = db.inTransaction === true
-            && document.getElementById('txnLabel').textContent.includes('IN TRANSACTION')
+            && /トランザクション中/.test(document.getElementById('txnLabel').textContent)
             && document.getElementById('txnBeginBtn').disabled === true
             && document.getElementById('txnCommitBtn').disabled === false;
         document.getElementById('txnRollbackBtn').click();
@@ -768,7 +770,7 @@
         db.executeQuery("CREATE TABLE v23_txt (id INTEGER)");
         db.executeQuery("INSERT INTO v23_txt (id) VALUES (1)");
         renderTxnState();
-        const ok = /IN TRANSACTION \(\d+ /.test(document.getElementById('txnLabel').textContent);
+        const ok = /トランザクション中 · \d+ 件/.test(document.getElementById('txnLabel').textContent);
         document.getElementById('txnRollbackBtn').click();
         return ok;
       });
@@ -778,7 +780,7 @@
         document.getElementById('txnRollbackBtn').click();
         return db.tables.v23_txr === undefined
             && db.inTransaction === false
-            && document.getElementById('txnLabel').textContent === 'AUTOCOMMIT';
+            && /AUTOCOMMIT/.test(document.getElementById('txnLabel').textContent);
       });
       fn('V23Tx commit keeps work', () => {
         document.getElementById('txnBeginBtn').click();
@@ -791,10 +793,10 @@
       fn('V23Tx state follows SQL-driven transactions', () => {
         db.executeQuery("BEGIN");
         renderTxnState();
-        const inTx = document.getElementById('txnLabel').textContent.includes('IN TRANSACTION');
+        const inTx = /トランザクション中/.test(document.getElementById('txnLabel').textContent);
         db.executeQuery("ROLLBACK");
         renderTxnState();
-        return inTx && document.getElementById('txnLabel').textContent === 'AUTOCOMMIT';
+        return inTx && /AUTOCOMMIT/.test(document.getElementById('txnLabel').textContent);
       });
 
       // ============================================================

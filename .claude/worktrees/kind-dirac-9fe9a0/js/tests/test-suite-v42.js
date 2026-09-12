@@ -13,7 +13,7 @@
     // ============================================================================
     function getV42Tests() {
       // 道具立ては js/tests/test-helpers.js の makeTestKit から受け取る
-      const { T, q, t, check: push, err, rowsOf: rows, oneOf: one, eq, val } = makeTestKit('V42');
+      const { T, q, t, check: push, err, rowsOf: rows, oneOf: one, eq, val, expect } = makeTestKit('V42');
 
       // ------------------------------------------------------------
       // 0. フィクスチャ
@@ -124,18 +124,21 @@
       // ============================================================
       // D. 0 件の派生表・CTE でも列は残る
       // ============================================================
-      val('V42D SUM over an empty derived table', "SELECT SUM(v) AS s FROM (SELECT v FROM v42_a WHERE id < 0) t", 0);
+      t('V42D SUM over an empty derived table is NULL', () =>
+        expect(one("SELECT SUM(v) AS s FROM (SELECT v FROM v42_a WHERE id < 0) t"), null));
       t('V42D MIN over an empty derived table is NULL', () =>
         eq(one("SELECT MIN(v) AS s FROM (SELECT v FROM v42_a WHERE id < 0) t"), null));
       val('V42D COUNT over an empty derived table', "SELECT COUNT(*) AS c FROM (SELECT id FROM v42_a WHERE id < 0) t", 0);
       val('V42D two nested empty derived tables',
           "SELECT COUNT(*) AS c FROM (SELECT id FROM (SELECT id FROM v42_a WHERE id < 0) a) b", 0);
-      val('V42D an empty derived table with several columns',
-          "SELECT SUM(v) AS s FROM (SELECT v, st FROM v42_a WHERE id < 0) t", 0);
+      t('V42D an empty derived table with several columns', () =>
+        expect(one("SELECT SUM(v) AS s FROM (SELECT v, st FROM v42_a WHERE id < 0) t"), null));
       val('V42D an empty derived table over SELECT *',
           "SELECT COUNT(*) AS c FROM (SELECT * FROM v42_a WHERE id < 0) t", 0);
-      val('V42D SUM over an empty SELECT * derived table', "SELECT SUM(v) AS s FROM (SELECT * FROM v42_a WHERE id < 0) t", 0);
-      val('V42D an empty CTE keeps its columns', "WITH e AS (SELECT v FROM v42_a WHERE id < 0) SELECT SUM(v) AS s FROM e", 0);
+      t('V42D SUM over an empty SELECT * derived table is NULL', () =>
+        expect(one("SELECT SUM(v) AS s FROM (SELECT * FROM v42_a WHERE id < 0) t"), null));
+      t('V42D an empty CTE keeps its columns', () =>
+        expect(one("WITH e AS (SELECT v FROM v42_a WHERE id < 0) SELECT SUM(v) AS s FROM e"), null));
       val('V42D an empty CTE joined to a table',
           "WITH e AS (SELECT id FROM v42_a WHERE id < 0) SELECT COUNT(*) AS c FROM v42_a a LEFT JOIN e ON e.id = a.id", 4);
       val('V42D an empty grouped derived table',

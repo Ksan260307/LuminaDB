@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v14] - v1.12 機能追加の回帰テスト
+    // [Test Suite v14] - 結合の総当たり・PIVOT・マテビュー・GROUPING・SELECT INTO・識別子の引用
     //   1. FULL OUTER JOIN / OUTER キーワード
     //   2. GROUPING SETS / CUBE
     //   3. PIVOT / UNPIVOT

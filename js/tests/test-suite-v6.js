@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v6] - v1.5 機能追加の回帰テスト
+    // [Test Suite v6] - ハッシュ関数（MD5 / CRC32）・JSON・ROLLUP・日付・文字列・複文
     //   1. V6Hash: MD5 / CRC32 / TO_BASE64 / FROM_BASE64 / INET_ATON / INET_NTOA
     //   2. V6Str : SOUNDEX / TRANSLATE / INSERT(文字列関数)
     //   3. V6Num : COSH / TANH / TRUNC / RANDOM / NVL / FORMAT_BYTES

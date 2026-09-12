@@ -156,6 +156,7 @@
               const table = this.tables[log.table];
               if (table) {
                   table.rowCount = log.rowCount;
+                  table.version++;   // 巻き戻しも「内容が変わった」ので世代を進める
                   for (let col in log.cols) {
                       if (!table.cols[col]) continue;
                       table.cols[col].num.set(log.cols[col].num);
@@ -275,18 +276,11 @@
           }
       },
 
-      // fn を文単位で原子的に実行する。throw したら変更を巻き戻して再 throw する
-      _atomicStatement(fn) {
-          const mark = this._stmtBegin();
-          try {
-              const r = fn();
-              this._stmtCommit(mark);
-              return r;
-          } catch (e) {
-              try { this._stmtRollback(mark); } catch (e2) { /* 巻き戻しの失敗で元の例外を隠さない */ }
-              throw e;
-          }
-      },
+      // _atomicStatement（fn を文単位で原子的に実行する包み）は、
+      // どこからも呼ばれていなかったので v2.0 で消した。同じことは
+      // 呼び出し側が _stmtBegin / _stmtCommit / _stmtRollback を直に書いている
+      // （js/engine/engine-dml.js の REPLACE / INSERT / MERGE の 3 か所）。
+      // tools/lint.mjs の 10 番目の検査が、この手の取り残しを次から拾う
 
       _executeTransaction(sql) {
           if (/^(begin|start\s+transaction)/i.test(sql)) {

@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v5] - v1.4 機能追加・修正の回帰テスト
+    // [Test Suite v5] - DEFAULT 値・結合の種類・集合演算・入力補完
     //   1. V5Def : DEFAULT CURRENT_TIMESTAMP（挿入時評価・往復・表示）
     //   2. V5Join: JOIN ... USING (col, ...) / NATURAL JOIN
     //   3. V5Set : INTERSECT ALL / EXCEPT ALL（多重集合演算）

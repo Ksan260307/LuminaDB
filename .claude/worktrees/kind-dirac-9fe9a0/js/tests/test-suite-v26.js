@@ -342,7 +342,7 @@
 
       fn('V26Tab starts with one tab', () => {
         // 前段のテストが残した状態を消してから作り直す
-        try { localStorage.removeItem('luminadb_editor_tabs'); } catch (e) { /* 無効環境 */ }
+        try { luminaSecretSave('editor_tabs', null); } catch (e) { /* 無効環境 */ }
         while (tabEls().length > 1) tabEls()[tabEls().length - 1].querySelector('[data-close-id]').click();
         typeIntoEditor('');
         return tabEls().length === 1;
@@ -380,7 +380,7 @@
         // isTesting 中は localStorage への書き込みを抑制しているので、ここだけ解除して保存経路を通す
         isTesting = false;
         try { persistTabs(); } finally { isTesting = true; }
-        const saved = JSON.parse(localStorage.getItem('luminadb_editor_tabs') || 'null');
+        const saved = luminaSecretPeek('editor_tabs') || null;
         return saved && saved.tabs.length === 2 && saved.tabs[1].name === 'DELETE v26_s'
             && saved.tabs[1].sql === 'DELETE FROM v26_s WHERE id = 0';
       });
@@ -403,9 +403,14 @@
         return tabEls().length === before - 1;
       });
       fn('V26Tab setQueryValue updates the active tab', () => {
+        // 名前は「動詞＋対象の表」で作る。対象の表が無い文（SELECT 1 AS one、
+        // PRAGMA ... など）は動詞だけになっていたので、**そういう札を 3 枚開くと
+        // 全部「SELECT」**で見分けが付かなかった。動詞の後ろを少し添える。
+        // ここで見ているのは「中身と札が連動すること」なので、
+        // 名前の作り方が変わっても意味は変わらない
         setQueryValue('SELECT 1 AS one');
         const act = tabs.find(t => t.id === activeTabId);
-        return act.sql === 'SELECT 1 AS one' && act.name === 'SELECT';
+        return act.sql === 'SELECT 1 AS one' && act.name === 'SELECT 1 AS one';
       });
 
       // ============================================================
@@ -438,7 +443,7 @@
         ['v26_tc', 'v26_w', 'v26_js', 'v26_ov', 'v26_at', 'v26_nu', 'v26_na', 'v26_j2', 'v26_j1',
          'v26_ix', 'v26_uc', 'v26_ci', 'v26_s']
             .forEach(t => db.executeQuery(`DROP TABLE IF EXISTS ${t}`));
-        try { localStorage.removeItem('luminadb_editor_tabs'); } catch (e) { /* 無効環境 */ }
+        try { luminaSecretSave('editor_tabs', null); } catch (e) { /* 無効環境 */ }
         while (tabEls().length > 1) tabEls()[tabEls().length - 1].querySelector('[data-close-id]').click();
         setQueryValue('');
         renderTree();

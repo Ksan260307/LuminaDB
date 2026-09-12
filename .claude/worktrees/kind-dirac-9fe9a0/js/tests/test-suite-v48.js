@@ -157,7 +157,7 @@
         });
       }));
       CONDS.forEach(([c1, f1]) => {
-        t(`V48A WHERE NOT (${c1})`, () => {
+        t(`V48A WHERE NOT (${c1}) [compound]`, () => {
           const got = rows(`SELECT id FROM v48_a WHERE NOT (${c1}) ORDER BY id`).map(r => r.id);
           const want = A.filter(r => isTrue(not3(f1(r)))).map(r => r.id);
           return eq(got, want);

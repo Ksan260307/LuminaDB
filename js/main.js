@@ -49,6 +49,8 @@
             const r = document.getElementById('bootReady');
             if (l) l.classList.add('hidden');
             if (r) r.classList.remove('hidden');
+            // 結果領域は data-i18n-skip。この 2 文だけ手で当て直す（英語で開いたとき用）
+            if (typeof luminaSyncBootText === 'function') luminaSyncBootText();
         })();
 
         (async function autoLoad() {
@@ -56,6 +58,8 @@
                 const dump = await loadDB();
                 if (dump) {
                     db.importFromIDB(dump);
+                    // 名前が使えない表は載らない。黙って消さずに知らせる
+                    if (typeof luminaNoteSkippedTables === 'function') luminaNoteSkippedTables();
                     renderTree();
                     // 読み込んだことは状態表示（サイドバー）とコンソールが言う。
                     // 結果領域は「次に何をするか」の場所なので、

@@ -35,6 +35,7 @@ export type QueryErrorCode =
   | 'CONSTRAINT_PRIMARY_KEY' | 'CONSTRAINT_UNIQUE' | 'CONSTRAINT_NOT_NULL'
   | 'CONSTRAINT_CHECK' | 'CONSTRAINT_FOREIGN_KEY' | 'VIEW_CHECK_OPTION'
   | 'TYPE' | 'DIVISION_BY_ZERO' | 'COLLATION' | 'TRANSACTION' | 'LIMIT'
+  | 'AGGREGATE' | 'INVALID_BACKUP'
   | 'REGEXP_REFUSED' | 'RESERVED' | 'UNSUPPORTED' | 'OTHER';
 
 export interface QueryResult {
@@ -109,6 +110,8 @@ export interface WorkerAPI {
   push(): Promise<unknown>;
   tables(): Promise<string[]>;
   terminate(): void;
+  /** 差し替えると、複数文の実行中に進み具合を受け取れる */
+  onProgress?: ((p: { done: number; total: number }) => void) | null;
 }
 
 /** ブラウザの window.LuminaDB / index.mjs の既定エクスポートが指す公開 API */
@@ -140,6 +143,109 @@ export interface LuminaDBAPI {
   cacheStats(): { hits: number; misses: number; size: number; hitRate: number };
   /** 別スレッドの複製 */
   worker: WorkerAPI;
+
+  // --- 読み取りの近道（どれもエラーは throw する） -------------------------
+  /** 行の配列だけを返す */
+  rows(sql: string, params?: Params): Record<string, unknown>[];
+  /** 先頭の 1 行。無ければ null */
+  row(sql: string, params?: Params): Record<string, unknown> | null;
+  /** 先頭行・先頭列の値。無ければ null */
+  value(sql: string, params?: Params): unknown;
+  /** 1 行取得。where はオブジェクトか、主キーの値そのもの */
+  get(table: string, where: Record<string, unknown> | string | number): Record<string, unknown> | null;
+  /** 1 列ぶんの値の配列 */
+  pluck(table: string, column: string, opts?: SelectOptions): unknown[];
+  /** 結果を CSV の文字列で */
+  csv(sql: string, params?: Params): string;
+  /** DESCRIBE 相当の列定義 */
+  schema(table: string): Record<string, unknown>[];
+  /** 実行計画 */
+  explain(sql: string, params?: Params): Record<string, unknown>[];
+  /** 1 行ずつ渡す。false を返すと打ち切り */
+  each(sql: string, params: Params | undefined, cb: (row: Record<string, unknown>, i: number) => unknown): number;
+  /** LIMIT / OFFSET で切って渡す（ピークメモリを抑える）。SQL に LIMIT を書かないこと */
+  eachBatch(sql: string, params: Params | undefined, batch: number,
+            cb: (rows: Record<string, unknown>[], i: number) => unknown): { rows: number; batches: number };
+  /** eachBatch の反復子版（for...of で回せる） */
+  cursor(sql: string, params?: Params, batch?: number): Generator<Record<string, unknown>[], void, unknown>;
+  /** 同じ文を繰り返し実行する。値はエスケープして埋め込まれる（本物のバインドではない） */
+  prepare(sql: string): {
+    all(...params: unknown[]): Record<string, unknown>[];
+    get(...params: unknown[]): Record<string, unknown> | null;
+    value(...params: unknown[]): unknown;
+    run(...params: unknown[]): QueryResult;
+  };
+
+  // --- 書き込み ------------------------------------------------------------
+  /** remove() の別名 */
+  delete(table: string, where: Record<string, unknown>): QueryResult;
+  /** JS の配列をそのまま表へ入れる */
+  importJSON(table: string, rows: Record<string, unknown>[], opts?: { create?: boolean; replace?: boolean }): QueryResult;
+  /** 表を JS のオブジェクトへ出す。省略すると全表 */
+  exportJSON(tables?: string | string[]): Record<string, Record<string, unknown>[]>;
+  /** SQL ダンプ（CREATE + INSERT）を 1 本の文字列で */
+  exportSQL(tables?: string | string[]): string;
+
+  // --- 保存領域 ------------------------------------------------------------
+  /** 使用量と、消えない設定になっているか */
+  storage(): Promise<StorageInfo & { estimatedBytes?: number; tables?: number; rows?: number }>;
+  /** 「勝手に消さない」を OS へ頼む。断られることがある */
+  persist(): Promise<{ granted: boolean }>;
+  /** 直近の自動保存で何表書いて何表省いたか（差分保存が効いているかの確認用） */
+  saveStats(): { tables: number; written: number; writtenColumns: number; skipped: number; removed: number; full: boolean } | null;
+  /** 他タブの保存へ自動追従するか。引数なしで現在値 */
+  autoReload(flag?: boolean): boolean;
+
+  // --- 控え（ファイル） ----------------------------------------------------
+  /** 完全な状態を 1 つの JSON 文字列で */
+  backup(): string;
+  /** その JSON をファイルとして落とす */
+  download(filename?: string): unknown;
+  /**
+   * 控えから戻す。**外から来たファイルとして扱う**。表名・列名に使えない文字が
+   * 1 つでもあれば errorCode: 'INVALID_BACKUP' で丸ごと断る
+   */
+  restoreBackup(text: string): QueryResult;
+
+  // --- 巻き戻し（メモリ内・保存対象外） ------------------------------------
+  snapshot(name: string): QueryResult;
+  restore(name: string): QueryResult;
+  snapshots(): Record<string, unknown>[];
+  dropSnapshot(name: string): QueryResult;
+
+  // --- 変更の購読 ----------------------------------------------------------
+  /** SQL の結果が変わったら呼ばれる。戻り値の unsubscribe() で降りる */
+  subscribe(sql: string, params: Params | undefined, cb: (rows: Record<string, unknown>[]) => void): { unsubscribe(): void };
+  unsubscribe(sub: unknown): boolean;
+  /** db.executeQuery を直に呼んだときなど、明示的に見直させる */
+  refresh(): number;
+
+  // --- 版とマイグレーション ------------------------------------------------
+  /** PRAGMA user_version。引数なしで現在値 */
+  schemaVersion(v?: number): number;
+  /** version 昇順に、まだ当てていないものだけ当てる */
+  migrate(steps: { version: number; up: string | ((api: LuminaDBAPI) => unknown) }[]): QueryResult;
+
+  // --- 測る ----------------------------------------------------------------
+  /** 直近クエリの内訳（SHOW PROFILE） */
+  profile(): Record<string, unknown> | null;
+  /** 遅かったクエリのリングバッファ */
+  slowQueries(): Record<string, unknown>[];
+  /** 式コンパイルのキャッシュを捨てる */
+  clearCache(): unknown;
+
+  // --- そのほか ------------------------------------------------------------
+  readonly name: string;
+  /** postMessage を受け付けるオリジン。既定は自分自身だけ */
+  allowedOrigins: string[];
+  /** 文単位の実行時間上限 (ms)。0 で無制限。引数なしで現在値 */
+  timeout(ms?: number): number;
+  /** 複数タブのうち自分が代表か（onLeader で選出） */
+  isLeader(): boolean;
+  /** 読み取り専用の切り替え。{ lock: true } を付けると SQL からは戻せない */
+  readOnly(value?: boolean, opts?: { lock?: boolean }): boolean;
+  /** 区切り文字の見当付け（画面側もこれを呼ぶ）。内部向け */
+  _detectCsvDelimiter(text: string): string;
 }
 
 /** SQL エンジン本体 */
@@ -178,8 +284,12 @@ export declare class DatabaseEngine {
    *     db.query(`SELECT * FROM ${db.quoteIdent(t)} WHERE id = ?`, [1])
    */
   quoteIdent(name: string): string;
-  /** ';' 区切りの複数文を順に実行する */
-  executeScript(sql: string): QueryResult;
+  /**
+   * ';' 区切りの複数文を順に実行する。
+   * onStatement を渡すと 1 文終えるごとに (done, total, sql) で呼ばれる
+   * （メインスレッドでは途中の描き直しができないので、主にワーカーの中で使う）
+   */
+  executeScript(sql: string, onStatement?: (done: number, total: number, sql: string) => void): QueryResult;
   /** ';' 区切りの文へ分解する（文字列リテラル・BEGIN...END を考慮する） */
   splitStatements(sql: string): string[];
   /** IndexedDB 保存用の素の値へ書き出す */

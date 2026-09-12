@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite Fixes] - バグ修正・機能追加の回帰テスト
+    // [Test Suite Fixes] - 索引スキャン・日付・DEFAULT・HAVING・LIMIT・並べ替え・トランザクションの修正
     //   1. XIdx : インデックススキャンをリテラル右辺に限定（式/列/真偽値の誤 0 件を修正）
     //   2. XCmj : FROM 句カンマ結合（暗黙の直積。従来は 2 つ目以降が無視されていた）
     //   3. XHav : HAVING の直接集計 / 非集計クエリでの HAVING フィルタ
@@ -246,10 +246,8 @@
             db.executeQuery("BEGIN");
             db.executeQuery("DROP INDEX ixt6 ON fxt6 (id)");
             db.executeQuery("ROLLBACK");
-            // 索引の鍵は生値ではなく照合候補キー（Table.indexKeysOf）なので、
-            // Map を直に引かず「索引が在ること」と「その索引で値が引けること」を見る
             const idx = db.tables['fxt6'].indices['id'];
-            const ok = !!idx && db.tables['fxt6'].findValueRows('id', 1).length === 1;
+            const ok = !!idx && idx.get(1) && idx.get(1).length === 1;
             db.executeQuery("DROP TABLE fxt6");
             return ok;
         }},

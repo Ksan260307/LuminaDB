@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v2] - v1.1 機能追加・修正の回帰テスト
+    // [Test Suite v2] - 数値関数・集約・ウィンドウ・DDL/DML・RETURNING・グリッド・JS API
     //   1. V2Fn  : 追加SQL関数（数値 / 文字列 / 日付）と ROUND 精度修正
     //   2. V2Js  : JSON 関数群 (JSON_EXTRACT / SET / REMOVE / CONTAINS ほか)
     //   3. V2Meta: UUID / VERSION / DATABASE / LAST_INSERT_ID

@@ -1,6 +1,11 @@
     // ============================================================================
     // [DatabaseEngine IO] - IndexedDB 用ダンプ / SQL エクスポート / ダミーデータ生成
     // ============================================================================
+
+    // 使える識別子の形。engine-core.js の _unquoteBacktickIdents と同じ規則。
+    // 式ライブラリの外に置く（__EXPR_LIB の return へ足すと生成コードが変わる）
+    const LUMINA_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
     Object.assign(DatabaseEngine.prototype, {
 
       exportForIDB() {
@@ -73,7 +78,41 @@
         return dump;
       },
 
-      importFromIDB(dump) {
+      // dump のキーは**外から来た文字列**である。控えのファイルは人づてに渡るので、
+      // ここは信頼できない入力の入口だと考えること。
+      //
+      // 以前ここに名前の検査が無く、細工した控えを restoreBackup へ渡すと
+      // `x<img src=x onerror=...>` という名前の表を作れた。画面の一覧は表名を
+      // innerHTML へ入れるので、**その要素が実際に DOM へ入った**
+      // （実行は CSP が止めた。つまり止めていたのが CSP 1 枚だけ、という状態）。
+      // しかも一度入ると DROP TABLE が同じ名前検査で弾くので**消せない**。
+      //
+      // 断るのは入口。opts.strict なら投げ、そうでなければその表だけ飛ばして
+      // 名前を控える（既に汚れた保存領域を丸ごと読めなくしないため。飛ばす表は
+      // どのみち SQL から名指しできないので、使える形では何も失われない）
+      _invalidNamesIn(dump) {
+        const bad = [];
+        for (const tName of Object.keys(dump || {})) {
+          if (tName.startsWith('__')) continue;
+          if (!LUMINA_IDENT_RE.test(tName)) { bad.push(tName); continue; }
+          const dt = dump[tName];
+          const cols = (dt && dt.cols) ? Object.keys(dt.cols) : [];
+          const badCol = cols.find(c => !LUMINA_IDENT_RE.test(c));
+          if (badCol !== undefined) bad.push(tName + '.' + badCol);
+        }
+        return bad;
+      },
+
+      importFromIDB(dump, opts) {
+        const strict = !!(opts && opts.strict);
+        const badNames = this._invalidNamesIn(dump);
+        if (badNames.length && strict) {
+          const shown = badNames.slice(0, 3).map(n => "'" + n + "'").join(', ');
+          throw new Error(`Backup rejected: ${badNames.length} table or column name(s) are not usable identifiers (${shown}${badNames.length > 3 ? ', ...' : ''}). `
+              + 'LuminaDB identifiers may contain only letters, digits and underscores, and cannot start with a digit.');
+        }
+        const skipNames = new Set(badNames.map(n => n.split('.')[0]));
+        this.importSkippedNames = badNames;
         // 復元データのキーはユーザーデータ由来のため、null プロトタイプの辞書へコピーする
         this.tables = Object.create(null);
         this._attachEngineRef(); // 相関サブクエリ用のエンジン参照を張り直す
@@ -92,6 +131,7 @@
         // for..in ではなく Object.keys（汚染された Object.prototype のキーを拾わないため）
         for(const tName of Object.keys(dump)) {
           if (tName.startsWith('__')) continue;
+          if (skipNames.has(tName)) continue;    // 名前が使えない表は載せない（上の検査）
           const dt = dump[tName];
           const t = new Table(Math.max(dt.capacity, dt.rowCount));
           t.rowCount = dt.rowCount;
@@ -221,10 +261,16 @@
 
       // 複数文をまとめて実行する（スクリプト実行）。エラーがあっても後続の文を実行し、
       // 文ごとの結果と成功/失敗数を返す
-      executeScript(sqlText) {
+      // onStatement(done, total, sql) を渡すと、1 文終えるごとに呼ぶ。
+      // メインスレッドでは描き直す隙が無いので効かないが、ワーカーの中なら
+      // そこから進み具合を送れる（17 秒かかる実行で、動くものが
+      // 経過秒だけ、という状態を埋めるため）
+      executeScript(sqlText, onStatement) {
           const statements = this.splitStatements(String(sqlText == null ? '' : sqlText));
-          const results = statements.map(stmt => {
+          const report = typeof onStatement === 'function' ? onStatement : null;
+          const results = statements.map((stmt, i) => {
               const res = this.executeQuery(stmt);
+              if (report) { try { report(i + 1, statements.length, stmt); } catch (e) { /* 報告の失敗で実行を止めない */ } }
               return { sql: stmt, ...res };
           });
           const succeeded = results.filter(r => !r.error).length;

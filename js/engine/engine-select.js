@@ -301,7 +301,11 @@
                   argFunc = this._compileCondition(argExpr, strMap);
               }
           }
-          return { type: 'agg', func, argFunc, argFunc2, argFuncs, distinct: isDistinctAgg, separator, orderSpecs, alias, filterFunc, keep: keepSpec || null };
+          // argSrc は「同じ引数式か」を見分けるための原文。
+          // SUM(f) / AVG(f) / MIN(f) / MAX(f) はどれも f を 1 行ずつ評価するので、
+          // 4 つ書くと 4 回走っていた（20 万行で 10.9ms → 43.0ms）。
+          // 原文が同じなら値の並びも同じなので、1 回集めて使い回せる
+          return { type: 'agg', func, argFunc, argFunc2, argFuncs, distinct: isDistinctAgg, separator, orderSpecs, alias, filterFunc, keep: keepSpec || null, argSrc: argExpr };
       },
 
       // 式全体がちょうど 1 つの集計呼び出しか（括弧の対応で厳密に見る）
@@ -821,12 +825,47 @@
                   if (negLimit) {
                       throw new Error(`LIMIT must not be negative (got ${negLimit[1]}). Use LIMIT ALL, or omit LIMIT, to return every row.`);
                   }
-                  const limitMatch = tempSql.match(/\s+limit\s+(\d+(?:\.\d+)?|all)/i);
-                  if(limitMatch) { limitVal = limitMatch[1]; tempSql = tempSql.replace(limitMatch[0], ''); }
+                  // 数の**直後**が空白か文末であることまで求める。ここが緩いと
+                  // `LIMIT 1+1` は「1」だけを食って「+1」を残し、その残りが
+                  // FROM 句の判定へ落ちて `Syntax error in FROM clause near '+1'`
+                  // という無関係な場所を指すエラーになる
+                  const limitMatch = tempSql.match(/\s+limit\s+(\d+(?:\.\d+)?|all)(?=\s|$)/i);
+                  if(limitMatch) {
+                      limitVal = limitMatch[1];
+                      // 小数は切り捨てる（SQLite に倣う）。ただし**黙っては落とさない**。
+                      // `LIMIT 1.9` が 1 件になるのは、書いた人の意図と食い違うことがある
+                      if (/\./.test(limitVal)) {
+                          this._warn('LIMIT_TRUNCATED',
+                              `LIMIT ${limitVal} was truncated to ${Math.trunc(Number(limitVal))}. LIMIT takes a whole number.`);
+                      }
+                      tempSql = tempSql.replace(limitMatch[0], '');
+                  } else if (/\slimit\s/i.test(tempSql)) {
+                      // ここへ来るのは `LIMIT 1+1` や `LIMIT '2'` のように、
+                      // 数でも ALL でもないものが続いているとき。以前はそのまま
+                      // FROM 句の残余判定へ落ちて `Syntax error in FROM clause near '+1'`
+                      // という**無関係な場所を指すエラー**になっていた
+                      const tail = tempSql.match(/\slimit\s+(\S+)/i);
+                      throw new Error(`LIMIT takes a plain number or ALL, not an expression (got '${tail ? tail[1] : ''}'). `
+                          + 'Compute the value first and pass it as a parameter.');
+                  }
               }
           }
-          const offsetMatch = tempSql.match(/\s+offset\s+(-?\d+(?:\.\d+)?)/i);
-          if(offsetMatch) { offsetVal = offsetMatch[1]; tempSql = tempSql.replace(offsetMatch[0], ''); }
+          // 負の OFFSET も断る。負の LIMIT を断っておきながらこちらは 0 として
+          // 通していたので、`LIMIT -1` はエラー・`OFFSET -1` は素通り、という
+          // 揃わない形になっていた（PostgreSQL はどちらも断る）
+          const negOffset = tempSql.match(/\s+offset\s+(-\d+(?:\.\d+)?)/i);
+          if (negOffset) {
+              throw new Error(`OFFSET must not be negative (got ${negOffset[1]}). Omit OFFSET, or use 0, to start from the first row.`);
+          }
+          const offsetMatch = tempSql.match(/\s+offset\s+(\d+(?:\.\d+)?)(?=\s|$)/i);
+          if(offsetMatch) {
+              offsetVal = offsetMatch[1];
+              if (/\./.test(offsetVal)) {
+                  this._warn('OFFSET_TRUNCATED',
+                      `OFFSET ${offsetVal} was truncated to ${Math.trunc(Number(offsetVal))}. OFFSET takes a whole number.`);
+              }
+              tempSql = tempSql.replace(offsetMatch[0], '');
+          }
 
           const oMatch = tempSql.match(/\s+order\s+by\s+([\s\S]+)$/i);
           if(oMatch) { orderByStr = oMatch[1]; tempSql = tempSql.substring(0, oMatch.index); }
@@ -1029,7 +1068,17 @@
               fromRest = fromRest.slice(cjm[0].length);
           }
           if (fromRest.trim() !== '') {
-              throw new Error(`Syntax error in FROM clause near '${fromRest.trim().slice(0, 30)}'.`);
+              // 助言を当てる先は**残りかすではなく、直前に別名として食われた語**。
+              //
+              //   SELECT * FROM users WEHRE id = 1
+              //     → `users` が表、`WEHRE` が別名として通り、残りは `id = 1`
+              //
+              // 残りかすの先頭（`id`）に助言を当てると「Did you mean 'ON'?」のような
+              // **誤った助言**が出る。無いより悪い。打ち間違えた語は別名のほうにある。
+              // 別名が書かれていた（＝表名と違う）ときだけ見る
+              const wroteAlias = fMatch[4] ? fMatch[4].trim() : '';
+              const hint = wroteAlias ? this._clauseTypoHint(wroteAlias) : '';
+              throw new Error(`Syntax error in FROM clause near '${fromRest.trim().slice(0, 30)}'.` + hint);
           }
           if (commaJoins.length > 0) joins.unshift(...commaJoins);
 
@@ -1455,6 +1504,23 @@
               } else {
                   exPush('TABLE SCAN', `Full scan on ${exName(fromTable)}`, exRows);
               }
+          }
+
+          // FROM 句に同じ呼び名が 2 つあると、後から書いたほうが前のものを上書きする。
+          //
+          //   SELECT * FROM t a JOIN t a ON 1 = 1
+          //
+          // これは 25 行（5 × 5）を返しながら、**列は左側の 3 つだけ**という結果に
+          // なっていた。右側の表は結合には効いているのに、どの列も名指しできない。
+          // MySQL も PostgreSQL も "Not unique table/alias" で断る。
+          // 呼び名は「別名があればそれ、無ければ表名」（＝相関名）
+          const seenAlias = new Set([baseAlias]);
+          for (const j of joins) {
+              const nm = String(j.alias || j.table);
+              if (seenAlias.has(nm)) {
+                  throw new Error(`Not unique table/alias: '${nm}'. Give each table in the FROM clause its own alias.`);
+              }
+              seenAlias.add(nm);
           }
 
           // USING / NATURAL の左辺解決用: これまでに現れたエイリアスの順序付きリスト
@@ -1963,7 +2029,35 @@
               // 転置索引が出した候補行だけを並べる（判定は後段の WHERE がやる）
               for (const i of ftRows) rowPtrs.push({ [fromTable]: i, [baseAlias]: i });
           } else {
-              for(let i=0; i<baseTbl.rowCount; i++) {
+              // 全走査。ここで **rowPtrs を rowCount 個作る**。
+              //
+              // 後段（行オブジェクトを組むところ）には LIMIT の打ち切りが入っているが、
+              // このポインタ作りは最後まで走っていた。実測で 5 万行の
+              // `SELECT * FROM t LIMIT 10` が 8.1ms、`COUNT(*)` が 8.3ms——
+              // **10 行覗くのに全件数えるのと同じだけ**かかっていた。
+              // 表の先頭を覗くのは画面でいちばん多い操作なので、ここも打ち切る。
+              //
+              // 打ち切ってよい条件は厳しくする。**間違えると黙って行が減る**ので、
+              // 「先頭から k 個だけで確実に足りる」と証明できる形だけに絞る:
+              //   ・結合が無い（joinPlans が空）
+              //   ・WHERE が無い（残余も索引経路も無い）
+              //   ・並べ替え・グループ化・HAVING・QUALIFY・DISTINCT・WITH TIES が無い
+              //   ・選択リストに括弧が 1 つも無い（＝関数呼び出しが無い。
+              //     集約もウィンドウ関数も OVER も括弧を伴うので、これで一括して外れる）
+              //   ・LIMIT が素の数（`ALL` でも `%` でもない）
+              const plainSelect = !/[()]/.test(String(selectClause || ''));
+              const noJoins = !joinPlans || joinPlans.length === 0;
+              const noFilter = !residualWhere && !isIndexScan && !ftRows;
+              let scanCap = baseTbl.rowCount;
+              if (plainSelect && noJoins && noFilter && !withTies && !isDistinct && !distinctOn
+                  && !orderByStr && !groupByStr && !havingStr && !qualifyStr
+                  && limitVal !== null && !/%$/.test(String(limitVal))
+                  && String(limitVal).toLowerCase() !== 'all') {
+                  const lim = parseInt(limitVal, 10);
+                  const off = offsetVal !== null ? Math.max(0, parseInt(offsetVal, 10)) : 0;
+                  if (isFinite(lim) && lim >= 0 && isFinite(off)) scanCap = Math.min(scanCap, off + lim);
+              }
+              for(let i=0; i<scanCap; i++) {
                   rowPtrs.push({ [fromTable]: i, [baseAlias]: i });
               }
           }
@@ -3325,6 +3419,9 @@
               // （ROLLUP は接頭辞集合、CUBE は全部分集合、GROUPING SETS は明示集合を渡す）
               const buildAggRow = (groupPtrsAll, nulledSet) => {
                   let aggRow = {};
+                  // 同じ引数式に対する走査を 1 回にまとめるための控え（この群のあいだだけ有効）。
+                  // 群が変われば値も変わるので、ここで作ってここで捨てる
+                  const numsByArg = new Map();
                   compiledSelects.forEach(sel => {
                       if (sel.type === 'agg') {
                           // FILTER (WHERE cond) 付き集計は対象行を条件で絞る（無ければ全行）
@@ -3599,9 +3696,10 @@
                               }
                           } else {
                               // 値を集めてから足す（十進の桁を読み取って正確に和を出すため）
-                              const nums = [];
+                              let nums, memoSum;
                               if (sel.distinct) {
                                   // SUM(DISTINCT) / AVG(DISTINCT): 重複値を除外して集計
+                                  nums = [];
                                   const seen = new Set();
                                   groupPtrs.forEach(ptr => {
                                       const n = LUMINA_AGG_NUM(sel.argFunc(ptr, this.tables, aliases));
@@ -3609,13 +3707,32 @@
                                   });
                                   seen.forEach(v => nums.push(v));
                               } else {
-                                  groupPtrs.forEach(ptr => {
-                                      const n = LUMINA_AGG_NUM(sel.argFunc(ptr, this.tables, aliases));
-                                      if (n !== null) nums.push(n);
-                                  });
+                                  // **同じ引数式なら、集めた値も和もそのまま使い回す**。
+                                  //
+                                  // `SELECT SUM(f), AVG(f) FROM t` は f を 2 回走査して
+                                  // LUMINA_EXACT_SUM を 2 回呼んでいた。費用の主は後者のほうで
+                                  // （十進の桁を読んで正確に足すので実費が大きい）、
+                                  // 値の収集だけ控えても速くならなかった。
+                                  //
+                                  // 控えの鍵は引数の原文。FILTER が付くと対象行が違う
+                                  // （groupPtrs 自体が別物）ので、同じ籠に入れない。
+                                  // 読むだけで書き換えないので共有して安全
+                                  const key = sel.filterFunc ? null : sel.argSrc;
+                                  const hit = (key !== null && key !== undefined) ? numsByArg.get(key) : undefined;
+                                  if (hit !== undefined) {
+                                      nums = hit.nums; memoSum = hit.sum;
+                                  } else {
+                                      nums = [];
+                                      groupPtrs.forEach(ptr => {
+                                          const n = LUMINA_AGG_NUM(sel.argFunc(ptr, this.tables, aliases));
+                                          if (n !== null) nums.push(n);
+                                      });
+                                      memoSum = LUMINA_EXACT_SUM(nums);
+                                      if (key !== null && key !== undefined) numsByArg.set(key, { nums, sum: memoSum });
+                                  }
                               }
                               const cnt = nums.length;
-                              const sum = LUMINA_EXACT_SUM(nums);
+                              const sum = memoSum !== undefined ? memoSum : LUMINA_EXACT_SUM(nums);
                               // AVG は倍精度のまま返す。以前は 2 桁へ丸めていたため
                               // 0.000001 台の平均が 0 になり、率や単価が壊れていた。
                               // 2 桁で欲しい場合は ROUND(AVG(x), 2) と書く

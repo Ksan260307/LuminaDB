@@ -157,7 +157,7 @@
       // B. 整数の桁落ち
       //    2^53 を超える整数は float64 で表しきれない。丸めた値を黙って入れない
       // ============================================================
-      t('B fixture', () => {
+      t('V68 B fixture', () => {
         drop('v68_i');
         q("CREATE TABLE v68_i (id INT PRIMARY KEY, b BIGINT, s TEXT)");
         insertRows('v68_i', [[1, 9007199254740991, 'max']]);

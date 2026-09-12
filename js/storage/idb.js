@@ -25,17 +25,58 @@
     // i18nT() 自体の方針と同じ
     const idbT = (ja, ...args) => (typeof i18nT === 'function') ? i18nT(ja, ...args) : ja;
 
+    // 接続は 1 本にする。
+    //
+    // ここは以前、呼ばれるたびに indexedDB.open() していた（呼ぶ側は 5 か所。
+    // 自動保存は数秒おきに通る）。開いた接続を閉じてもいないので、
+    //   ・接続が積み上がる（GC 任せで、いつ閉じるか決まらない）
+    //   ・**版を上げた日に別タブが固まる**
+    // という 2 つが起きる。2 つ目のほうが重い。IndexedDB は「古い版の接続が
+    // 開いたままだと、新しい版の open は待つ」仕様で、その待ちは
+    // onblocked でしか観測できない。無ければ await が永久に返らない
+    let dbConn = null;      // 開いている接続（キャッシュ）
+    let dbOpening = null;   // 開いている最中の Promise（同時に何本も open しない）
+    const IDB_VERSION = 2;
+
     function initDB() {
-        return new Promise((resolve, reject) => {
-            const req = indexedDB.open(IDB_NAME, 2);
+        if (dbConn) return Promise.resolve(dbConn);
+        if (dbOpening) return dbOpening;
+        dbOpening = new Promise((resolve, reject) => {
+            let req;
+            try { req = indexedDB.open(IDB_NAME, IDB_VERSION); }
+            catch (e) { dbOpening = null; reject(e); return; }
             req.onupgradeneeded = e => {
                 const d = e.target.result;
                 if (!d.objectStoreNames.contains(IDB_STORE)) d.createObjectStore(IDB_STORE);
                 if (!d.objectStoreNames.contains(IDB_KEY_STORE)) d.createObjectStore(IDB_KEY_STORE);
             };
-            req.onsuccess = () => resolve(req.result);
-            req.onerror = () => reject(req.error);
+            // **別のタブがこの DB を古い版で握っている**。以前はここが無かったので、
+            // 版を上げた版を配った日、古いタブを開いたままの人は
+            // 「保存も読み込みも、何も言わずに返ってこない」状態になった
+            req.onblocked = () => {
+                const msg = idbT('別のタブがこのデータベースを開いたままなので、保存領域を開けません。ほかのタブを閉じるか、読み込み直してください。');
+                if (typeof showToast === 'function') showToast(msg, true);
+                if (typeof logConsole === 'function') logConsole('warn', msg);
+            };
+            req.onsuccess = () => {
+                const d = req.result;
+                // 別のタブが版を上げようとしたら、こちらは黙って場所を空ける。
+                // 閉じないと**相手が固まる**（上の onblocked の裏返し）
+                d.onversionchange = () => {
+                    try { d.close(); } catch (e) { /* 閉じられなくても続ける */ }
+                    dbConn = null;
+                    const msg = idbT('別のタブが保存領域を新しくしました。このタブを読み込み直してください。');
+                    if (typeof showToast === 'function') showToast(msg, true);
+                };
+                // 接続が落ちたら（保存領域を消された・容量で切られた）キャッシュも捨てる。
+                // 掴んだままだと、以降のすべての読み書きが死んだ接続へ向かう
+                d.onclose = () => { dbConn = null; };
+                dbConn = d; dbOpening = null;
+                resolve(d);
+            };
+            req.onerror = () => { dbOpening = null; reject(req.error); };
         });
+        return dbOpening;
     }
 
     // --- 暗号化ヘルパー ---
@@ -474,9 +515,10 @@
         'luminadb_lang',            // 表示言語（i18n.js）
         'luminadb_theme',           // 配色（theme.js）
         'luminadb_editor_height',   // エディタの高さ（editor.js）
+        'luminadb_sidebar_width',   // 表の一覧の幅（modals.js）
         'luminadb_console_visible', // コンソールの開閉（console.js）
         'luminadb_display_limit',   // 画面に出す件数（results.js）
-        'luminadb_er_zoom'          // スキーマ図の倍率（schema-insight.js）
+        'luminadb_er_zoom'          // ER 図の倍率（schema-insight.js）
     ];
 
     async function clearDB() {
@@ -564,6 +606,7 @@
     // 使用量・上限・永続化の状態を画面から読めるようにする。
     // これまで LuminaDB.status() 経由でしか取れず、UI は一度も出していなかった。
     // ブラウザDBがいちばん多く失敗するのは容量なので、壁に当たる前に見せる
+    window.luminaNoteSkippedTables = noteSkippedTables;
     window.luminaStorageInfo = getStorageInfo;
     window.luminaRequestPersistence = requestPersistence;
 
@@ -583,7 +626,9 @@
             try {
                 await saveDB(db.exportForIDB());
                 if (typeof window.refreshStorageState === 'function') window.refreshStorageState();
-                console.log("Database auto-saved.");
+                // ここには console.log("Database auto-saved.") があった。数秒おきに書き込むので
+                // 利用者のコンソールが自動保存だけで埋まり、しかもその 1 行だけ英語の直書きだった。
+                // 「いつ書けたか」は下の luminaNoteSaved() が画面の保存状態へ出すので、そちらで足りる
                 // 画面の状態表示へ「いつ書けたか」を渡す（時刻が出る）
                 if (typeof luminaNoteSaved === 'function') luminaNoteSaved();
             } catch (e) {
@@ -605,7 +650,6 @@
         if (isTesting || db.inTransaction) return false;
         saveDB(db.exportForIDB())
             .then(() => {
-                console.log("Database auto-saved (flush).");
                 if (typeof luminaNoteSaved === 'function') luminaNoteSaved();
             })
             .catch(e => console.error("Auto-save flush error:", e));
@@ -634,10 +678,25 @@
         autoReloadOnRemoteSave = !!flag;
         return autoReloadOnRemoteSave;
     }
+    // 名前が使えない表を飛ばしたときは黙らない。
+    //
+    // 飛ばした表は SQL から名指しできないので使える形では何も無いが、
+    // **次の自動保存で保存領域からも消える**。消える前に何が起きたかを言う
+    function noteSkippedTables() {
+        const skipped = (db && db.importSkippedNames) || [];
+        if (!skipped.length) return;
+        const shown = skipped.slice(0, 3).join(', ');
+        const msg = i18nT('名前に使えない文字が入っている表を {0} 個読み飛ばしました（{1}{2}）。SQL から名指しできない表なので、そのまま消えます。',
+            skipped.length, shown, skipped.length > 3 ? ', …' : '');
+        if (typeof showToast === 'function') showToast(msg, true);
+        if (typeof logConsole === 'function') logConsole('warn', msg);
+    }
+
     async function reloadFromStorage() {
         const dump = await loadDB();
         if (dump === undefined) return false;
         db.importFromIDB(dump);
+        noteSkippedTables();
         if (typeof renderTree === 'function') renderTree();
         if (typeof LuminaDB !== 'undefined' && LuminaDB._notifySubscribers) LuminaDB._notifySubscribers();
         return true;

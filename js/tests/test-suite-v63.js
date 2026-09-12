@@ -38,9 +38,44 @@
       // ----------------------------------------------------------------
       // 1. サイドバー: 入口は 1 つだけになった
       // ----------------------------------------------------------------
-      t('V63Nav サイドバーの入口はデータボタン 1 つ', () => {
-        const side = ids('aside .p-2.border-b button');
-        return eq(side, ['openDataBtn'], 'サイドバーのツールバーにあるボタン');
+      // 数えるのは**操作の入口**。
+      //
+      // v1.34 で Save / Load / Clear を 1 つへまとめた決定を留めている検査。
+      // storageStateLine（保存状態の行）はその後に押せるようにしたもので、
+      // 開く先は同じ dataModal ——操作を増やしたのではなく、同じ入口への近道。
+      // 「どこに保存され、いつ消えるか」はこの道具でいちばん不安なところなので、
+      // 状態を見ている人がそこから答えへ行けるようにしてある
+      const SIDEBAR_SHORTCUTS = ['storageStateLine'];
+      // v1.34 は「Save / Load / Clear の 3 つを 1 つへまとめる」決定だった。
+      // その後、**左上そのものが密**（見出しの右に JP/EN・配色・Help、すぐ下に
+      // 大きなデータのボタン）という別の問題が出たので、毎回は触らないものを
+      // 「設定」へ畳んだ。データのボタンもそちらへ移っている。
+      //
+      // 守るべきことは変わらない——**サイドバーに操作を散らさない**。
+      // ツールバーに残る押せるものは、状態を押して同じ画面を開く近道だけ
+      t('V63Nav サイドバーのツールバーに操作は無い', () => {
+        const side = ids('aside .p-2.border-b button').filter(id => !SIDEBAR_SHORTCUTS.includes(id));
+        return eq(side, [], 'サイドバーのツールバーにある操作ボタン');
+      });
+      t('V63Nav データの入口は設定の中にある', () => {
+        const b = $('openDataBtn');
+        return !!b && !!b.closest('#settingsModal');
+      });
+      t('V63Nav 見出しの右は 2 つだけ', () => {
+        const head = document.querySelector('aside header');
+        return head.querySelectorAll('button').length === 2;
+      });
+      t('V63Nav 保存状態の行は同じ入口へ行く', () => {
+        const el = $('storageStateLine');
+        if (!el || el.tagName !== 'BUTTON') return false;
+        // title は refreshStorageState が状態に応じて書き換えるので当てにしない。
+        // 確かめるのは**押したら同じ入口が開くこと**
+        const modal = document.getElementById('dataModal');
+        if (typeof closeModal === 'function') closeModal('dataModal');
+        el.click();
+        const opened = !modal.classList.contains('hidden');
+        if (typeof closeModal === 'function') closeModal('dataModal');
+        return opened;
       });
       MOVED.forEach(([id]) => {
         t(`V63Nav ${id} はサイドバーから消えている`, () => !ids('aside button').includes(id));
@@ -64,9 +99,17 @@
         const tabs = [...document.querySelectorAll('#dataModal .dataTabBtn')].map(b => b.dataset.pane);
         return eq(tabs, panes, 'タブの data-pane とペインの id');
       });
-      t('V63Tab 並びは このブラウザ → ファイル → 書き出し → 読み込み → テストデータ', () => {
+      // v1.45 で並びを変えた。5 枚を平らに並べていたので、**保存の話が
+      // 「このブラウザ」と「DB ファイル」の 2 枚に割れている**ことが読み取れず、
+      // 「書き出し」と「読み込み」も逆順（先にするのは読み込み）だった。
+      // いまは 残す: ブラウザ / ファイル ｜ 出し入れ: 読み込み / 書き出し ｜ 見本
+      t('V63Tab 並びは このブラウザ → ファイル → 読み込み → 書き出し → 見本', () => {
         return eq(ids('#dataModal .dataPane'),
-          ['dataPaneBrowser', 'dataPaneFile', 'dataPaneExport', 'dataPaneImport', 'dataPaneGen'], 'ペインの並び');
+          ['dataPaneBrowser', 'dataPaneFile', 'dataPaneImport', 'dataPaneExport', 'dataPaneGen'], 'ペインの並び');
+      });
+      t('V63Tab 札は意味で束ねてある', () => {
+        const strip = document.querySelector('#dataModal [role="tablist"]');
+        return /残す|Keep in/.test(strip.textContent) && /出し入れ|Move/.test(strip.textContent);
       });
       MOVED.forEach(([id, pane]) => {
         t(`V63Tab ${id} は ${pane} にある`, () => ids(`#${pane} button`).includes(id));
@@ -139,7 +182,7 @@
             && /Ctrl \+ Shift \+ S/.test($('dataPaneFile').textContent);
       });
       t('V63Doc ショートカット一覧にも載っている', () => {
-        const text = $('shortcutModal').textContent;
+        const text = $('settingsPaneKeys').textContent;
         return /Ctrl \+ S/.test(text) && /Ctrl \+ Shift \+ S/.test(text);
       });
 

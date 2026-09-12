@@ -51,6 +51,17 @@
 //                        1 つ漏らすと「その関数だけが黙って NULL」「引数の数を
 //                        間違えても通る」という形になる。5 か所がそろっているかを
 //                        突き合わせて、足すときに漏れを言う
+//  19. 辞書の重複      同じキーを 2 回書くと後に書いたほうが黙って勝つ。
+//  18. 素の名前        表名・列名を escapeHtml に通さず innerHTML へ入れていないか。
+//                      名前の規則が 3 つ離れた層で守っているだけ、という形をやめる。
+//  17. 無印の増加      素のスクリプトなので、トップレベル宣言はそのまま window へ乗る。
+//                      無印のまま増え続けると、埋め込んだ先と衝突する余地が広がる。
+//  16. 版数のずれ      package.json と LUMINA_VERSION は別々に書いてあり、
+//                      突き合わせが無かった。
+//  15. 型のずれ        `_` の付かない窓口は外向きの約束で、型を見て使う人には
+//                      types/luminadb.d.ts がその約束そのもの。#12 は「d.ts にも
+//                      書いて」と頼むだけで数えていなかったので、実物が 60 個に
+//                      増えても d.ts は 23 個のまま静かにずれていた。
 //  14. HTML の閉じ忘れ  LuminaDB.html は 1,300 行・500 要素超。閉じ忘れた div は
 //                        ブラウザが黙って直すので、崩れて初めて気づく。id の重複
 //                        （3 番）は見ていたが、入れ子そのものは見ていなかった
@@ -516,6 +527,167 @@ for (const p of ALL.filter(f => /[\\/]js[\\/](ui|storage|api)[\\/].*\.js$/.test(
         stack.push({ name, line: at });
     }
     for (const s of stack) report('LuminaDB.html', s.line, `<${s.name}> が閉じていません`);
+}
+
+
+// ------------------------------------------------------- 15. 型が実物に追いついているか
+// `window.LuminaDB` の `_` の付かないメンバーは外向きの約束で、
+// **型を見て使う人にとっては types/luminadb.d.ts がその約束そのもの**。
+//
+// #12 は「d.ts にも書いてください」と文言で頼んでいるだけで、検査はしていなかった。
+// その結果、実物が 60 個に増えたときも d.ts は 23 個のまま静かにずれ、
+// `LuminaDB.rows(...)` や `LuminaDB.backup()` のように **実在するのに
+// 型エラーになる** メソッドが 37 個できていた。頼むのをやめて数える
+{
+    const apiSrc = readFileSync(join(ROOT, 'js/api/api.js'), 'utf8');
+    // window.LuminaDB へ載る本体（const LuminaDB = { ... }）の中の、
+    // 深さ 8 スペースで始まるメンバー定義だけを拾う。
+    //   name: 'LuminaDB',  /  query(sql, params) {  /  async storage() {  /  *cursor(...) {
+    const runtime = new Set();
+    for (const m of apiSrc.matchAll(/^ {8}(?:async\s+|\*)?'?([a-zA-Z][\w$]*)'?\s*(?:\(|:)/gm)) {
+        const n = m[1];
+        if (n.startsWith('_')) continue;                 // 内部は約束しない
+        if (['if', 'for', 'while', 'switch', 'catch', 'return', 'function'].includes(n)) continue;
+        runtime.add(n);
+    }
+    const dtsSrc = readFileSync(join(ROOT, 'types/luminadb.d.ts'), 'utf8');
+    // LuminaDBAPI インターフェースの中だけを見る
+    const iface = dtsSrc.match(/export interface LuminaDBAPI \{([\s\S]*?)\n\}/);
+    const declared = new Set();
+    if (!iface) {
+        report('types/luminadb.d.ts', 0, 'LuminaDBAPI インターフェースが見つかりません');
+    } else {
+        for (const m of iface[1].matchAll(/^ {2}(?:readonly\s+)?([a-zA-Z][\w$]*)\s*[(<:?]/gm)) declared.add(m[1]);
+    }
+    // 型が無いのに実在するもの（使う人が型エラーで詰まる）
+    const missing = [...runtime].filter(n => !declared.has(n)).sort();
+    for (const n of missing) {
+        report('types/luminadb.d.ts', 0, `LuminaDB.${n}() は実在しますが型がありません。`
+            + 'LuminaDBAPI へ足してください（内部にするなら api.js 側で _ を前置）');
+    }
+    // 型はあるのに実在しないもの（型が通るのに実行時に落ちる）
+    const phantom = [...declared].filter(n => !runtime.has(n) && n !== 'worker').sort();
+    for (const n of phantom) {
+        report('types/luminadb.d.ts', 0, `LuminaDBAPI に ${n} がありますが、api.js にその名前のメンバーはありません`);
+    }
+}
+
+
+// ------------------------------------------------------- 16. 版数が 2 か所でずれていないか
+// 版数は package.json（配る側が見る）と engine-core.js の LUMINA_VERSION
+// （画面と SHOW STATUS が見る）の 2 か所にある。`?v=` のずれは
+// tools/stamp-assets.mjs --check が見ているが、この 2 つは誰も突き合わせていなかった。
+// ずれると「npm では 2.1.0、SHOW STATUS では 2.0.0」という状態で配れてしまう
+{
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    const coreSrc = readFileSync(join(ROOT, 'js/engine/engine-core.js'), 'utf8');
+    const m = coreSrc.match(/LUMINA_VERSION\s*=\s*'([^']+)'/);
+    if (!m) {
+        report('js/engine/engine-core.js', 0, 'LUMINA_VERSION が見つかりません');
+    } else if (m[1] !== pkg.version) {
+        report('package.json', 0, `版数がずれています: package.json は ${pkg.version}、`
+            + `js/engine/engine-core.js の LUMINA_VERSION は ${m[1]}`);
+    }
+}
+
+
+// ------------------------------------------------------- 17. 無印のグローバルが増えていないか
+// `<script>` で並べる形なので、トップレベルの宣言はそのままグローバルになる。
+// 画面を 1 枚開くだけで **515 個**が window に増え、そのうち `lumina*` が付いて
+// いるのは 104 個だけ。残り 411 個は無印で、251 個は `saveDB` `loadDB` `showToast`
+// `escapeHtml` `setLang` `applyTheme` `formatSql` `addTab` のような短い一般名である。
+//
+// これは 2 つの意味で効く:
+//   ・この画面を自分のページへ埋め込んだ人と名前がぶつかると、**後から読まれた側が
+//     黙って勝つ**（#2 はファイル同士の衝突を見ているが、外との衝突は見られない）
+//   ・新しいファイルを足す人が、また無印の名前を置く
+//
+// 411 個を今すぐ改名することはしない（呼び出し側が数千か所ある）。
+// **増えないようにする**。この数を超えたら、名前を `lumina` 前置にするか、
+// 意図して増やしたのならここの数を上げること——どちらも意識的な行為になる。
+{
+    const unprefixed = [...declaredIn.keys()].filter(n => !/^(lumina|LUMINA)/.test(n));
+    // 上限。減らすぶんには自由（減ったら下げてよい）
+    const UNPREFIXED_BUDGET = 705;   // いまの数。増やすときは意識的に（v78 のスイートで 1 増）
+    if (unprefixed.length > UNPREFIXED_BUDGET) {
+        const sample = unprefixed.slice(-6).map(n => `'${n}'`).join(' ');
+        report('js/', 0, `lumina 前置のないグローバルが ${unprefixed.length} 個あります`
+            + `（上限 ${UNPREFIXED_BUDGET}）。新しい名前は lumina 前置にするか、`
+            + `意図して増やしたなら tools/lint.mjs の UNPREFIXED_BUDGET を上げてください。例: ${sample}`);
+    }
+}
+
+
+// ------------------------------------------------------- 18. 名前を素で innerHTML へ入れていないか
+// 表名・列名は**利用者のデータ由来の文字列**である。`innerHTML` へ素で差し込むと、
+// 名前の規則（英数字と _）が破れた瞬間に HTML が入る。
+//
+// 実際に破れた: 控えの復元に名前の検査が無く、`x<img src=x onerror=...>` という
+// 名前の表が作れた。画面の一覧はその名前を素で innerHTML へ入れていたので、
+// **その要素が DOM に入った**（実行は CSP だけが止めた）。
+// 入口は塞いだが、入れる側の書き方が残っていると次に足す人が同じことをする。
+//
+// 全部の ${} を見ると定数や三項演算子まで拾って誤検出だらけになるので、
+// **名前らしい変数だけ**に絞る（tbl / table / col / column / name / key / alias）。
+{
+    const NAMEY = /^(tbl|table|tableName|col|column|colName|name|key|alias|ident|field)$/;
+    const uiFiles = ALL.filter(p => /[\\/]js[\\/]ui[\\/][^\\/]+\.js$/.test(p));
+    for (const p of uiFiles) {
+        const src = readFileSync(p, 'utf8');
+        // **代入の右辺そのもの**だけを見る。
+        //
+        // 最初は「innerHTML の行から 40 行以内の最初のテンプレート」を見ていたが、
+        // それだと `body.innerHTML = ''` の少し下にある **SQL のテンプレート**
+        // （`SELECT * FROM ${table}`）を HTML と取り違えて 2 件の誤検出を出した。
+        // 誤検出のある検査は、そのうち誰も読まなくなる
+        const ASSIGN = /(?:innerHTML|outerHTML)\s*\+?=\s*`|insertAdjacentHTML\s*\([^,]*,\s*`/g;
+        let m;
+        while ((m = ASSIGN.exec(src))) {
+            // 開いたテンプレートを、対応する ` まで取る
+            let i = m.index + m[0].length, depth = 0, end = -1;
+            for (; i < src.length; i++) {
+                if (src[i] === '\\') { i++; continue; }
+                if (src[i] === '$' && src[i + 1] === '{') { depth++; i++; continue; }
+                if (src[i] === '}' && depth > 0) { depth--; continue; }
+                if (src[i] === '`' && depth === 0) { end = i; break; }
+            }
+            if (end === -1) continue;
+            const tpl = src.slice(m.index + m[0].length, end);
+            const line = src.slice(0, m.index).split('\n').length;
+            for (const g of tpl.matchAll(/\$\{\s*([A-Za-z_$][\w$]*)\s*\}/g)) {
+                if (!NAMEY.test(g[1])) continue;
+                report(rel(p), line, `\${${g[1]}} を escapeHtml に通さず innerHTML へ入れています。`
+                    + '表名・列名はデータ由来なので、名前の規則が破れたら HTML が入ります');
+            }
+        }
+    }
+}
+
+
+// ------------------------------------------------------- 19. 辞書に同じキーが 2 回ないか
+// `js/ui/i18n-en.js` は 1 つの大きなオブジェクトリテラル。同じキーを 2 回書くと
+// **後に書いたほうが黙って勝つ**——訳を足した人からは「当てたはずの訳が出ない」
+// としか見えないし、先に書いた行は残るので grep しても矛盾に見えない。
+//
+// 実際に `'列の一覧'` で踏んだ（ボタン名を足したら、別の用途の訳が出た）。
+// JSON.parse も new Function も重複を黙って畳むので、**行のまま**数える
+{
+    const src = readFileSync(join(ROOT, 'js/ui/i18n-en.js'), 'utf8');
+    const seen = new Map();
+    const dupes = [];
+    src.split('\n').forEach((line, i) => {
+        // キー行だけを拾う（'...': で始まる行。値が次の行に続く形も同じ）
+        const m = line.match(/^\s*'((?:[^'\\]|\\.)*)'\s*:/);
+        if (!m) return;
+        const key = m[1];
+        if (seen.has(key)) dupes.push({ key, first: seen.get(key), again: i + 1 });
+        else seen.set(key, i + 1);
+    });
+    for (const d of dupes.slice(0, 10)) {
+        report('js/ui/i18n-en.js', d.again,
+            `'${d.key.slice(0, 30)}' は ${d.first} 行目にもあります。`
+            + '同じキーが 2 つあると後に書いたほうが黙って勝ちます');
+    }
 }
 
 // ----------------------------------------------------------------------------- 結果

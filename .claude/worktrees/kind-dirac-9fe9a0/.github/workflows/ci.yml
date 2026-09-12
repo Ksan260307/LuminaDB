@@ -1,0 +1,147 @@
+name: CI
+
+# 全部のテストが手元でしか回っていなかった。終了コードは前から返しているので、
+# 載せるだけで「壊れたまま push できない」状態になる。
+#
+#   check   … 生成物（dist / css / ?v=）がソースとずれていないか。数秒
+#   lint    … 依存ゼロの自前検査（生の制御文字・言語の取り違え・グローバル衝突）。数秒
+#   sql     … DOM を使わない SQL スイート ＋ 乱択（種を 4 通り）。1〜2 分
+#   browser … 実ブラウザで全件。DOM / IndexedDB / crypto まで本物。
+#             時間帯・配る形・通信ゼロの 3 本もここに乗せている。数分
+#   cross   … Firefox / WebKit（Playwright）。未導入なら飛ばす
+#
+# **件数はここに書かない**。以前ここに「47,451 件 / 53,413 件」と書いてあって、
+# 「必ず古くなるので直すときは README も」と注意書きまで添えてあったが、
+# それでも古くなった（実際の件数はどちらもこれより多い）。
+# いまの件数は README / test/INDEX.md / docs/TESTING.md にある（あちらは生成物）
+#
+# 速い順に並べてあるので、生成物の回し忘れは 10 秒で落ちる。
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+# 同じ枝へ続けて push すると、前の回が最後まで走ってから次が始まっていた。
+# 古い回は結果を使わないので途中で降ろす（保護された枝への push でも同じ）
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: 生成物のずれ / 自前 lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      # dist/luminadb.mjs はここが無かったせいで 3 日ぶん取り残されていた。
+      # `import 'luminadb'` した人だけが古いエンジンを踏む形になる
+      - run: bun run check
+      - run: bun run lint
+
+  sql:
+    name: SQL スイート（DOM 不要）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun test/run-suite.mjs all
+      # 乱択で参照実装と突き合わせる。結合の押し下げ・EXISTS の脱相関のように
+      # 「速くするために書き換える」最適化は、例を並べたテストでは守りきれない
+      - run: bun test/fuzz.mjs 400
+      # **種を回す**。ここが既定の種 1 本だけだったあいだ、CI は
+      # 「種を変えたときだけ出る壊れ方」を構造的に踏めなかった。
+      # v2.0 の __divCfg（式が 2 回目に前回の答えを返す）は、既定の種 987654 では
+      # 一度も当たらず、**種 2 の 1 回目**で出た。緑のまま壊れていた期間がある。
+      # 種は固定値にしておく（落ちた回を手元でそのまま再現できる）
+      - name: 乱択の種を回す
+        run: |
+          for s in 1 2 3; do bun test/fuzz.mjs 250 $s; done
+      # どこが一度も通っていないかを出す（落とすためではなく、記録として残す）。
+      # v1.47 で見つけた 3 件は、どれも SQL スイートが踏んでいない経路だった
+      - run: bun run coverage
+
+  browser:
+    name: 実ブラウザ全件
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      # ランナーには Chrome が入っているが、browser-test.mjs は
+      # 既知の場所を順に見るので、見つけた実体を明示的に渡しておく
+      - name: Chrome を用意する
+        uses: browser-actions/setup-chrome@v1
+        id: chrome
+      - run: bun test/browser-test.mjs
+        env:
+          LUMINA_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
+      # 下の 3 本は書いたきり CI に載っていなかった（7 本中 4 本しか回っていなかった）。
+      # どれも数秒〜十数秒で、ブラウザの用意を使い回せるのでここへ置く
+      # 日付の式を 6 つの時間帯で（手元は Asia/Tokyo だけなので、ここでしか出ない差がある）
+      - run: bun test/timezone.mjs
+      # 配る形（dist/*.mjs と index.cjs）が import / require できるか
+      - run: bun test/esm-smoke.mjs
+      # 外へ通信していないこと（CDN も解析も入っていない、という看板の裏取り）
+      - run: bun test/no-network.mjs
+
+  node:
+    name: Node で配る形を読む
+    runs-on: ubuntu-latest
+    # package.json は engines.node >= 18 と書いているのに、CI は bun しか
+    # 回していなかった。「Node 18 で動く」は誰も確かめていない約束だった。
+    # いちばん古い対象と最新の 2 つで、import と require の両方を通す
+    strategy:
+      matrix:
+        node: ['18', 'lts/*']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: import（ESM）
+        run: node --input-type=module -e "import { createDatabase } from './index.mjs'; const db = createDatabase(); db.executeQuery('CREATE TABLE t (id INTEGER)'); db.executeQuery('INSERT INTO t VALUES (1)'); const r = db.executeQuery('SELECT COUNT(*) AS c FROM t'); if (r.data[0].c !== 1) { throw new Error('ESM entry is broken'); } console.log('esm ok');"
+      - name: require（CommonJS）
+        run: node -e "const { createDatabase } = require('./index.cjs'); const db = createDatabase(); db.executeQuery('CREATE TABLE t (id INTEGER)'); db.executeQuery('INSERT INTO t VALUES (1),(2)'); const r = db.executeQuery('SELECT COUNT(*) AS c FROM t'); if (r.data[0].c !== 2) { throw new Error('CJS entry is broken'); } console.log('cjs ok');"
+
+  bench:
+    name: 速さを測る（記録として）
+    runs-on: ubuntu-latest
+    # 落とすためではない。CI の機械は手元より遅く、回ごとにもぶれるので、
+    # しきい値を置くと嘘の赤が出る。**記録が残る**ことに意味がある
+    # （PERFORMANCE.md の数字が現実から離れたときに、いつからかが判る）
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun tools/bench.mjs
+
+  cross:
+    name: 他ブラウザ（Firefox / WebKit）
+    runs-on: ubuntu-latest
+    # 手元では headless Firefox の起動が 180 秒で timeout するため未確認のままだった。
+    # v1.46 の変更履歴には「CI に載っています」と書いてあったが、実際は載っていなかった。
+    # ここで実際に載せる。Playwright の導入に失敗した場合は飛ばす（緑を偽らない）
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Playwright のブラウザを入れる
+        run: bunx playwright install --with-deps firefox webkit
+      - run: bun test/cross-browser.mjs

@@ -9,19 +9,43 @@
 // getVxxTests() が返すテストを test-suite.js の実行ループと同じ判定（sql+check / fn）で回す。
 // DOM や IndexedDB に触るスイート（v14 など）はここでは回せない。最終確認は必ず
 // `bun test/browser-test.mjs`（実ブラウザ）で行うこと。
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const ENGINE = ['table.js', 'engine-core.js', 'engine-expression.js', 'engine-subquery.js',
+const ENGINE = ['table.js', 'engine-core.js', 'engine-expr-lib.js', 'engine-expression.js', 'engine-subquery.js',
                 'engine-select.js', 'engine-dml.js', 'engine-ddl.js', 'engine-transaction.js',
                 'engine-io.js'];
 // SQL だけで完結する（DOM / IndexedDB に触らない）スイート
 const SQL_ONLY = ['v13', 'v15', 'v16', 'v34', 'v36', 'v37', 'v38', 'v39', 'v40', 'v41', 'v42',
                   'v43', 'v44', 'v45', 'v46', 'v47', 'v48', 'v49', 'v50',
                   'v51', 'v52', 'v53', 'v54', 'v55', 'v56',
-                  'v57', 'v58', 'v59', 'v60', 'v61', 'v62', 'v65', 'v66'];
+                  'v57', 'v58', 'v59', 'v60', 'v61', 'v62', 'v65', 'v66', 'v67', 'v68', 'v69', 'v70', 'v71', 'v74', 'v75'];
+// DOM / IndexedDB / crypto に触るので、このランナーでは回せないスイート。
+// SQL_ONLY にも DOM_ONLY にも載っていないスイートがあれば下の drift 検査が落とす
+const DOM_ONLY = ['v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9', 'v10', 'v11', 'v12', 'v14',
+                  'v17', 'v18', 'v19', 'v20', 'v21', 'v22', 'v23', 'v24', 'v25', 'v26', 'v27',
+                  'v28', 'v29', 'v30', 'v31', 'v32', 'v33', 'v35', 'v63', 'v64', 'v72', 'v73', 'v76', 'v77', 'v78'];
+
+// スイートを足したときの登録漏れを、黙って素通りさせない。
+//
+// v72 / v73 は SQL だけで完結するのに SQL_ONLY へ載せ忘れていたため、
+// `run-suite.mjs all` が最新のテストを 2 本まるごと飛ばしていた。
+// 失敗ではなく「走っていない」なので、緑のまま気づけない類の穴になる
+function assertNoUnregisteredSuites() {
+    const known = new Set([...SQL_ONLY, ...DOM_ONLY]);
+    const found = readdirSync(join(ROOT, 'js/tests'))
+        .map(f => (f.match(/^test-suite-v(\d+)\.js$/) || [])[1])
+        .filter(Boolean)
+        .map(n => 'v' + n);
+    const missing = found.filter(n => !known.has(n));
+    if (missing.length) {
+        console.error(`ERROR: どちらの並びにも載っていないスイートがあります: ${missing.join(' ')}`);
+        console.error('       SQL だけで完結するなら SQL_ONLY へ、DOM を使うなら DOM_ONLY へ足してください。');
+        process.exit(1);
+    }
+}
 
 const argv = process.argv.slice(2);
 const slowAt = (() => {
@@ -30,6 +54,7 @@ const slowAt = (() => {
 })();
 const names = argv.filter(a => !a.startsWith('--') && !/^\d+$/.test(a));
 const suites = names.length === 0 ? ['all'] : names;
+assertNoUnregisteredSuites();
 const targets = suites.includes('all') ? SQL_ONLY : suites;
 
 // DOM を使わないが、一部のコードが window / document を触ることがあるので最小スタブ

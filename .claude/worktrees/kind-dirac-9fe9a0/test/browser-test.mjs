@@ -14,16 +14,14 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { requireBrowser } from '../tools/find-browser.mjs';
 
 const PROJECT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.argv[2]) || 8801;
 const DEBUG_PORT = PORT + 1000;
 const URL = `http://localhost:${PORT}/LuminaDB.html`;
 
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const BROWSER = existsSync(CHROME) ? CHROME : (existsSync(EDGE) ? EDGE : null);
-if (!BROWSER) { console.error('ERROR: Chrome も Edge も見つかりません。'); process.exit(2); }
+const BROWSER = requireBrowser();
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 let server, browser, profile;
@@ -106,7 +104,10 @@ async function main() {
     // 5) awaitPromise で runTestSuite の完了を待って結果を取得
     const EXPR = `(async () => {
         const wait = (ms) => new Promise(r => setTimeout(r, ms));
-        for (let i = 0; i < 300 && typeof runTestSuite !== 'function'; i++) await wait(50);
+        // テストは製品ページに同梱していないので、まず取り寄せる（js/tests/manifest.js）
+        for (let i = 0; i < 300 && typeof loadTestSuites !== 'function'; i++) await wait(50);
+        if (typeof loadTestSuites !== 'function') return { ok: false, error: 'loadTestSuites not loaded (js/tests/manifest.js)' };
+        try { await loadTestSuites(); } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
         if (typeof runTestSuite !== 'function') return { ok: false, error: 'runTestSuite not loaded' };
         await runTestSuite();
         const d = (typeof currentResultData !== 'undefined' && currentResultData) ? currentResultData : [];

@@ -206,7 +206,7 @@
         return currentResultData.length === 1 && currentResultData[0].id === 1;
       });
       fn('V31Ui describe lists the columns', () => {
-        ctxOpen('v31_x').find(b => b.textContent.indexOf('列の一覧') !== -1).click();
+        ctxOpen('v31_x').find(b => b.textContent.indexOf('DESCRIBE') !== -1).click();
         return currentResultData.length === 2 && currentResultData[0].Column === 'id';
       });
       fn('V31Ui drop only stages the statement', () => {

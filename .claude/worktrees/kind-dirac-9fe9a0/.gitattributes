@@ -6,4 +6,22 @@
 # Note: some sources deliberately contain a NUL character (used as a
 # composite-key separator, and exercised as a test value). Those are written
 # as \0 escapes, not raw bytes, so git keeps treating them as text.
+#
+# The working copy is still mixed (LuminaDB.html arrives as CRLF, tools/*.mjs
+# as LF), which is why the patch scripts under scratchpad/ detect the ending
+# per file, and why the CSP hashes are computed over LF-normalised bodies.
+# The repository itself is LF; a checkout is whatever the platform gives you.
 * text=auto eol=lf
+
+# The sample CSVs are meant to look like what Excel writes: UTF-8 with CRLF.
+# Normalising them to LF would quietly undo the thing they are demonstrating,
+# so keep their bytes exactly as they are.
+examples/*.csv -text
+
+# Generated and binary. Do not show a diff for the minified bundle.
+dist/luminadb.min.mjs -diff
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff binary
+*.woff2 binary

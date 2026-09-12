@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v9] - v1.8 機能追加の回帰テスト
+    // [Test Suite v9] - リファレンスの検索・スキーマ編集・保存の一貫性（画面）
     //   1. V9Search     : Command Reference（コマンドリファレンス）の検索機能
     //   2. V9Edit       : Table Editor の制約編集（PK / NOT NULL / UNIQUE / AUTO_INC / DEFAULT）
     //   3. V9Consistency: Table Editor の「編集」と「実装コマンド(生成DDL)」の整合性

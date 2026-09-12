@@ -337,10 +337,10 @@
         t(`V58G ${a} EXCEPT ${b}`, () => eq(
           valsOf(`SELECT COUNT(*) AS c FROM (SELECT id FROM ${tbl(a)} EXCEPT SELECT id FROM ${tbl(b)}) x`),
           JSON.stringify([[new Set(ia.filter(x => !ib.includes(x))).size]])));
-        t(`V58G ${a} と自分自身の INTERSECT`, () => eq(
+        t(`V58G ${a} と自分自身の INTERSECT（${b}）`, () => eq(
           valsOf(`SELECT COUNT(*) AS c FROM (SELECT id FROM ${tbl(a)} INTERSECT SELECT id FROM ${tbl(a)}) x`),
           JSON.stringify([[new Set(ia).size]])));
-        t(`V58G ${a} と自分自身の EXCEPT は空`, () => eq(
+        t(`V58G ${a} と自分自身の EXCEPT は空（${b}）`, () => eq(
           valsOf(`SELECT COUNT(*) AS c FROM (SELECT id FROM ${tbl(a)} EXCEPT SELECT id FROM ${tbl(a)}) x`), '[[0]]'));
       });
 

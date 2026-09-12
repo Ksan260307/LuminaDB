@@ -318,7 +318,7 @@
       colCheck('V43D TRUNCATE to 1 place over a column', 'TRUNCATE(x, 1)', a => truncTo(a, 1), 'v43_n', 'x');
       colCheck('V43D MOD by 3 over a column', 'MOD(y, 3)', a => a % 3, 'v43_n', 'y');
       colCheck('V43D POWER of 2 over a column', 'POWER(y, 2)', a => Math.pow(a, 2), 'v43_n', 'y');
-      colCheck('V43D BIT_COUNT over a column', 'BIT_COUNT(y)', a => popcnt64(a), 'v43_n', 'y');
+      colCheck('V43D BIT_COUNT over the integer column', 'BIT_COUNT(y)', a => popcnt64(a), 'v43_n', 'y');
 
       // ============================================================
       // E. 単項文字列関数 × 入力バッテリ
@@ -361,7 +361,9 @@
       // SOUNDEX の定番の検証値
       [['Robert', 'R163'], ['Rupert', 'R163'], ['Tymczak', 'T522'], ['Ashcraft', 'A261'],
        ['Pfister', 'P236'], ['Honeyman', 'H555']].forEach(([s, w]) => {
-        val(`V43E SOUNDEX(${lit(s)})`, `SELECT SOUNDEX(${lit(s)}) AS r`, w);
+        // 上の総当たり（['SOUNDEX', ...]）が同じ名前を作るので、こちらは
+        // 「定番の検証値」であることを名前に残す
+        val(`V43E SOUNDEX(${lit(s)}) known value`, `SELECT SOUNDEX(${lit(s)}) AS r`, w);
       });
 
       // ============================================================

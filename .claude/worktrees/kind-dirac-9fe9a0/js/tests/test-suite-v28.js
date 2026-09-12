@@ -521,9 +521,15 @@
         return localStorage.getItem('luminadb_editor_height') === '184';
       });
       fn('V28Sp double click restores the default', () => {
+        // v1.45 で「既定」の意味が変わった。**中身の行数に合わせる**のが既定で、
+        // 自分で高さを決めた人（＝置き場に値がある人）だけがその値を使う。
+        // なので W クリックの後に style.height が空とは限らない——
+        // 守るべきことは「覚えていた値を捨てて、決めていない状態へ戻る」こと
         const box = document.getElementById('editorBox');
         document.getElementById('editorSplitter').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-        return box.style.height === '' && localStorage.getItem('luminadb_editor_height') === null;
+        const cleared = localStorage.getItem('luminadb_editor_height') === null;
+        const autoFit = typeof luminaEditorAutoFitOn === 'function' ? luminaEditorAutoFitOn() : true;
+        return cleared && autoFit;
       });
 
       // ============================================================
@@ -542,10 +548,14 @@
         document.getElementById('explainBtn').click();
         return db.tables.v28_a.rowCount === before;
       });
-      fn('V28Ex explain refuses non select statements', () => {
+      fn('V28Ex a write statement gets a dry run instead of a plan', () => {
+        // v1.44 から、書き込む文は断らずに「対象になる行」を出す。
+        // 実行はしないので、行は消えない
+        const before = db.tables.v28_a.rowCount;
         setQueryValue('DELETE FROM v28_a WHERE id = 1');
         document.getElementById('explainBtn').click();
-        return /Explain は SELECT/.test(document.getElementById('toastMsg').textContent);
+        return db.tables.v28_a.rowCount === before
+            && /下見|Preview/.test(els.resArea.textContent);
       });
       fn('V28Ex explain keeps an existing explain prefix', () => {
         setQueryValue('EXPLAIN SELECT * FROM v28_a');
@@ -566,20 +576,20 @@
       });
       fn('V28Rw selecting a row enables delete', () => {
         document.querySelector('#resultsTbody td[data-r="0"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
-        return document.getElementById('delRowBtn').disabled === false;
+        return (document.getElementById('delRowBtn').getAttribute('aria-disabled') === 'true') === false;
       });
       fn('V28Rw sorting clears the selection', () => {
         document.querySelector('th[data-col="nm"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
-        return document.getElementById('delRowBtn').disabled === true;
+        return (document.getElementById('delRowBtn').getAttribute('aria-disabled') === 'true') === true;
       });
       fn('V28Rw sorting really reordered the rows', () => currentResultData.map(r => r.nm).join(',') === 'alpha,charlie,delta');
       fn('V28Rw filtering clears the selection', () => {
         document.querySelector('#resultsTbody td[data-r="0"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
-        const enabledBefore = document.getElementById('delRowBtn').disabled === false;
+        const enabledBefore = (document.getElementById('delRowBtn').getAttribute('aria-disabled') === 'true') === false;
         const f = document.getElementById('resultFilter');
         f.value = 'lt';
         f.dispatchEvent(new Event('input'));
-        return enabledBefore && document.getElementById('delRowBtn').disabled === true;
+        return enabledBefore && (document.getElementById('delRowBtn').getAttribute('aria-disabled') === 'true') === true;
       });
       fn('V28Rw export uses the filtered rows', () => {
         const rows = exportRows();

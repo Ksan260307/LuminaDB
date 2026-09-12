@@ -59,7 +59,7 @@
                     const detail = e.detail ? ` <span class="text-gray-400">— ${escapeHtml(e.detail)}</span>` : '';
                     // SQL を持つ行はクリックでエディタへ再読込できる
                     const attrs = e.sql
-                        ? ` data-cidx="${i}" title="${i18nT('クリックでエディタに読込')}" class="leading-relaxed whitespace-pre-wrap break-words cursor-pointer hover:bg-gray-800 rounded px-1 -mx-1"`
+                        ? ` data-cidx="${i}" title="${i18nT('クリックでエディタへ読み込み')}" class="leading-relaxed whitespace-pre-wrap break-words cursor-pointer hover:bg-gray-800 rounded px-1 -mx-1"`
                         : ` class="leading-relaxed whitespace-pre-wrap break-words"`;
                     return `<div${attrs}>`
                         + `<span class="text-gray-400">${e.time}</span> `
@@ -101,14 +101,24 @@
                     : warns > 0 ? i18nT('未読の警告 {0} 件', warns)
                     : i18nT('ログ {0} 行', entries.length);
                 badge.setAttribute('aria-label', badge.title);
+                // 赤は bg-red-600。bg-red-500 に白文字だと **3.76:1** で、
+                // 10px の文字に必要な 4.5:1（WCAG AA）に届かない。
+                // 「エラーがあります」と伝える札がいちばん読みにくい、という形だった
+                // （red-600 なら 4.90:1）。v76 の L 節がこれを見張っている
                 badge.className = 'text-[10px] px-1.5 py-0.5 rounded-full min-w-[1.25rem] text-center '
-                    + (errors > 0 ? 'bg-red-500 text-white'
+                    + (errors > 0 ? 'bg-red-600 text-white'
                        : warns > 0 ? 'bg-amber-400 text-amber-900'
                        : 'bg-gray-700 text-gray-200');
             }
             if (launcher) {
+                // 入口を出さない設定なら、ログが溜まっても出さない。
+                // SQL を書かない人には**何のためのものか判らないまま画面の隅を
+                // 占め続ける**ので、選べるようにしてある（設定 → 実行ログ）。
+                // 隠していても Ctrl + ` では開ける＝行き止まりにはしない
+                const wanted = (typeof luminaConsoleLauncherWanted !== 'function')
+                    || luminaConsoleLauncherWanted();
                 launcher.className = 'fixed bottom-4 left-4 z-40 inline-flex items-center gap-2 text-xs font-medium pl-3 pr-2.5 py-2 rounded-full shadow-lg border transition-colors '
-                    + (visible ? 'hidden ' : '')
+                    + ((visible || !wanted) ? 'hidden ' : '')
                     + (errors > 0 ? 'bg-red-700 hover:bg-red-600 text-red-50 border-red-500'
                        : warns > 0 ? 'bg-amber-600 hover:bg-amber-500 text-amber-50 border-amber-400'
                        : 'bg-gray-800 hover:bg-gray-700 text-gray-100 border-gray-700');
@@ -123,7 +133,9 @@
             const panel = $('consolePanel');
             const launcher = $('consoleLauncher');
             if (panel) panel.classList.toggle('hidden', !v);
-            if (launcher) launcher.classList.toggle('hidden', v);
+            const wanted = (typeof luminaConsoleLauncherWanted !== 'function')
+                || luminaConsoleLauncherWanted();
+            if (launcher) launcher.classList.toggle('hidden', v || !wanted);
             try { localStorage.setItem(STORE_KEY, v ? '1' : '0'); } catch (e) { /* private mode 等は無視 */ }
             // 開いた時点で未読は解消（閉じている間に増えた分だけを色で示す）
             if (v) { seenCount = entries.length; render(); }
@@ -150,6 +162,13 @@
         })();
         // コンソールの開閉は Ctrl+` とランチャーのクリックにしか入口が無かった。
         // コマンドパレットからも呼べるように、外へ出しておく
+        // 言語を切り替えたときの描き直しの入口。
+        // i18n.js の i18nRerender は 'renderConsole' を呼ぶつもりで並べてあったが、
+        // その名前のグローバルは存在せず（中身はこの IIFE の render / updateBadge）、
+        // `typeof window[fn] === 'function'` のガードに守られて**黙って飛ばされていた**。
+        // そのため英語表示でも、ログ行とランチャーのバッジ（title / aria-label）だけが
+        // 日本語のまま残っていた
+        window.renderConsole = function () { render(); updateBadge(); };
         window.toggleConsole = function (v) { setVisible(v === undefined ? !visible : !!v); return visible; };
         window.isConsoleVisible = function () { return visible; };
 
@@ -201,9 +220,10 @@
             }
         });
 
-        // Ctrl+` でトグル
+        // Ctrl+` （macOS では Cmd+`）でトグル。
+        // ここだけ metaKey を見ていなかったので、macOS では 24 個のうちこの 1 つだけが効かなかった
         document.addEventListener('keydown', (e) => {
-            if (e.ctrlKey && (e.key === '`' || e.code === 'Backquote')) { e.preventDefault(); setVisible(!visible); }
+            if ((e.ctrlKey || e.metaKey) && (e.key === '`' || e.code === 'Backquote')) { e.preventDefault(); setVisible(!visible); }
         });
 
         // showToast をラップしてシステムメッセージもコンソールへ流す（テスト実行中は抑制）

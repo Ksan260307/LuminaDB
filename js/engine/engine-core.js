@@ -23,27 +23,30 @@
         [/^Cannot bind|^Cannot convert|^Missing value for parameter|^Nested arrays/i, 'BIND'],
         [/^Statement timeout:/i,                          'TIMEOUT'],
             [/read-only mode/i,                               'READ_ONLY'],
-            [/^Syntax Error|^Malformed expression|Unexpected token/i, 'SYNTAX'],
+            [/^Syntax Error|^Malformed expression|Unexpected token|^Not unique table\/alias|^DISTINCT ON expression/i, 'SYNTAX'],
             [/Table '.*' not found|Table '.*' does not exist/i, 'TABLE_NOT_FOUND'],
             [/Table '.*' already exists/i,                    'TABLE_EXISTS'],
             [/Column '.*' not found/i,                        'COLUMN_NOT_FOUND'],
             [/Column '.*' already exists/i,                   'COLUMN_EXISTS'],
             [/View '.*' not found/i,                          'VIEW_NOT_FOUND'],
             [/Index '.*' not found/i,                         'INDEX_NOT_FOUND'],
-            [/(Procedure|Function|Trigger|Sequence) '.*' not found/i, 'ROUTINE_NOT_FOUND'],
+            [/(Procedure|Function|Trigger|Sequence) '.*' (?:not found|does not exist)/i, 'ROUTINE_NOT_FOUND'],
             [/PRIMARY KEY constraint failed/i,                'CONSTRAINT_PRIMARY_KEY'],
             [/UNIQUE constraint failed/i,                     'CONSTRAINT_UNIQUE'],
             [/NOT NULL constraint failed/i,                   'CONSTRAINT_NOT_NULL'],
             [/CHECK constraint failed/i,                      'CONSTRAINT_CHECK'],
             [/Foreign key constraint failed/i,                'CONSTRAINT_FOREIGN_KEY'],
             [/CHECK OPTION failed/i,                          'VIEW_CHECK_OPTION'],
-            [/Type mismatch|cannot be used as|Integer out of exact range|Unknown type/i, 'TYPE'],
+            [/Type mismatch|cannot be used as|Integer out of exact range|Unknown type|Operand should contain \d+ column/i, 'TYPE'],
+            [/Aggregate functions cannot be nested|Invalid use of aggregate function|aggregate .* in (WHERE|GROUP BY)/i, 'AGGREGATE'],
             [/Division by zero/i,                             'DIVISION_BY_ZERO'],
             [/Unknown collation/i,                            'COLLATION'],
             [/Transaction already active|No active transaction|Savepoint/i, 'TRANSACTION'],
             [/Query too long|too long|exceeded .* iterations|ran for .* without finishing/i, 'LIMIT'],
+            [/(LIMIT|OFFSET) must not be negative|LIMIT takes a plain number|ORDER BY position .* out of range/i, 'LIMIT'],
             [/REGEXP pattern/i,                               'REGEXP_REFUSED'],
             [/is reserved/i,                                  'RESERVED'],
+            [/^Backup rejected/i,                             'INVALID_BACKUP'],
             [/not supported|is not available|takes no parameter object/i, 'UNSUPPORTED'],
     ];
 
@@ -295,6 +298,30 @@
           if (KEYWORDS.includes(word.toUpperCase())) return base;
           const s = this._suggestName(word, KEYWORDS);
           return s ? `${base} Did you mean '${s}'?` : base;
+      }
+
+      // 文の**途中**のキーワードを綴り違いとして拾う。
+      //
+      // 上の _syntaxErrorMessage は文の頭しか見ないので、
+      //
+      //   SELECT * FORM users            → Malformed expression: * FORM
+      //   SELECT * FROM t WEHRE id = 1   → Syntax error in FROM clause near 'id = 1'
+      //   SELECT id FROM t GROPU BY id   → Syntax error in FROM clause near 'BY id'
+      //
+      // のように**打ち間違えた語そのものは残っているのに、何も言わない**状態だった。
+      // 打ち間違いがいちばん多いのはここ（頭の SELECT はまず間違えない）。
+      // 解釈できずに残った断片の先頭語を、句のキーワードと突き合わせる
+      _clauseTypoHint(rest) {
+          const m = String(rest || '').trim().match(/^([a-zA-Z_]+)/);
+          if (!m) return '';
+          const word = m[1];
+          const CLAUSE_KEYWORDS = ['FROM', 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET',
+              'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'OUTER', 'ON', 'USING',
+              'UNION', 'INTERSECT', 'EXCEPT', 'AS', 'AND', 'OR', 'NOT', 'NATURAL',
+              'QUALIFY', 'WINDOW', 'FETCH', 'DISTINCT', 'BY'];
+          if (CLAUSE_KEYWORDS.includes(word.toUpperCase())) return '';
+          const s = this._suggestName(word, CLAUSE_KEYWORDS);
+          return s ? ` Did you mean '${s}'?` : '';
       }
 
       // 値を埋めてから 1 文を実行する。

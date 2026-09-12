@@ -97,7 +97,7 @@
         //   ・辞書のキーにその span のマークアップまで入り、書き換えのたびにずれる
         //   ・見出しの文言が「訳せない単位」の一部になって永久に日本語のまま残る
         // ということが起きる。実際、モーダル見出しを日本語化したときに
-        // 「クエリ履歴」「列プロファイル:」「スキーマ図」「セルの値:」と
+        // 「クエリ履歴」「列プロファイル:」「ER 図」「セルの値:」と
         // メトリクスの「実行時間」「件数」が、辞書にキーがあるのに訳されなかった。
         // ここで壁にすると走査が中へ入り、見出しの文字だけがテキストノードとして訳される
         if (el.querySelector && el.querySelector('[data-i18n-skip]')) return false;
@@ -107,27 +107,39 @@
 
     // 訳す対象（要素の innerHTML / テキストノード / 属性）を集める。
     // 集めるだけで書き換えない（原文の退避と差し替えは applyLang が行う）
+    // data-i18n-skip は「**中身の文字**は JS が描き直すので触るな」という印であって、
+    // 「この枝ごと見るな」ではない。以前はここで即 return していたため、
+    //
+    //   ・その要素自身の title / placeholder / aria-label
+    //   ・その下にある要素すべての同じ属性
+    //
+    // が走査から丸ごと落ちていた。印の付いた入れ物は 68 個あるので、英語表示でも
+    // **属性 135 個が日本語のまま**残り、そのうち 79 個は辞書に訳があるのに
+    // 使われていなかった（読み上げ用の aria-label も含む）。
+    // 属性は JS が描き直すものではないので、印の内側でも集める。
+    // 文字（テキストノードと i18nIsUnit の塊）だけを飛ばす
     function i18nCollect(root) {
         const units = [], texts = [], attrs = [];
-        const walk = (el) => {
+        const walk = (el, textsFrozen) => {
             if (!el || el.nodeType !== 1) return;
             if (I18N_OPAQUE.has(el.tagName)) return;
-            if (el.hasAttribute('data-i18n-skip')) return;
+            const frozen = textsFrozen || el.hasAttribute('data-i18n-skip');
             const savedAttrs = i18nOriginalAttr.get(el);
             I18N_ATTRS.forEach(a => {
                 const v = el.getAttribute(a);
                 if (v && (I18N_JP.test(v) || (savedAttrs && savedAttrs[a] !== undefined))) attrs.push({ el, attr: a });
             });
-            if (i18nIsUnit(el)) { units.push(el); return; }
+            if (!frozen && i18nIsUnit(el)) { units.push(el); return; }
             for (const node of el.childNodes) {
                 if (node.nodeType === 3) {
+                    if (frozen) continue;
                     if (I18N_JP.test(node.nodeValue || '') || i18nOriginalText.has(node)) texts.push(node);
                 } else if (node.nodeType === 1) {
-                    walk(node);
+                    walk(node, frozen);
                 }
             }
         };
-        walk(root || document.body);
+        walk(root || document.body, false);
         return { units, texts, attrs };
     }
 
@@ -177,10 +189,10 @@
     function i18nRerender() {
         [
             'renderTree',            // 表一覧（⚙ などのラベル）
-            'renderHelpCommands',    // コマンドリファレンス
+            'renderHelpCommands',    // ヘルプ
             'renderConsole',         // 実行ログ
             'refreshStorageInfo',    // データ画面の保存状態
-            'renderEditorTabs',      // エディタタブ
+            'renderTabs',            // エディタタブ（'renderEditorTabs' という名前は存在しなかった）
             'renderSavedList',       // 保存済みクエリ（実行 / 削除の説明）
             'renderThemeToggle',     // 表示テーマのボタン（記号と説明）
             'refreshReadOnlyBadge',  // 読み取り専用の帯（data-i18n-skip の中なので自動では届かない）
@@ -190,11 +202,20 @@
             // 素の描画関数を呼ぶと、表を見ているときに結果領域が
             // グラフ用の案内文で潰れる／辞書が閉じたまま全表を数え直す
             'redrawResultChart',     // 結果のグラフ（軸の見出し・種類のラベル）
-            'redrawDictionary',      // データ辞書（列見出しと脚注）
+            'redrawDictionary',      // 列一覧（列見出しと脚注）
             // 表の作成・編集画面。列ごとの読み札（「列 id の位置。…」）は
             // 描いたときの言語で焼き付くので、切り替えたら描き直す
             'renderSchemaEditor',
-            'luminaRerenderResultNote'   // 結果の脚注（「5 / 5 件を表示」）
+            'luminaRerenderResultNote',  // 結果の脚注（「5 / 5 件を表示」）
+            'luminaSyncBootText',        // 起動の案内（まだ何も実行していない画面の 1 文）
+            // 以下も data-i18n-skip の中なので、走査では届かない。
+            // 描いたときの言語で焼き付くため、切り替えたら呼び直す
+            'luminaRefreshBackupLine',        // バックアップを最後に取った日時（設定）
+            'luminaRenderClearBackupLine',    // 同じものを初期化の確認にも出している
+            'luminaCheckSqlStatus',           // 書いている途中の文が読める形か
+            'renderDiffButtons',              // 留めた結果の印（そのほかの中と、帯の上）
+            // 原文には「Ctrl」と書いてあるので、訳し直したあとに機械の修飾キーへ掛け直す
+            'luminaApplyPlatformKeys'
         ].forEach(fn => {
             try { if (typeof window[fn] === 'function') window[fn](); } catch (e) { /* 描画前なら何もしない */ }
         });

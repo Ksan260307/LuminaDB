@@ -113,12 +113,22 @@
     // ここだけが伝える情報になる
     // 「いま何列目を書いているか」。保存中だけ数字が入る
     let saveProgressCols = 0;
+    let luminaSaveProgressTotal = 0;   // 何列中の何列か。分母の無い数は進み具合にならない
     let saveInFlight = false;
     // 最後に書き終えた時刻。「自動保存されている」ことは書いてあったが、
     // **いつ**書けたのかはどこにも出ていなかった。
     // 30 分作業したあと「最後に保存されたのはいつか」を知る手立てが無い
     let lastSavedAt = null;
     window.luminaNoteSaved = function () { lastSavedAt = new Date(); refreshStorageState(); };
+
+    // 保存状態の行から、保存先と消える条件へ 1 クリックで行けるようにする
+    (function bindStorageStateLine() {
+        const line = document.getElementById('storageStateLine');
+        if (!line || line.tagName !== 'BUTTON') return;
+        line.addEventListener('click', () => {
+            if (typeof openModal === 'function') openModal('dataModal');
+        });
+    })();
 
     function refreshStorageState() {
         const line = document.getElementById('storageStateLine');
@@ -142,7 +152,9 @@
         if (dot) dot.className = `inline-block w-1.5 h-1.5 rounded-full shrink-0 ${busy ? 'bg-blue-500 animate-pulse' : pending ? 'bg-amber-500' : 'bg-green-500'}`;
         if (text) {
             text.textContent = busy
-                ? i18nT('保存しています…（{0} 列）', saveProgressCols.toLocaleString())
+                ? (luminaSaveProgressTotal
+                    ? i18nT('保存しています… {0} / {1} 列', saveProgressCols.toLocaleString(), luminaSaveProgressTotal.toLocaleString())
+                    : i18nT('保存しています…（{0} 列）', saveProgressCols.toLocaleString()))
                 : pending ? i18nT('このブラウザへ保存中…')
                 : lastSavedAt ? i18nT('このブラウザへ自動保存 · {0}', lastSavedAt.toLocaleTimeString())
                 : i18nT('このブラウザへ自動保存');
@@ -219,14 +231,18 @@
 
     // ストレージ層から進捗を受け取る。列を 1 つ書き終えるごとに呼ばれる
     if (typeof luminaSetSaveProgressHook === 'function') {
-        luminaSetSaveProgressHook((done) => {
+        // 置き場は前から (done, total) を渡していたのに、受ける側が done しか
+        // 見ていなかった。**分母の無い数は進み具合にならない**（増えているのは
+        // 判るが、終わりが近いのかどうかが判らない）
+        luminaSetSaveProgressHook((done, total) => {
             saveInFlight = true;
             saveProgressCols = done;
+            luminaSaveProgressTotal = Number(total) || 0;
             refreshStorageState();
             // 書き終えたあと「保存しています…」が残らないよう、少し後に戻す
             clearTimeout(window.__luminaSaveDoneTimer);
             window.__luminaSaveDoneTimer = setTimeout(() => {
-                saveInFlight = false; saveProgressCols = 0; refreshStorageState();
+                saveInFlight = false; saveProgressCols = 0; luminaSaveProgressTotal = 0; refreshStorageState();
             }, 400);
         });
     }
@@ -263,10 +279,39 @@
             return;
         }
         const pct = info.usagePercent;
+        // 「全部書き直しているのか、変わったところだけか」は、保存が遅いときに
+        // いちばん知りたいことなのに、数字は saveStats が持っているだけで
+        // どこにも出ていなかった。直近 1 回の内訳を添える
+        let deltaNote = '';
+        try {
+            const st = (typeof getSaveStats === 'function') ? getSaveStats() : null;
+            if (st && typeof st.written === 'number' && (st.written + st.skipped) > 0) {
+                deltaNote = ' ' + (st.full
+                    ? i18nT('直近の保存は全 {0} 表を書き直しました。', st.tables)
+                    : i18nT('直近の保存は {0} 表中 {1} 表だけを書きました。', st.tables, st.written));
+            }
+        } catch (e) { /* 保存前なら出さない */ }
         line.textContent = i18nT('保存領域: {0} / {1} を使用（{2}%）。{3}',
             fmtBytes(info.usage), fmtBytes(info.quota), pct === null ? '—' : pct,
-            info.persisted ? i18nT('この領域は保持されます。') : i18nT('空き容量が減ると、ブラウザに消される場合があります。'));
-        // 8 割を超えたら色を変える（数字だけだと気づかない）
+            info.persisted ? i18nT('この領域は保持されます。') : i18nT('空き容量が減ると、ブラウザに消される場合があります。'))
+            + deltaNote;
+        // 8 割を超えたら色を変える（数字だけだと気づかない）。
+        // **色が変わっても、次に何をすればよいかは判らなかった**ので、
+        // いちばん場所を取っている表を名指しする。行数は表が持っている
+        if (pct !== null && pct >= 80) {
+            try {
+                const big = Object.keys(db.tables)
+                    .filter(n => !n.startsWith('__tmp_') && !db.tables[n].isTemp)
+                    .map(n => ({ n, rows: db.tables[n].rowCount || 0 }))
+                    .sort((a, b) => b.rows - a.rows)
+                    .slice(0, 3)
+                    .filter(t => t.rows > 0);
+                if (big.length) {
+                    line.textContent += ' ' + i18nT('大きい表: {0}。要らないものは DROP TABLE で消せます（消す前に「DB ファイル」でバックアップを取ってください）。',
+                        big.map(t => i18nT('{0}（{1} 行）', t.n, t.rows.toLocaleString())).join(' · '));
+                }
+            } catch (e) { /* 数えられなければ数字だけ出す */ }
+        }
         line.className = (pct !== null && pct >= 80)
             ? 'text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1'
             : 'text-xs text-gray-500 mt-1';
@@ -340,6 +385,7 @@
         const dump = await loadDB();
         if (dump) {
             db.importFromIDB(dump);
+            if (typeof luminaNoteSkippedTables === 'function') luminaNoteSkippedTables();
             renderTree();
             refreshStorageInfo();
             showToast(i18nT('IndexedDB からデータを読み込みました。'));
@@ -369,8 +415,36 @@
     }
     window.renderClearSummary = renderClearSummary;
 
+    // 初期化の確認に「バックアップ」の段を出す。
+    //
+    // 実行の取り消し（5 段）は初期化を対象にしていない——全部消したあとに
+    // 戻す先が無いからで、そこは変えられない。**取り消せないなら、
+    // 消す前にバックアップを取る道をその場に置く**しかない
+    function luminaRenderClearBackupLine() {
+        const line = document.getElementById('clearBackupLine');
+        if (!line) return;
+        const rec = (typeof luminaLastBackup === 'function') ? luminaLastBackup() : null;
+        if (!rec || !rec.at) {
+            line.textContent = i18nT('この操作は取り消せません。バックアップはまだ一度も取っていません。');
+            return;
+        }
+        const days = Math.floor((Date.now() - rec.at) / 86400000);
+        line.textContent = i18nT('この操作は取り消せません。最後のバックアップは {0}（{1}）です。',
+            new Date(rec.at).toLocaleString(), days <= 0 ? i18nT('今日') : i18nT('{0} 日前', days));
+    }
+    (function bindClearBackup() {
+        const b = document.getElementById('clearBackupBtn');
+        if (!b) return;
+        b.addEventListener('click', async () => {
+            // 消す前の 1 本。ファイル選択を閉じられたら、消さずに戻る
+            await saveDbToFile(false);
+            luminaRenderClearBackupLine();
+        });
+    })();
+
     document.getElementById('clearIdbBtn').addEventListener('click', () => {
       renderClearSummary();
+      luminaRenderClearBackupLine();
       openModal('clearConfirmModal');
     });
 
@@ -446,11 +520,48 @@
         return LuminaDB.backup();
     }
 
+    // ------------------------------------------------------------------
+    // バックアップ（ファイル）を最後に取ったのはいつか
+    //
+    // 自動保存は**このブラウザの中だけ**なので、端末が壊れたら一緒に消える。
+    // 「ファイルへ出したのがいつか」はどこにも出ていなかったので、
+    // 3 か月前のバックアップしか無いことに気づく機会が無かった
+    // ------------------------------------------------------------------
+    const LUMINA_BACKUP_KEY = 'lumina_last_backup';
+    function luminaNoteBackup(what) {
+        try {
+            localStorage.setItem(LUMINA_BACKUP_KEY, JSON.stringify({ at: Date.now(), what: String(what || '') }));
+        } catch (e) { /* 覚えられなくてもバックアップそのものは取れている */ }
+        luminaRefreshBackupLine();
+    }
+    function luminaRefreshBackupLine() {
+        const line = document.getElementById('lastBackupLine');
+        if (!line) return;
+        let rec = null;
+        try { rec = JSON.parse(localStorage.getItem(LUMINA_BACKUP_KEY) || 'null'); } catch (e) { rec = null; }
+        if (!rec || !rec.at) {
+            line.textContent = i18nT('まだバックアップを取っていません。このブラウザの中だけに入っているので、端末が変わると読めません。');
+            line.className = 'text-xs text-amber-700 leading-relaxed';
+            return;
+        }
+        const d = new Date(rec.at);
+        const days = Math.floor((Date.now() - rec.at) / 86400000);
+        line.textContent = i18nT('最後のバックアップ: {0}（{1}）· {2}',
+            d.toLocaleString(),
+            days <= 0 ? i18nT('今日') : i18nT('{0} 日前', days),
+            rec.what || i18nT('ファイルへの保存'));
+        line.className = days >= 7 ? 'text-xs text-amber-700 leading-relaxed' : 'text-xs text-gray-500 leading-relaxed';
+    }
+            window.luminaLastBackup = () => {
+        try { return JSON.parse(localStorage.getItem(LUMINA_BACKUP_KEY) || 'null'); } catch (e) { return null; }
+    };
+
     async function saveDbToFile(useExisting) {
         const text = dbFileText();
         if (!fsSupported()) {
             downloadText(text, 'luminadb.luminadb.json', 'application/json');
             showToast(i18nT('このブラウザはファイルへの直接保存に未対応のため、ダウンロードしました。'));
+            luminaNoteBackup('luminadb.luminadb.json');
             return { fallback: true };
         }
         try {
@@ -467,6 +578,7 @@
             currentFileHandle = handle;
             updateFileLabel();
             showToast(i18nT('{0} に保存しました（{1} 文字）。', handle.name, text.length.toLocaleString()));
+            luminaNoteBackup(handle.name);
             return { name: handle.name, bytes: text.length };
         } catch (e) {
             // ユーザーがダイアログを閉じただけならエラー扱いにしない
@@ -475,6 +587,23 @@
             return { error: String(e && e.message) };
         }
     }
+
+    // 落とした / 貼ったバックアップのファイルを読む口。画面のどこへ落としても
+    // 同じところへ着くように、ここを外へ出しておく（js/ui/ingest.js が呼ぶ）。
+    //
+    // 名前付きの関数宣言にすると、素のスクリプトなので**無印のグローバルが 1 つ増える**
+    // （lint #17 が数えている）。window へ直に置く
+    window.luminaRestoreFromFile = function (file) {
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            const res = LuminaDB.restoreBackup(ev.target.result);
+            if (res && res.error) { showToast(i18nT('読み込めませんでした: {0}', res.error), true); return; }
+            renderTree();
+            if (typeof reapplyStatementTimeout === 'function') reapplyStatementTimeout();
+            showToast(i18nT('{0} を読み込みました。', file.name));
+        };
+        reader.readAsText(file);
+    };
 
     async function openDbFromFile() {
         const load = (text, name) => {
@@ -575,6 +704,98 @@
             .catch(err => showToast(i18nT('保存エラー: {0}', err.message), true));
     });
 
+    // ------------------------------------------------------------------
+    // 見本の業務データ
+    //
+    // 試すためのデータが「ダミー行」しか無く、**数字の羅列**だった。
+    // examples/ には受注 600 行・入金 587 行の CSV が置いてあるが、
+    // このページは connect-src 'none'（網へ出ない）なので取りに行けない。
+    // それはこのページの性質そのものなので、見本のために緩めない。
+    //
+    // 同じ形のデータを**その場で組み立てる**。file:// でも動き、57KB を
+    // 同梱せずに済む。中身の約束は examples/README.md と揃える:
+    //   ・受注 600 行 / 入金 587 行
+    //   ・入金の無い受注が 13 件
+    //   ・金額の合わない受注が 1 件
+    // 乱数は種を固定する（毎回同じデータが出る。README の道順が通るように）
+    // ------------------------------------------------------------------
+    const LUMINA_SAMPLE_REGIONS = ['東京', '大阪', '名古屋', '札幌', '福岡', '仙台'];
+    const LUMINA_SAMPLE_CHANNELS = ['店頭', '通販', '代理店'];
+    const LUMINA_SAMPLE_PRODUCTS = [
+        { code: 'P-1001', name: 'ノートPC', price: 128000 },
+        { code: 'P-1002', name: 'モニター', price: 32800 },
+        { code: 'P-1003', name: 'キーボード', price: 8900 },
+        { code: 'P-1004', name: 'マウス', price: 4200 },
+        { code: 'P-1005', name: 'ドック', price: 21500 },
+        { code: 'P-1006', name: 'ヘッドセット', price: 15800 }
+    ];
+    function luminaSampleRows(n) {
+        // 線形合同法。種を固定するので、何度押しても同じ表になる
+        let seed = 20260301;
+        const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+        const pick = (a) => a[Math.floor(rnd() * a.length)];
+        const sales = [], pays = [];
+        // 入金の無い受注を 13 件、金額の合わない受注を 1 件混ぜる
+        const unpaid = new Set();
+        while (unpaid.size < 13) unpaid.add(1 + Math.floor(rnd() * n));
+        const wrong = 1 + Math.floor(rnd() * n);
+        for (let i = 1; i <= n; i++) {
+            const p = pick(LUMINA_SAMPLE_PRODUCTS);
+            const qty = 1 + Math.floor(rnd() * 10);
+            const disc = pick([0, 0, 0, 5, 10]);
+            const day = new Date(Date.UTC(2026, 0, 1) + Math.floor(rnd() * 300) * 86400000);
+            const iso = (d) => d.toISOString().slice(0, 10);
+            const id = 'S-' + String(i).padStart(5, '0');
+            sales.push({
+                order_id: id, order_date: iso(day), region: pick(LUMINA_SAMPLE_REGIONS),
+                channel: pick(LUMINA_SAMPLE_CHANNELS), product_code: p.code, product_name: p.name,
+                qty, unit_price: p.price, discount_pct: disc
+            });
+            if (unpaid.has(i)) continue;
+            const amount = Math.round(qty * p.price * (100 - disc) / 100);
+            pays.push({
+                order_id: id,
+                paid_date: iso(new Date(day.getTime() + (10 + Math.floor(rnd() * 40)) * 86400000)),
+                // 1 件だけわざと合わない（突き合わせて見つける、までが見本）
+                paid_amount: i === wrong ? amount - 1000 : amount
+            });
+        }
+        return { sales, pays };
+    }
+    function luminaLoadSampleData() {
+        const info = document.getElementById('sampleDataInfo');
+        const say = (t, bad) => {
+            if (info) { info.textContent = t; info.className = 'text-xs ' + (bad ? 'text-amber-700' : 'text-gray-500'); }
+        };
+        const { sales, pays } = luminaSampleRows(600);
+        const steps = [
+            'DROP TABLE IF EXISTS sales',
+            'DROP TABLE IF EXISTS payments',
+            'CREATE TABLE sales (order_id TEXT PRIMARY KEY, order_date DATE, region TEXT, channel TEXT,'
+                + ' product_code TEXT, product_name TEXT, qty INTEGER, unit_price INTEGER, discount_pct INTEGER)',
+            'CREATE TABLE payments (order_id TEXT PRIMARY KEY, paid_date DATE, paid_amount INTEGER)'
+        ];
+        for (const sql of steps) {
+            const r = db.executeQuery(sql);
+            if (r.error) { say(i18nT('{0} を取り込めませんでした: {1}', 'sales / payments', r.error), true); return { error: r.error }; }
+        }
+        const a = LuminaDB.insert('sales', sales);
+        if (a.error) { say(i18nT('{0} を取り込めませんでした: {1}', 'sales', a.error), true); return { error: a.error }; }
+        const b = LuminaDB.insert('payments', pays);
+        if (b.error) { say(i18nT('{0} を取り込めませんでした: {1}', 'payments', b.error), true); return { error: b.error }; }
+        if (typeof renderTree === 'function') renderTree();
+        if (typeof luminaFlashTable === 'function') luminaFlashTable('sales');
+        if (typeof triggerAutoSave === 'function') triggerAutoSave();
+        const done = `sales ${sales.length.toLocaleString()} · payments ${pays.length.toLocaleString()}`;
+        say(i18nT('入れました: {0}', done));
+        if (typeof showToast === 'function') showToast(i18nT('見本データを入れました（{0}）。', done));
+        return { sales: sales.length, payments: pays.length };
+    }
+    (function bindSampleData() {
+        const b = document.getElementById('loadSampleDataBtn');
+        if (b) b.addEventListener('click', () => luminaLoadSampleData());
+    })();
+
     // 取り込み結果をモーダル内に出す。従来は件数だけをトーストで流していたため、
     // 「何件か失敗した」ことは判っても、どの文がなぜ落ちたのかを追えなかった
     function showImportLog(lines, isError) {
@@ -602,6 +823,7 @@
         const tables = Object.keys(db.tables).filter(t => !t.startsWith('__tmp_') && !db.tables[t].isTemp).length;
         if (info) info.textContent = i18nT('{0} 表 / {1} 文字を luminadb_export.sql として保存しました。', tables, sqlLen.toLocaleString());
         showToast(i18nT('SQL ダンプを書き出しました（{0} 表）。', tables));
+        luminaNoteBackup('luminadb_export.sql');
       });
     });
 
@@ -889,7 +1111,9 @@
     document.getElementById('copyMdBtn').addEventListener('click', () => {
         const rows = exportRows();
         if (!rows || rows.length === 0) return;
-        copyToClipboard(resultToMarkdown(rows), i18nT('Markdown 表'));
+        // TSV と INSERT は件数を言うのに、ここだけ「Markdown 表」とだけ言っていた。
+        // 何件を持って行ったのかは、貼る前に知りたい
+        copyToClipboard(resultToMarkdown(rows), i18nT('Markdown 表 {0} 行', rows.length));
     });
 
     const copyTsvBtn = document.getElementById('copyTsvBtn');

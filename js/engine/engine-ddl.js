@@ -1100,6 +1100,9 @@
                   const tb = this.tables[t];
                   const nCols = tb.getColumnNames().length;
                   totalRows += tb.rowCount;
+                  // rowCount（入っている行）で数える＝**中身の量**。
+                  // SHOW STATUS の est_memory_kb は capacity（確保した分）で数えるので、
+                  // そちらのほうが大きく出る。取り違えないこと（上の注記を参照）
                   totalBytes += tb.rowCount * nCols * 8; // num(Float64)
                   totalBytes += tb.rowCount * nCols * 4; // meta(Int32)
                   for (const c in tb.strPools) {
@@ -1373,7 +1376,15 @@
                   const cn = t.getColumnNames().length;
                   totalCols += cn;
                   idxCount += Object.keys(t.indices).length;
-                  // 列あたり Float64(8byte) + Uint32(4byte) の確保済み容量 + 文字列プール(UTF-16概算)
+                  // 列あたり Float64(8byte) + Uint32(4byte) の**確保済み容量** + 文字列プール(UTF-16概算)。
+                  //
+                  // ここは capacity（確保した分）で数える＝**いま実際に占めている量**。
+                  // SHOW TABLE STATS の estimated_bytes は rowCount（入っている行）で
+                  // 数えるので、**同じ DB で 2 倍以上ずれることがある**（容量は倍々で
+                  // 伸びるため、5,000 行の表が 8,192 行ぶんの領域を持っていることがある）。
+                  // どちらも正しく、測っているものが違う:
+                  //   est_memory_kb（ここ）      … 占有。「タブが重い」の説明になる数
+                  //   estimated_bytes（下の統計）… 中身。「書き出したらどれくらい」の数
                   memBytes += cn * t.capacity * 12;
                   for (const c in t.strPools) t.strPools[c].forEach(s2 => { memBytes += s2.length * 2; });
               });

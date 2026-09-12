@@ -74,6 +74,21 @@
     }
 
     // ------------------------------------------------------------------
+    // 重ねたときの前後関係。
+    //
+    // どのモーダルも `z-50` で、位置が同じなら**後に書いてあるほうが手前**になる。
+    // つまり前後が「開いた順」ではなく「HTML の並び順」で決まっていた。
+    // 設定（HTML の末尾）から データ画面 や キー操作 を開くと、開いたばかりの
+    // ほうが設定の**裏**に出る——押した本人には何も起きていないように見える
+    // （暗幕が 2 枚重なって暗くなるだけ）。Esc とフォーカスの閉じ込めは
+    // openOrder を見ているので正しく最前面を指しており、**見た目だけがずれていた**。
+    //
+    // 開いた順に z-index を振り直す。閉じたら inline style を外して元へ戻す。
+    // 実体は下の syncBackgroundInert の中（グローバルをこれ以上増やさないため。
+    // 素のスクリプトなので、ここに関数を 1 つ足すとグローバルが 1 つ増える）
+    // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
     // モーダルが開いている間、背後を触れなくする。
     //
     // aria-modal="true" は「これはモーダルだ」と宣言するだけで、
@@ -99,6 +114,20 @@
     // ——「1 か所でも作法を外すと全体が死ぬ」作りになっていた。
     // いま開いているモーダルがあるかどうかだけを見て、毎回そこから決める
     function syncBackgroundInert() {
+        // 前後関係も同じ「状態から引き直す」扱いにする。ここは開閉の作法を
+        // 通さず class を直に触られた場合でも（MutationObserver 経由で）走る。
+        // z-index は style なので、class を見ている観測を蹴り返さない
+        const stack = [];
+        openOrder.forEach(id => {
+            const el = document.getElementById(id);
+            if (el && isOpen(el)) stack.push(el);
+        });
+        modals.forEach(m => {
+            const el = document.getElementById(m.wrap);
+            if (el && stack.indexOf(el) === -1) el.style.zIndex = '';
+        });
+        stack.forEach((el, i) => { el.style.zIndex = String(50 + i); });
+
         const on = openModalEls().length > 0;
         backgroundEls().forEach(el => {
             const has = el.hasAttribute('inert');
@@ -107,21 +136,101 @@
             else { el.removeAttribute('inert'); el.removeAttribute('aria-hidden'); }
         });
     }
-    // class を直に触られても追随する。開閉の作法に頼らないための保険
+    // class を直に触られても追随する。開閉の作法に頼らないための保険。
+    //
+    // 一覧は宣言（role="dialog"）から集めているのに、**観測だけが読み込み時に
+    // 居たものへ固定**されていた。後から DOM へ足したモーダルは、
+    //   ・class を直に触っても背景の inert が同期されない
+    //   ・modals / modalById にも載らないので Esc も閉じ込めも効かない
+    // という、まさに「登録し忘れで 1 枚だけ挙動が違う」状態に戻る。
+    // 足されたことに気づけるよう、body 全体も見る
     (function watchModalVisibility() {
         if (typeof MutationObserver !== 'function') return;
         const mo = new MutationObserver(syncBackgroundInert);
-        modals.forEach(m => {
-            const el = document.getElementById(m.wrap);
-            if (el) mo.observe(el, { attributes: true, attributeFilter: ['class'] });
+        const watch = (el) => {
+            if (!el || el.__luminaModalWatched) return;
+            el.__luminaModalWatched = true;
+            mo.observe(el, { attributes: true, attributeFilter: ['class'] });
+        };
+        const register = (el) => {
+            if (!el.id || modalById[el.id]) return;
+            const m = { wrap: el.id, autoFocus: el.dataset.autofocus || null };
+            modals.push(m);
+            modalById[el.id] = m;
+        };
+        modals.forEach(m => watch(document.getElementById(m.wrap)));
+
+        // 後から足された role="dialog" を拾う
+        const added = new MutationObserver(records => {
+            let found = false;
+            for (const rec of records) {
+                for (const node of rec.addedNodes) {
+                    if (!node || node.nodeType !== 1) continue;
+                    const list = node.matches && node.matches('[role="dialog"][aria-modal="true"]')
+                        ? [node]
+                        : [...(node.querySelectorAll ? node.querySelectorAll('[role="dialog"][aria-modal="true"]') : [])];
+                    list.forEach(el => { register(el); watch(el); found = true; });
+                }
+            }
+            if (found) syncBackgroundInert();
         });
+        if (document.body) added.observe(document.body, { childList: true, subtree: true });
     })();
+
+    // ------------------------------------------------------------------
+    // いま手前にある画面の名前。ブラウザのタブ名に出す（js/ui/state.js が読む）
+    // ------------------------------------------------------------------
+    function luminaTopModalTitle() {
+        const el = topModal();
+        if (!el) return '';
+        const id = el.getAttribute('aria-labelledby');
+        const h = id ? document.getElementById(id) : null;
+        return h ? (h.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 40) : '';
+    }
+    window.luminaTopModalTitle = luminaTopModalTitle;
+
+    // ------------------------------------------------------------------
+    // ブラウザの「戻る」で画面を閉じる
+    //
+    // 画面を開いているとき、戻るボタンを押すと**このページごと出て行っていた**。
+    // 出て行っても中身は消えない（このブラウザへ保存してある）が、
+    // 書きかけの文と開いていた場所は失う。**戻る＝1 つ前へ**という
+    // いちばん強い習慣に、画面を閉じる動きを割り当てる。
+    //
+    // 履歴に積めない置かれ方（file:// など）では何もしない——
+    // 積めなかったときに閉じる側だけ動かすと、閉じられない画面ができる
+    // ------------------------------------------------------------------
+    let luminaModalHistoryArmed = false;
+    function luminaArmModalHistory() {
+        if (luminaModalHistoryArmed) return;
+        try {
+            history.pushState({ luminaModal: true }, '');
+            luminaModalHistoryArmed = true;
+        } catch (e) { /* 積めない置かれ方では、Esc と ✕ だけで閉じる */ }
+    }
+    function luminaDisarmModalHistory() {
+        if (!luminaModalHistoryArmed) return;
+        luminaModalHistoryArmed = false;
+        // 積んだぶんを自分で降ろす。降ろすと popstate が鳴るが、
+        // 上で先に false にしてあるので閉じ直しにはならない
+        try { if (history.state && history.state.luminaModal) history.back(); } catch (e) { /* noop */ }
+    }
+    window.addEventListener('popstate', () => {
+        if (!luminaModalHistoryArmed) return;
+        luminaModalHistoryArmed = false;
+        // 重なって開いていても、戻るの 1 回で元の画面まで返す
+        openModalEls().forEach(el => closeModal(el.id));
+    });
+    // 変数と同じ名前を window へ置かないこと。let の束縛が勝って、
+    // 呼ぼうとすると「関数ではない」になる（実測でそうなった）
+    window.luminaModalHistoryOn = () => luminaModalHistoryArmed;
 
     function openModal(id) {
         const el = document.getElementById(id);
         if (!el || isOpen(el)) return;
         // 最初の 1 枚を開くときだけ戻り先を控える（確認ダイアログの重ね開きで上書きしない）
         if (openModalEls().length === 0) {
+            luminaArmModalHistory();
             focusReturnTo = document.activeElement;
             // 裏で開いたままのメニュー類を先に畳む。残っていると背景を inert に
             // した後も「開いている」ままで、Esc をそちらが受けてしまう
@@ -146,6 +255,7 @@
         // ——履歴の役目そのものが果たせていない状態だった。
         // 個別に呼び出しを足すと同じ抜けをまた作るので、開いたら必ず鳴る合図にする
         el.dispatchEvent(new CustomEvent('lumina:modalopen', { detail: { id }, bubbles: false }));
+        if (typeof refreshDocumentTitle === 'function') refreshDocumentTitle();
     }
     function closeModal(id) {
         const el = document.getElementById(id);
@@ -163,7 +273,9 @@
                 try { focusReturnTo.focus(); } catch (e) { /* 消えていれば何もしない */ }
             }
             focusReturnTo = null;
+            luminaDisarmModalHistory();
         }
+        if (typeof refreshDocumentTitle === 'function') refreshDocumentTitle();
     }
     // '?' でショートカット一覧、Esc で最前面のモーダルを閉じる。
     // 入力欄にフォーカスがあるときは '?' を打てなくなるので拾わない
@@ -172,7 +284,10 @@
         const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable);
         if (e.key === '?' && !typing && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
-            openModal('shortcutModal');
+            // 一覧は「設定」の「キー操作」の札（js/ui/settings.js）。
+            // 読み込み順で settings.js が後なので、無ければ設定を開くだけにする
+            if (typeof luminaOpenShortcutList === 'function') luminaOpenShortcutList();
+            else openModal('settingsModal');
             return;
         }
         // Esc はここでは拾わない。dismiss.js が 1 か所で受けて、
@@ -307,6 +422,93 @@
         if (openModalEls().length > 0) return;      // モーダルが手前なら、そちらが受ける
         if (document.body.dataset.sidebar === 'open') { e.preventDefault(); closeSidebar(); }
     });
+
+    // ------------------------------------------------------------------
+    // サイドバーの幅を変えるつまみ（広い画面のみ）。
+    //
+    // 幅は 256px 固定だった。表名は長いものほど右で切れるのに、
+    // 広げる手段が無く、切れた名前を読むには右クリックメニューを開くか
+    // エディタへ挿し込むしかなかった。逆に結果の表を広く見たいときも、
+    // サイドバーを丸ごと畳む以外の手が無かった。
+    //
+    // 作りは #editorSplitter（入力欄の高さ）と同じ。
+    // ドラッグ / 左右キーで動き、ダブルクリックで既定へ戻り、
+    // 値は localStorage（luminadb_sidebar_width）に残る。
+    // 狭い画面（<768px）ではサイドバーが引き出しになるので、つまみは CSS で隠す
+    // ------------------------------------------------------------------
+    (function initSidebarResize() {
+        const splitter = document.getElementById('sidebarSplitter');
+        const bar = document.getElementById('sidebar');
+        if (!splitter || !bar) return;
+        const KEY = 'luminadb_sidebar_width';
+        const MIN = 180, MAX_RATIO = 0.5;
+        // 上限は画面幅の半分。ここが無いと、掴んだまま右へ振り切ると
+        // 本文（実行ボタンを含む）が幅 0 まで潰れて戻せなくなる
+        const MAXW = () => Math.max(MIN, Math.round(window.innerWidth * MAX_RATIO));
+        const clamp = (w) => Math.max(MIN, Math.min(MAXW(), Math.round(w)));
+        const describe = (w) => {
+            splitter.setAttribute('aria-valuemin', String(MIN));
+            splitter.setAttribute('aria-valuemax', String(MAXW()));
+            splitter.setAttribute('aria-valuenow', String(Math.round(w)));
+            splitter.setAttribute('aria-valuetext', i18nT('サイドバーの幅 {0} ピクセル', Math.round(w)));
+        };
+        const apply = (w) => { bar.style.width = clamp(w) + 'px'; describe(clamp(w)); };
+        const remember = () => {
+            try { localStorage.setItem(KEY, String(parseInt(bar.style.width, 10) || MIN)); }
+            catch (e) { /* 保存できなくても操作そのものは効いている */ }
+        };
+        splitter.setAttribute('aria-label', i18nT('表の一覧と本文の境界。左右キーで幅を変えられます'));
+        splitter.setAttribute('title', i18nT('ドラッグ、または左右キーで表の一覧の幅を変える（ダブルクリックで既定へ戻す）'));
+        describe(bar.getBoundingClientRect().width);
+        try {
+            const saved = parseInt(localStorage.getItem(KEY) || '', 10);
+            if (!isNaN(saved)) apply(saved);
+        } catch (e) { /* プライベートモード等では既定の幅のまま */ }
+
+        let dragging = false;
+        const onMove = (ev) => {
+            if (!dragging) return;
+            const x = ev.touches ? ev.touches[0].clientX : ev.clientX;
+            apply(x - bar.getBoundingClientRect().left);
+            ev.preventDefault();
+        };
+        const onUp = () => {
+            if (!dragging) return;
+            dragging = false;
+            splitter.removeAttribute('data-dragging');
+            document.body.style.userSelect = '';
+            remember();
+        };
+        const onDown = (ev) => {
+            dragging = true;
+            splitter.setAttribute('data-dragging', '');
+            document.body.style.userSelect = 'none';
+            ev.preventDefault();
+        };
+        splitter.addEventListener('mousedown', onDown);
+        splitter.addEventListener('touchstart', onDown, { passive: false });
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('touchmove', onMove, { passive: false });
+        window.addEventListener('mouseup', onUp);
+        window.addEventListener('touchend', onUp);
+        // ダブルクリックで既定（w-72 = 288px）へ戻す
+        splitter.addEventListener('dblclick', () => {
+            bar.style.width = '';
+            try { localStorage.removeItem(KEY); } catch (e) { /* 何もしない */ }
+            describe(bar.getBoundingClientRect().width);
+        });
+        splitter.addEventListener('keydown', (ev) => {
+            if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+            ev.preventDefault();
+            apply(bar.getBoundingClientRect().width + (ev.key === 'ArrowRight' ? 16 : -16));
+            remember();
+        });
+        // 画面が縮んだら上限も縮む。掴んでいなくても押し込み直す
+        window.addEventListener('resize', () => {
+            if (!bar.style.width) return;
+            apply(parseInt(bar.style.width, 10) || MIN);
+        });
+    })();
 
     // データモーダルのタブ切り替え。タブのボタンを（モーダルを開かずに）押した場合でも
     // 対応するペインが表になるので、テストや外部からの呼び出しでも状態が揃う

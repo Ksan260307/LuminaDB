@@ -10,7 +10,7 @@
     //     ・操作      … 実行・整形・保存・書き出し・ER 図・辞書・テーマ…
     //     ・保存済み  … 名前を付けて残したクエリ
     //     ・履歴      … 直近に実行したもの
-    //     ・例文      … コマンドリファレンスの動く例
+    //     ・例文      … ヘルプに載っている動く例
     //   を横断して出す。**候補の中身は既存の機能をそのまま呼ぶだけ**で、
     //   ここが独自にやることは「探して並べる」ことだけに留めてある。
     // ============================================================================
@@ -68,13 +68,13 @@
         const list = [
             { label: i18nT('実行'), hint: 'Ctrl+Enter', run: () => runQueryFromUi(undefined, true) },
             { label: i18nT('エディタ全体を実行'), hint: 'Ctrl+Shift+Enter', run: () => runQueryFromUi() },
-            { label: i18nT('ワーカーで実行（画面が固まらない）'), hint: 'Ctrl+Alt+Enter', run: () => runQueryInWorker() },
-            { label: i18nT('実行計画を見る'), hint: 'Ctrl+Shift+E', run: () => explainCurrent() },
+            { label: i18nT('バックグラウンドで実行する（画面が固まらない）'), keywords: 'worker ワーカー background 別スレッド 裏', hint: 'Ctrl+Alt+Enter', run: () => runQueryInWorker() },
+            { label: i18nT('実行せずに確認する（実行計画・書き換わる行）'), keywords: 'explain 実行計画 plan dry run 試し読み', hint: 'Ctrl+Shift+E', run: () => explainCurrent() },
             { label: i18nT('SQL を整形'), hint: 'Ctrl+Shift+F', run: () => applyFormat() },
             { label: i18nT('クエリに名前を付けて残す'), hint: 'Ctrl+Shift+K', run: () => saveCurrentQuery() },
             { label: i18nT('共有リンクをコピー'), keywords: 'share url link', run: () => copyShareLink() },
-            { label: i18nT('データ辞書を開く'), keywords: 'dictionary schema column comment', run: () => openDictionary() },
-            { label: i18nT('クロス集計を開く'), keywords: 'pivot crosstab group by 集計', run: () => openPivot() },
+            { label: i18nT('列一覧を開く'), keywords: 'dictionary schema column comment データ辞書 辞書', run: () => openDictionary() },
+            { label: i18nT('集計を開く'), keywords: 'pivot crosstab group by クロス集計 ピボット 集計', run: () => openPivot() },
             { label: i18nT('新しい表を作る'), keywords: 'create table new', run: () => openNewTableEditor('new_table') },
             { label: i18nT('CSV を取り込む'), keywords: 'csv import 取り込み', run: () => openDataModal('dataPaneImport') },
             { label: i18nT('実行時間を見る（遅いクエリ）'), keywords: 'profile slow performance', run: () => openPerf() },
@@ -93,11 +93,11 @@
               } },
             { label: i18nT('エディタ内を検索'), hint: 'Ctrl+F', run: () => luminaOpenFind(false) },
             { label: i18nT('エディタ内を置換'), hint: 'Ctrl+H', run: () => luminaOpenFind(true) },
-            { label: i18nT('いまの結果を留める'), keywords: 'pin diff compare', run: () => luminaPinResult() },
-            { label: i18nT('留めた結果と比べる'), keywords: 'diff compare', run: () => luminaRunDiff() },
+            { label: i18nT('いまの結果をピン留めする'), keywords: 'pin diff compare 留める', run: () => luminaPinResult() },
+            { label: i18nT('ピン留めした結果と比べる'), keywords: 'diff compare 留めた', run: () => luminaRunDiff() },
             { label: i18nT('レポート (HTML) を書き出す'), keywords: 'report html export', run: () => luminaDownloadReport() },
-            { label: i18nT('ER 図を開く'), keywords: 'er diagram foreign key', run: () => { if (has('openEr')) openEr(); } },
-            { label: i18nT('コマンドリファレンスを開く'), hint: 'Help', run: () => openModal('helpModal') },
+            { label: i18nT('ER 図を開く'), keywords: 'er diagram foreign key 関係 つながり スキーマ図', run: () => { if (has('openEr')) openEr(); } },
+            { label: i18nT('ヘルプを開く'), keywords: 'help reference command function 例文 コマンド 関数 リファレンス', run: () => openModal('helpModal') },
             { label: i18nT('クエリ履歴を開く'), run: () => { document.getElementById('openHistoryBtn').click(); } },
             { label: i18nT('データ画面（保存 / 読み込み / 入出力）'), hint: 'Ctrl+Shift+D', run: () => openDataModal('dataPaneBrowser') },
             { label: i18nT('このブラウザへ保存'), hint: 'Ctrl+S', run: () => flushAutoSave() },
@@ -107,7 +107,7 @@
             { label: i18nT('結果をグラフで見る'), keywords: 'chart graph bar line pie', run: () => setResultView('chart') },
             { label: i18nT('結果を CSV で書き出す'), run: () => { document.getElementById('exportCsvBtn').click(); } },
             { label: i18nT('結果を Markdown でコピー'), run: () => { document.getElementById('copyMdBtn').click(); } },
-            { label: i18nT('コンソールの開閉'), hint: 'Ctrl+`', run: () => { if (has('toggleConsole')) toggleConsole(); } },
+            { label: i18nT('実行ログの開閉'), keywords: 'console コンソール ログ', hint: 'Ctrl+`', run: () => { if (has('toggleConsole')) toggleConsole(); } },
             { label: i18nT('新しいエディタタブ'), hint: 'Ctrl+Alt+T', run: () => addTab('') },
             { label: i18nT('表示テーマを切り替える'), keywords: 'theme dark light 暗い 明るい', run: () => cycleTheme() },
             { label: i18nT('表示テーマ: 自動（OS の設定に従う）'), keywords: 'theme auto', run: () => luminaSetTheme('auto') },
@@ -115,7 +115,24 @@
             { label: i18nT('表示テーマ: 暗い配色'), keywords: 'theme dark', run: () => luminaSetTheme('dark') },
             { label: i18nT('表示言語: 日本語'), keywords: 'language japanese ja', run: () => setLang('ja') },
             { label: i18nT('表示言語: English'), keywords: 'language english en', run: () => setLang('en') },
-            { label: i18nT('キーボードショートカット'), hint: '?', run: () => openModal('shortcutModal') },
+            { label: i18nT('キーボードショートカット'), hint: '?', keywords: 'shortcut keys キー操作 一覧', run: () => { if (has('luminaOpenShortcutList')) luminaOpenShortcutList(); else openModal('settingsModal'); } },
+            // 取り消しはトーストのボタンにしか無く、閉じたあとは
+            // **積んであるのに呼ぶ手段が無い**状態だった
+            { label: i18nT('直前の書き換えを取り消す（表の中身）'), keywords: 'undo restore rollback 取り消し 戻す',
+              run: () => { if (has('luminaRestoreUndo')) luminaRestoreUndo(); } },
+            // 値だけ差し替えて同じ集計を回す書き方。使い始めるまで
+            // 帯が出ないので、**あることを知る機会が無かった**
+            { label: i18nT('値を差し替えて実行する書き方を見る（パラメータ）'), keywords: 'parameter placeholder : ? 差し替え',
+              run: () => {
+                  const sql = [
+                      i18nT('-- :name と書くと、実行のたびに値を差し替えられます'),
+                      i18nT('-- 下の帯に入力欄が出るので、そこへ入れてから実行してください'),
+                      'SELECT * FROM users WHERE id = :id;'
+                  ].join('\n');
+                  if (has('loadIntoEditor')) loadIntoEditor(sql);
+              } },
+            { label: i18nT('設定を開く'), keywords: 'settings preferences 設定 言語 配色',
+              run: () => openModal('settingsModal') },
         ];
         return list.map(c => Object.assign({ group: 'command' }, c));
     }

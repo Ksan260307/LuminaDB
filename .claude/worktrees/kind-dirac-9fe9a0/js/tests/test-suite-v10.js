@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v10] - v1.9 機能追加の回帰テスト
+    // [Test Suite v10] - DECODE / NVL2 などの条件関数・日付・数値・文字列・実行ログ
     //   商用DB(Oracle / SQL Server / PostgreSQL)で頻用のスカラー関数群
     //     V10Cond : DECODE / NVL2 / ISNULL / ZEROIFNULL / NULLIFZERO / CHOOSE
     //     V10Str  : STARTS_WITH / ENDS_WITH / CHARINDEX / LEN / STUFF / REGEXP_INSTR

@@ -165,6 +165,590 @@ Added to `SECURITY.md`:
   backup**. It protects against another application on the same machine reading the files
   — not against JavaScript on the same origin.
 
+#### Someone who only has data had no way in
+
+The one place you could drop a file was a dashed box behind the "Data" dialog's
+"Import" tab. **Reaching that screen requires already knowing you can drop things** —
+the order is backwards. A file can be dropped anywhere on the page now, and **pasting
+tab-separated text** copied from a spreadsheet works too (accepted only when it looks
+like a table: two or more lines, a header that splits into two or more columns, and
+body rows that agree on that count — prose and SQL are left alone).
+
+Dropping an `.xlsx` used to do nothing at all; it now says to save it as CSV first. The
+two buttons both labelled "Choose a file" were given distinct names.
+
+#### The first screen had fifty-five controls
+
+And not one sentence saying which to start with (`Help` is a **command reference**, not
+instructions). The empty-database guidance is good, but the first run ships with sample
+data, so **nobody ever sees it**.
+
+There is a short strip on the first run only: **"This page runs entirely inside your
+browser. Nothing is sent anywhere."** plus three choices — load my own data, try the
+sample, see how to write it. Dismiss it and it never returns. The starting query went
+from a three-table JOIN to one statement, with the JOIN moved to "try the sample" behind
+the strip (pressing it runs, so you see something work before reading anything).
+
+`Begin` / `Commit` / `Rollback` are folded away — everything works on the default, so
+nobody needs them on the first run. Implementation names are gone as well (the old terms
+stay in `title` attributes and in the command palette's search keywords).
+
+**Visible controls on first run: 55 → 37.**
+
+#### Some controls were waiting for a hover
+
+In the result grid, the sort `⇅` and the column-summary `▾` were `opacity-0` — **invisible
+until the pointer arrives**. A touch device has no hover, so they may as well not exist.
+They sit at low opacity now and darken on approach.
+
+"Unavailable" is expressed differently too. Setting `disabled` means pressing does
+nothing, leaving `title` as the only route to the reason — and nobody hovers a greyed-out
+button to read an explanation. The buttons stay pressable and say why.
+
+#### After something drastic, the record stays on screen
+
+The warning for a whole-table `UPDATE` or `DELETE` appeared only in a toast and in the
+console, **which is closed by default**. Dismiss the toast and no record of what happened
+remained anywhere. It stays above the result now.
+
+A table nothing references was dropped by `DROP TABLE` with no confirmation, and
+auto-save committed that a second later. It rides the same snapshot mechanism as
+unguarded DML now. **No confirmation dialog** — that only teaches people to click "yes";
+being able to undo is what actually helps.
+
+Undo went from one step to **five**. Two drastic statements in a row used to overwrite
+the first snapshot with the second, putting the first `DELETE` permanently out of reach —
+and running them in a row is exactly what people do when they are panicking.
+
+#### Avoiding the jargon went too far
+
+The rename table above (`Explain` → `Dry run`, and the rest) removed the jargon and
+left **names that never say what pressing them does**. "Dry run", "Run in background",
+"Relationships", "Apply as a batch", "Widen results" — each was a coinage used nowhere
+outside this tool. The plain words are back, and each one now carries a one-line
+description instead.
+
+| Part-way through v2.0 | Now | Why |
+|---|---|---|
+| Dry run | Check without running | Nothing says what is being tried, or read |
+| ⧉ Run in background | Run in the background | "background" needed the explanation, not the hiding |
+| Relationships / Schema diagram | ER / ER diagram | One diagram under two invented names |
+| Apply as a batch… | Transaction… | It is `BEGIN` / `COMMIT` / `ROLLBACK` and nothing else |
+| ⤢ Widen results | ⤢ Fold the editor | The editor is what moves; "widen" read as "show more rows" |
+| More | More ▾ | The spelling, and how it opens (below) |
+| Keep / kept | Pin / pinned | "keep a result" is not what anyone calls it |
+| 手続き (sidebar, Japanese only) | プロシージャ | Matches `CREATE PROCEDURE` and the help text |
+| Limit (time) | Time limit | "Rows to draw" sat next to it, so it read as a row count |
+| From | Statement run | What it shows is the SQL that produced the table |
+| ✓ Reads as valid SQL | ✓ The syntax parses | Readable to whom? |
+
+**Check without running** and **Run in the background** moved into the **`▾` next to
+`Run`**. Both are ways of running, so next to Run is where they belong, and inside a
+menu each can say what it does (the same treatment as `Export ▾`).
+
+`More` and the result bar fold differently now. A `<details>` **grows sideways in
+place**, so on a row without the width to spare the summary and its contents split
+across two lines and pushed "Rows to draw" out with them. They are floating menus now,
+so opening one does not change the height of the row.
+
+#### The button you pressed and the screen it opened had different names
+
+`Pivot` opened "Cross-tabulation", `Columns` opened "Data dictionary", and `Help`
+opened "Command reference". **The name you pressed appeared nowhere on the screen
+that came up**, so there was no way to tell at a glance whether you had opened what
+you meant to. The headings now match the buttons.
+
+| Entry point (unchanged) | Heading it opened | Now |
+|---|---|---|
+| Pivot | Cross-tabulation | Pivot |
+| Columns | Data dictionary | Columns |
+| Help | Command reference | Help |
+
+In Japanese the entry point was the English word `Help` sitting next to `⚙ 設定`; it
+is `ヘルプ` now, and what it holds is said in the tooltip ("find the SQL commands and
+functions by example"). The old names still work in the command palette, for anyone
+who remembers them.
+
+One name also pointed at two different places. The table right-click menu had
+`列の一覧` (a `DESCRIBE` of that one table), one character away from the sidebar's
+`列一覧` (every table on one page); it is **列の定義（DESCRIBE）** now.
+
+A few phrasings that drifted apart are aligned again: the Explain tooltip now says
+"check without running" like its menu entry does; the three export tooltips name the
+setting as it is labelled ("rows to draw"); the selection metric says "Selected range"
+rather than "Selected"; the table picker in Help says "table used in the examples";
+and the Japanese text keeps a space between Latin and Japanese (`SQL を整形`,
+`JSON 整形`, `5 秒`).
+
+One line of Japanese also survived in the English interface, in the middle of the
+screen: the result area is redrawn by JS, so it is excluded from the language sweep —
+and **the screen before you have run anything**, the first thing anyone looks at, sat
+just outside it. It says "Run a query to see results here." now.
+
+#### A panel opened from a panel appeared behind it
+
+**"Open the full list"** in Settings → Keys opened the shortcut list *behind* Settings.
+To the person who pressed it, nothing appeared to happen — just a second backdrop
+making the screen slightly darker.
+
+The cause was how front-to-back order was decided. Every modal is `z-50`, and when the
+positioning matches, **the one written later in the HTML wins** — so the order came from
+the HTML, not from what was opened last, and Settings sits at the very end of the file.
+Esc and the focus trap read the actual open order (`openOrder`) and pointed at the right
+panel all along; **only the painting was wrong**. Z-indexes are now assigned in open
+order (`syncBackgroundInert` in `js/ui/modals.js`), which also fixes
+**Settings → the data screen**, which was hidden the same way.
+
+#### The shortcut list is no longer hidden
+
+The list itself is unfolded too. Settings → Keys showed "the six you will use" and put
+the rest in a separate modal (`#shortcutModal`) — but **a list of shortcuts is reading
+material**, and there is no reason to hide it. Cutting it to six only tells the reader
+that there is more somewhere else. All 25 rows moved into that tab and the modal is
+gone (`?`, `More ▾` and the command palette all open the tab now).
+
+While moving it, the single column became two ("key / what it does") grouped under
+**Running a query / Writing SQL / Result grid / Editor tabs / Saving and panels**. The
+markup said `grid-cols-[auto_1fr]`, but **no such rule exists in the generated CSS**
+(the build does not emit arbitrary values, and a missing class is silently ignored) —
+with only six rows stacked, nobody noticed.
+
+#### The sidebar was fixed at 256px
+
+The longer a table name, the more of it was cut off on the right, with no way to widen
+the pane — reading the rest meant opening the context menu or inserting the name into
+the editor. In the other direction, the only way to give the result grid more room was
+to fold the sidebar away entirely.
+
+**Drag its right edge** to change the width (left and right arrows move it 16px at a
+time; double-click resets it; the cap is half the window and the floor is 180px). The
+width is remembered.
+
+The default is now 288px, because `+ Table` / `Pivot` / `Columns` / `ER` did not fit on
+one line at 256px — **the last one alone spilled onto a second row**. (English is the
+wider of the two languages, so the headroom is measured there.)
+
+#### Also
+
+- The table you are looking at is marked in the sidebar (`aria-current`, and it survives
+  a redraw)
+- Errors lead with the Japanese explanation; the English engine message follows as detail
+- The storage row is now a button leading to where data lives and when it disappears
+- A shadow on the edge shows that the result grid scrolls sideways
+- Five of the result bar's thirteen controls fold into "More ▾"
+
+#### Aggregates over the same argument ran once each
+
+`SELECT SUM(f), AVG(f) FROM t` walked `f` twice and then called
+`LUMINA_EXACT_SUM` — which reads decimal digits to add exactly — twice.
+
+**Caching only the collected values changed nothing.** The cost is in the sum, and
+caching that as well is what made the difference. 200,000 rows, with "one aggregate"
+as 1.00 within the same run:
+
+| Query | Before | After |
+|---|---|---|
+| `SUM(f), AVG(f)` | ×1.45 | **×0.89** |
+| four aggregates over the same expression | ×2.65 | **×0.86** |
+| `GROUP BY` with `SUM, AVG` | ×4.58 | **×2.20** (same as `SUM` alone) |
+| `SUM(f), SUM(id)` (different expressions) | — | ×1.27 (**not shared**) |
+
+Since this **shares values**, the shapes that must not share are pinned thoroughly:
+`DISTINCT`, `FILTER`, and a different argument expression each run on their own; nothing
+carries across groups; and a group of nothing but NULL still returns NULL.
+
+#### Peeking at the top of a table cost as much as counting all of it
+
+The `LIMIT` cut-off reached as far as "before building row objects", but **building one
+row pointer per row** ran to the end.
+
+| 50,000 rows, 6 columns | Before | After |
+|---|---|---|
+| `SELECT * FROM t LIMIT 10` | 8.1ms | **0.2ms** |
+| `SELECT * FROM t LIMIT 100` | — | 0.6ms |
+| (for reference) `SELECT COUNT(*) FROM t` | 8.3ms | unchanged |
+
+Opening a table and looking at the top of it is the most common thing anyone does here.
+The conditions for stopping early are deliberately narrow — **getting it wrong silently
+drops rows** — so only shapes where "the first k are provably enough" qualify (no join,
+no WHERE, no ordering, not a single parenthesis in the select list, and so on). With an
+`ORDER BY` it reads everything. Nine shapes that must *not* stop early are pinned by tests.
+
+#### The typo hint only appeared for the first keyword
+
+```
+before:  SELECT id FROM t GROPU BY id   -> Syntax error in FROM clause near 'BY id'.
+after:   SELECT id FROM t GROPU BY id   -> ... near 'BY id'. Did you mean 'GROUP'?
+```
+
+`FORM`, `WEHRE`, `GROPU`, `ORDR` and `HAVNG` all fell through. The first attempt aimed
+the hint at **the leftover text**, which produced "Did you mean 'ON'?" for
+`FROM users WEHRE id = 1` — the misspelled word had been **swallowed as an alias** and
+the leftover was `id = 1`. **A wrong hint is worse than none**, so the hint now looks at
+the word that was consumed as the alias.
+
+#### Test names were colliding
+
+A failure report gives you the name and nothing else, so two tests with one name leave
+you unable to tell **which one**. Counting statically makes constructed names like
+`t('... ' + n + ')')` look duplicated, so the check counts **assembled** names
+(`Meta: test names are unique`). It found 11; all are fixed.
+
+While there, a string returned by an `fn`-style test is now used as the failure reason.
+Everything used to collapse into "UI or Local Storage Test Failed", which meant
+**throwing was the only way an `fn` test could say why it failed**.
+
+#### Thirteen index rows named only a version
+
+`test/INDEX.md` exists to be read by "where is this guarded", not "when did it arrive",
+and yet 13 of its 78 rows said nothing but `regression tests for v1.9 additions`. They
+are rewritten from what the suites actually contain (e.g. *conditional functions like
+DECODE / NVL2, dates, numbers, strings, the run log*). The titles live in the suite files
+themselves, so that is what changed.
+
+#### lint watches for names going raw into innerHTML
+
+The six places that interpolated a table name raw are fixed, but **the next person will
+do it again**. The check reads only the right-hand side of an `innerHTML` assignment and
+fails when a **data-derived name** — `tbl`, `table`, `col`, `name` — is not passed
+through `escapeHtml` (#18).
+
+The first attempt looked "within 40 lines of an innerHTML line" and mistook a **SQL
+template** just below it (`SELECT * FROM ${table}`) for HTML, producing two false
+positives. A check that cries wolf stops being read.
+
+#### Also
+
+- The error for an unusable CSV header was showing **the first data row**, because it
+  read after `shift()` (`column 1 gives ''`). The header is kept aside now, and the
+  message shows what was written plus a `columns` value you can paste straight back
+- The delta-save breakdown (`saveStats`) had the numbers and showed them nowhere. The
+  storage row now adds "The last save wrote 1 of 5 tables."
+- Runtime errors being English is by design, but that was only written down inside
+  `docs/`. It is at the top of the command reference now
+
+#### A contrast test went in, and found one
+
+What prompted writing it was **getting the measurement wrong**. Measuring right after
+`luminaSetTheme()` catches `transition-colors` mid-flight, and `getComputedStyle` returns
+the colour it is passing through. That nearly produced the conclusion "Help is at
+1.96:1" (it is 7.56:1). The waiting is now part of the test.
+
+With it in place, one real failure surfaced: **the console's count badge, in its error
+state, sat at 3.76:1** (`bg-red-500` with white, 10px; AA wants 4.5:1).
+
+```
+n log lines   bg-gray-700  + text-gray-200   8.33  ok
+n warnings    bg-amber-400 + text-amber-900  5.43  ok
+n errors      bg-red-500   + text-white      3.76  no  <- the one you most need read
+```
+
+The badge that says "there are errors" was the hardest one to read. It is `bg-red-600`
+now (4.90:1).
+
+#### A modal added later escaped the watch
+
+The list of modals is gathered from the declaration (`role="dialog"`), but **only the
+observer watching for class changes was pinned to whatever existed at load**. A modal
+added to the DOM afterwards got no Esc, no focus trap and no background `inert` — exactly
+the "one of them behaves differently because someone forgot to register it" state this
+design was meant to rule out. `body` is watched now, and anything added joins the list.
+
+#### A ratchet on unprefixed globals
+
+Opening this page adds **515 names** to `window`, of which 104 carry the `lumina`
+prefix. The other 411 do not, and 251 of those are short ordinary names —
+`saveDB`, `loadDB`, `showToast`, `escapeHtml`, `setLang`, `applyTheme`, `formatSql`,
+`addTab`. Collide with an embedding page and **whichever loaded second wins, silently**.
+
+Renaming 411 of them is not happening now (there are thousands of call sites). Growing
+past today's count is what stops (lint #17): a new name either takes the `lumina` prefix
+or the budget gets raised deliberately.
+
+#### Two numbers both called an estimate
+
+`est_memory_kb` in `SHOW STATUS` counts **allocated capacity**; `estimated_bytes` in
+`SHOW TABLE STATS` counts **the rows actually present**. Capacity doubles as it grows, so
+at 50,031 rows the two read **5,984KB and 2,409KB** — a factor of 2.5. Both are right and
+they measure different things. What each one counts is now written next to both, and in
+[PERFORMANCE.md](docs/PERFORMANCE.md), so neither gets read as the other failing to add up.
+
+#### The English front door led into Japanese rooms
+
+All 21 document links from `README.en.md` pointed at Japanese-only files. The three you
+need in order to decide whether to adopt this are translated now.
+
+| Translated | What for |
+|---|---|
+| [SECURITY.en.md](SECURITY.en.md) | `unsafe-eval`, passing values, stored data, **backups as untrusted input** |
+| [docs/LIMITS.en.md](docs/LIMITS.en.md) | Scale, SQL, storage, speed, what is untested, what will not be fixed |
+| [docs/API.en.md](docs/API.en.md) | The engine's 17 methods vs. the UI layer's 60 |
+
+The rest stay Japanese, but the links in `README.en.md` are marked **JA** and there is a
+table of which documents exist in English. The point is to stop **quietly** sending an
+English reader into a Japanese room.
+
+#### Failure codes were piling up under `OTHER`
+
+`errorCode` exists for machines to branch on, and yet "no such function", "aggregates
+nested", "ORDER BY position out of range" and "subquery returned the wrong number of
+columns" were all `OTHER`. Nothing to branch on.
+
+| Query | Before | Now |
+|---|---|---|
+| `SELECT SUM(COUNT(*)) FROM t` | `OTHER` | `AGGREGATE` |
+| `SELECT * FROM t WHERE COUNT(*) > 1` | `OTHER` | `AGGREGATE` |
+| `SELECT nosuchfn(1)` | `OTHER` | `ROUTINE_NOT_FOUND` |
+| `ORDER BY 99` | `OTHER` | `LIMIT` |
+| `LIMIT -1` / `OFFSET -1` / `LIMIT 1+1` | `OTHER` / accepted / SYNTAX | `LIMIT` |
+| `FROM t a JOIN t a` | (was accepted) | `SYNTAX` |
+| `IN (SELECT id, name ...)` | `OTHER` | `TYPE` |
+| restoring a doctored backup | (was accepted) | `INVALID_BACKUP` |
+
+`ROUTINE_NOT_FOUND` was a spelling miss: `'X' not found` was matched, but functions say
+`'X' does not exist` and fell through.
+
+#### Selecting a column that is not in `GROUP BY` was undocumented
+
+```sql
+SELECT k, v FROM t GROUP BY k;     -- v comes from the group's first row
+SELECT name, COUNT(*) FROM users;  -- name comes from the table's first row
+```
+
+This matches MySQL's default; PostgreSQL errors. It means **an arbitrary row is returned
+without saying so**, which now appears in [DIVERGENCES.md](docs/DIVERGENCES.md). The
+behaviour stays — refusing it would break existing queries all at once.
+
+#### One connection to storage, not one per call
+
+`initDB()` called `indexedDB.open()` every time it ran — from five places, one of which
+is the auto-save that fires every few seconds — and never closed what it opened. The
+pile-up matters less than what it does the day a version is bumped: IndexedDB makes a
+new-version `open` **wait** while an old-version connection is still held, and that wait
+is only observable through `onblocked`. Without it the `await` never returns, so saving
+and loading simply stop answering, silently.
+
+The connection is kept and reused now, with `onblocked` and `onversionchange` in place.
+The first says "close the other tabs"; the second **gets out of the way** — not closing
+is what leaves the other tab hanging. A dropped connection clears the cached handle.
+
+#### macOS was told "Ctrl" the whole time
+
+All 24 shortcuts already accept `metaKey`; Cmd + Enter has always worked. What was wrong
+was the **labelling**: "Ctrl +" appears in 146 places, Cmd / ⌘ in one.
+
+Rewriting 146 places was not the fix. The Japanese source text *is* the dictionary key,
+so branching on the platform there would need one dictionary per platform. Instead the
+rendering pass swaps "Ctrl" and "Alt" inside `<kbd>` elements and `title` /
+`aria-label` attributes once everything is drawn (`js/ui/platform-keys.js`), and it is
+on the `i18nRerender` list so a language switch re-applies it. It does nothing off macOS.
+
+#### On a narrow screen, Run was off the edge
+
+At 375px wide (an iPhone held upright), the Run button's right edge sat at x=397 — **the
+button you press most could not be pressed**. The outer row wrapped; the inner group
+holding the run controls was still `nowrap`.
+
+#### The denominator was unreachable
+
+```
+before:  Showing 50 of 50,000 (display cap 100)
+after:   Showing 50 of 100 (of 5,000)
+```
+
+With the row limit set to 100, scrolling never gets past 100. The unreachable 50,000 was
+the denominator and the reachable 100 was in the parentheses. When two numbers are being
+counted, the one you can walk toward belongs on the bottom.
+
+#### Nobody had checked that Node could read it
+
+`package.json` claims `engines.node >= 18`, and CI ran only bun. "Works on Node 18" was
+a promise nobody verified. Node 18 and current now both run `import` (ESM) and `require`
+(CommonJS) against the package entries.
+
+`bun tools/bench.mjs` runs in CI too — **not to fail anything**. CI machines are slower
+than a desk and vary run to run, so a threshold there produces false red. The value is
+the record: when the numbers in `PERFORMANCE.md` drift from reality, you can see when it
+started.
+
+The version lives in `package.json` and in `LUMINA_VERSION`, with nothing comparing
+them. lint does now (#16, reaching 16 checks).
+
+#### Things that were never written down
+
+Two additions to `SECURITY.md`: **a backup file is untrusted input**, and **the CSP on
+this page is not decoration** — the hole above stayed at "HTML entered, nothing ran"
+because the CSP stopped it, and adding `'unsafe-inline'` removes that. The rules for
+opening the same database in several tabs are written out too: **the last save wins**,
+there is no row-level merge, and other tabs do not reload unless asked.
+
+#### A backup from outside was not treated as coming from outside
+
+Backup files get passed around. `restoreBackup` read them without checking, so a
+doctored backup could create a table **named** `x<img src=x onerror=...>`. The sidebar
+puts table names into `innerHTML`, so **that element really did enter the DOM** — the
+CSP was what stopped it from running, which means the CSP was the only thing stopping
+it. And once such a table was in, `DROP TABLE` refused it under the same name check, so
+it **could not be removed**.
+
+The refusal now happens at the door (`importFromIDB`). Restoring replaces the database,
+so a single unusable name **rejects the whole file** — letting part of it in is the more
+dangerous option, and refusing costs nothing since the file is still there. Loading from
+storage does not refuse; it skips those tables and records their names, so an already
+poisoned store is not a total loss. The skip is announced rather than silent: the next
+auto-save drops them from storage too, so it has to be said before that happens.
+
+The sidebar also escapes table names now. Closing the door does not remove the habit of
+**leaning on an identifier rule that lives three layers away**.
+
+#### CSVs were assumed to use commas
+
+`importCSV` and `inspectCSVHeader` hard-coded the comma, so **the `;` CSVs written by
+Excel in German and French locales**, TSVs and pipe-separated files all collapsed into a
+single column — and the collapsed column came back as `usable: true`, so checking the
+result showed green. The import screen had detection; the API did not, so **the same
+file gave different answers depending on which one you used**.
+
+There is one detector now, in the API, and the screen calls it. The screen's own
+"count the delimiters on line one" version is fooled by **a header that contains the
+delimiter while the body does not** (`a;b` as a header over single-column rows). The new
+one parses with each candidate and keeps only the delimiter whose header splits into two
+or more columns *and* whose data rows agree on that count. When you pass a delimiter
+explicitly and get one column, the result carries a `delimiterHint`.
+
+#### `LIMIT` and `OFFSET` were quietly reinterpreted
+
+| written | before | now |
+|---|---|---|
+| `LIMIT 2.5` | silently 2 rows | 2 rows plus a `LIMIT_TRUNCATED` warning |
+| `OFFSET 1.5` | silently truncated | same, plus `OFFSET_TRUNCATED` |
+| `OFFSET -1` | accepted as 0 | error |
+| `LIMIT -1` | error | error (unchanged) |
+| `LIMIT 1+1` | `Syntax error in FROM clause near '+1'` | `LIMIT takes a plain number or ALL` |
+
+Refusing `LIMIT -1` while waving `OFFSET -1` through was the asymmetry. `LIMIT 1+1`
+consumed the `1` and left `+1` behind, and that leftover fell into the FROM-clause check
+— **an error pointing at somewhere unrelated**.
+
+#### The same alias could be used twice
+
+```
+SELECT * FROM t a JOIN t a ON 1 = 1
+```
+
+returned 25 rows (5 × 5) with **only the left table's three columns**. The right-hand
+table affected the join but none of its columns could be named. MySQL and PostgreSQL
+both refuse with `Not unique table/alias`; so does this now.
+
+#### Moving a query to the worker changed the answer
+
+`sync()` sent **only the tables**. The worker holds a fresh engine, so its settings
+stayed at their defaults:
+
+```
+SET division_by_zero = error;  SELECT 7/0;
+    main thread   error (DIVISION_BY_ZERO)
+    worker        NULL              <- same query, different answer
+
+SET @greeting = 'hi';  SELECT @greeting;
+    main thread   'hi'
+    worker        NULL
+```
+
+There is a "run in the worker" button on screen. Pressing it changed the answer. The
+divide-by-zero setting, user variables, foreign-key checks and session settings travel
+with the copy now, and the freshness fingerprint includes them — without that, changing
+only a setting leaves the fingerprint still and the stale copy answers.
+
+#### The types had drifted 37 members behind
+
+`window.LuminaDB` exposes 60 public members; `LuminaDBAPI` in `types/luminadb.d.ts`
+declared 23. `rows()`, `row()`, `value()`, `pluck()`, `csv()`, `explain()`, `prepare()`,
+`backup()`, `restoreBackup()`, `subscribe()`, `migrate()`, `snapshot()`, `eachBatch()`,
+`cursor()` and 23 more **existed but failed to type-check**.
+
+The cause was plain: lint check #12 **asks you in prose** to add the name to
+`types/luminadb.d.ts`, and never checked. It counts now instead of asking (#15), in both
+directions, so a declaration with no implementation fails too. lint reaches 15 checks.
+
+#### The tooltips stayed Japanese in English
+
+`data-i18n-skip` marks a container whose **text** is redrawn by JS — leave it alone.
+The walk, however, turned back at the element itself, so every
+`title` / `placeholder` / `aria-label` **below** one of the 68 marked containers was
+missing from the sweep along with it.
+
+With tables and a result on screen, **135 attributes** stayed Japanese in English mode,
+and most of them already had a translation sitting unused in the dictionary: the find
+and replace boxes, the table list, the editor tabs, the palette suggestions — **the
+names a screen reader reads out**. Only the text is skipped now; attributes are
+collected inside the mark too, taking it from **135 to 11**. What is left is the
+language switch's own tooltip (deliberately bilingual) and things that need a redraw,
+like the result's column headers.
+
+#### Two of the redraws on a language switch were hitting nothing
+
+`i18nRerender()` calls 14 render functions **by name**, guarded with
+`typeof window[fn] === 'function'` so it survives being called before they load.
+`renderConsole` and `renderEditorTabs` were **not the names of any global** — the real
+ones live inside console.js and are called `renderTabs` — so the guard quietly skipped
+both, every time. That is why the log and the editor tabs stayed Japanese. Calling by
+name means **a call that never happened says nothing**.
+
+#### Ctrl + ` was the one shortcut that did not work on macOS
+
+All 24 shortcuts accept `metaKey`. One place — `js/ui/console.js` — checked only
+`ctrlKey`, so on macOS the console toggle alone was dead.
+
+#### Auto-save was filling the console
+
+`console.log("Database auto-saved.")` fired every few seconds. It buries whatever the
+user is actually reading, and that one line was hard-coded English (it never went
+through `idbT()`). When the write landed is already shown in the storage row, so it is
+gone.
+
+#### `errorCode` was lost only when the worker actually threw
+
+Engine failures carry a machine-readable `errorCode`. **Ordinary failures come back as
+a `{ error, errorCode }` result**, so the code already survived the worker hop. What
+lost it was the separate path where an exception genuinely propagates. Structured clone
+drops an Error's own properties, so the worker now sends the code alongside and the
+main thread puts it back. That path is rare, but "the shape of a failure depends on
+where it ran" is not a difference worth keeping.
+
+#### CI was running 4 of the 7 suites
+
+`test/timezone.mjs` (six zones), `test/esm-smoke.mjs` (the shipped form) and
+`test/no-network.mjs` (no traffic) were written and never wired in. Each takes seconds,
+so they ride along in the job that already has a browser.
+
+**The fuzz seed is now rotated.** While it was one default seed, CI was structurally
+incapable of finding the failures that only appear under a different one — the
+`__divCfg` bug fixed in this release (an expression returning the previous answer on
+its second call) never once hit under the default and showed up on the first run of
+seed 2. It stayed green while it was broken. The seeds are fixed values (1 / 2 / 3), so
+a failing run reproduces verbatim.
+
+The jobs now have a `concurrency` group; pushing twice used to let the run whose result
+nobody wants finish anyway.
+
+**The counts are gone from ci.yml.** They read 47,451 / 53,413 — stale along with the
+note beside them saying they would go stale. They live in the generated files now.
+
+#### Only the index's preamble had stopped moving
+
+`test/INDEX.md` is generated, but the line just above the table — "suites are in the
+order they arrived (`v2` … `v73`)" — was written by hand. The table moved and that one
+line did not, so it said v73 while v75 existed. It is counted now (`v2` … `v75`,
+78 suites, 4,669 cases).
+
+#### An input with no name, and a publish with no gate
+
+The name prompt's input had no accessible name; a screen reader called it "edit text".
+It is tied to the heading and the hint now, and the two hidden file inputs got names
+too. `package.json` had no `prepublishOnly`, so it could be published without `check`
+or `lint` — and `files` was missing `CHANGELOG.en.md`.
+
 #### lint reaches 14 checks
 
 `14. Unclosed HTML` is new. `LuminaDB.html` is 1,300 lines and 500+ elements; a browser
@@ -428,6 +1012,178 @@ Instead of "put registration in one place", the guarantee is "miss it and the bu
 - The nested-quantifier check that refuses `(a+)+` is **itself a linear character scan**
   and cannot go exponential (measured 0.8–7.7ms at the 1,000-character limit). The
   measurement is now in the code.
+
+#### 61% of the screen was everything except the answer
+
+Measured at 1280x800, the result grid had **308px — 39% of the window, nine rows**.
+Above it sat the header (61), the first-run strip (51), the editor (313), the
+transaction bar (37) and the result bar (91).
+
+The editor was the largest, and it was **208px even with three lines in it**.
+Now it fits the number of lines — unless you have set a height yourself by dragging
+the splitter, in which case nothing changes. The editor does not wrap, so the number
+of lines is exactly the number of newlines: no estimating.
+
+| | Before | Now |
+|---|---|---|
+| Editor (a 3-line query) | 208px | **139px** |
+| Result bar | 91px | 75px |
+| Transaction bar | 37px | 33px |
+| Left for the result | 308px (39%) | **393px (49%)** |
+| Rows visible | 9 | **13** |
+
+There is also a **Fold the editor** button: one press folds it away for
+**62% and 17 rows**, and pressing it again restores the height it had. Setting
+*Row height* to *Tight* takes a row from 29px to 22px — **18 rows**.
+
+The splitter was an 8px hit area with a single 2px line drawn in it, which **did not
+look like something you could grab**. It is 12px now, with a longer, thicker grip.
+
+#### A footnote with three numbers, and an empty result with no lead
+
+"Showing 50 of 100 rows (500 in total)" put the rendered count, the render cap and
+the total side by side. **Two numbers at a time** is the limit now.
+
+```
+while loading:  Showing 50 of 100 rows — scroll down to load more
+at the cap:     Showing the first 100 rows (500 in total) — raise "Rows on screen" to see more
+```
+
+An empty result said only "No rows returned." That does not separate **an empty
+table** from **a condition that is too strict**, so the row count of the table the
+statement reads is now added.
+
+```
+No rows returned. users has 500 rows. Try loosening the WHERE condition.
+No rows returned. users has no rows at all. Put some data in first.
+```
+
+Column widths could be dragged, but **every reload started over**. They are
+remembered per column name. Aggregated results keep no primary key, so hovering the
+row number now describes what is in that row.
+
+The pin button showed its state through colour and label, but the button itself is
+folded inside **More ▾**, so **you had to open it to see**. While something is pinned,
+a marker appears where nothing is folded (pressing it goes straight to the diff).
+
+#### A typo always cost one failed run
+
+Whether the statement you are typing even parses was only knowable by running it.
+`SELECT`-shaped statements now go through `EXPLAIN` (which plans without reading
+rows) and the verdict appears beside the editor heading. **Anything that cannot be
+judged is not painted green** — write statements get no seal of approval, just a
+statement count.
+
+```
+SELECT * FROM ordrs        ⚠ Not readable yet   (the engine's message in the tooltip)
+SELECT * FROM orders       ✓ The syntax parses
+SELECT 1; SELECT 2;        2 statements · ✓ The syntax parses
+UPDATE t SET a = 1         (says nothing)
+```
+
+Completions appeared, but **how to accept one was written nowhere**. The suggestion
+list now carries "Tab to insert · ↑↓ to choose · Esc to close" along its foot.
+
+*Check without running* shows a query plan for `SELECT` and the affected rows for `UPDATE` /
+`DELETE`. One name, two outcomes — so the tooltip now says which one you will get.
+
+Undo said "Undo", **the same words as the editor's `Ctrl+Z` for a different thing**.
+It is "Undo the data change" now, and afterwards it says the table contents were
+rolled back and the text in the editor was left alone.
+
+#### The only data to try things with was a column of numbers
+
+Test data meant "generate dummy rows". The business-shaped CSVs in `examples/`
+(600 orders, 587 payments) were mentioned only in the README — and could not be
+fetched anyway, because this page runs under `connect-src 'none'`. **The same shape
+is now built in place**, from a fixed seed, so it is the same table every time.
+
+```sql
+-- the 13 orders with no payment (they do not match on purpose)
+SELECT s.* FROM sales s LEFT JOIN payments p ON p.order_id = s.order_id
+WHERE p.order_id IS NULL;
+```
+
+Export offered six ways (CSV, JSON, report, Markdown, TSV, INSERT) with **nothing to
+choose by**. Each now names where it is going ("Open in Excel or a spreadsheet",
+"Into a ticket, chat or review").
+
+The five tabs of the data screen were flat, so **the fact that saving was split
+across two of them** did not read. They are grouped: `Keep in: This browser / DB
+file` | `Move: Import / Export` | `Sample & test data` (import first — the order
+was backwards too).
+
+#### "Settings" alone does not tell you whether to go in
+
+The settings screen from the previous release stacked everything on one page, so
+**you had to open it to find out what was there** (on a phone the data button was
+two screens down). Tabs put three names in front of you the moment it opens.
+
+```
+Display … language, colour scheme, row height, log entry point · reset to defaults
+Data    … save / load / import / export · when the last backup was taken
+Keys    … the six you will use, and the way to the full list
+```
+
+**Anywhere you can change something, you need a way back.** *Reset display settings*
+is there for the person who made the colours unreadable and cannot remember which
+switch did it.
+
+There are 16 panels now, and the browser tab says which one is open. The **browser's
+Back button closes it** — until now Back left the page entirely, taking the
+half-written query and your place in the app with it. (Where history cannot be
+pushed, nothing changes: closing without the push would leave panels that cannot be
+closed.)
+
+The sidebar search matched tables and columns only; it matches **saved queries** now.
+53 places take `Tab`, and the first ten are the sidebar — there was a skip link to
+the editor but **no way to the results or back to the table list**, so both were added.
+
+#### A number with no denominator is not progress
+
+Saving said "Saving… (12 columns)". You could see it moving but not whether it was
+nearly done. The storage layer had been passing `(done, total)` all along and
+**the receiving side was reading only `done`** ("12 of 40 columns").
+
+The only moving thing during a long run was the elapsed second count. The worker
+(*Run in the background*) now reports after each statement: "14.2s · statement 3 of 8".
+The main thread runs synchronously and cannot repaint mid-run — the worker is the
+path built for long work, so that is where the progress comes from.
+
+Creating a table said "done" and left you to **find where it appeared in the list**.
+New and imported tables now flash once in place.
+
+#### For what cannot be undone, saying so is not enough
+
+Reset (erase everything) is outside the five-step undo — after erasing everything
+there is nowhere to go back to. That cannot change, so **the way to take a backup
+first** now sits in the confirmation itself. When the last backup was taken is shown
+there and in settings (the colour changes after seven days). Autosave lives inside
+this browser only, so it goes when the machine does.
+
+Storage crossing 80% changed colour but never said **what to do next**. It now names
+the tables taking the most room.
+
+The log window could already be resized by its corner (CSS `resize`), but **reopening
+it went back to 420x45vh**. The size is remembered. The position is remembered per
+screen width — a corner chosen on a desktop, reused on a phone, only ends up clamped
+against an edge.
+
+#### Measured, then withdrawn (8 of them)
+
+Eight of the fifty points turned out to be **already done**, or to be my own
+measurement error.
+
+| | The claim | What is actually there |
+|---|---|---|
+| 4 | The splitter position is not remembered | It is, under `luminadb_editor_height` |
+| 11 | No ellipsis when a value is cut | Cells and headers both use `truncate` |
+| 13 | Numeric and text columns look alike | Numbers are blue and right-aligned |
+| 14 | No sum for a selected range | Two cells or more gives sum / average / count |
+| 18 | No way to see which statement failed | Failed statements show ⚠ in red on their tab |
+| 22 | History is the only way back to a statement | `Ctrl + ↑ / ↓` cycles through it |
+| 38 | `Ctrl+S` gives no feedback | It raises "Saved the data to IndexedDB." |
+| 46 | The sidebar does not close on a phone | Any button inside it folds the drawer |
 
 ---
 

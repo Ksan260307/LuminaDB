@@ -62,7 +62,7 @@ It is not a replacement for SQLite. **These are the actual alternatives.**
 
 **Which is primary?** The app. The engine is published so that work done in the app can
 travel into your own code — not because using it as a library is the main idea
-([docs/API.md](docs/API.md) has a table of what exists in each).
+([docs/API.en.md](docs/API.en.md) has a table of what exists in each).
 
 ### Where to look
 
@@ -70,16 +70,31 @@ travel into your own code — not because using it as a library is the main idea
 |---|---|
 | **Get it running in 5 minutes** | [Try it](#try-it) |
 | Find your way around the screen | [Using the screen](#using-the-screen) |
-| Know what SQL works | [What SQL you can write](#what-sql-you-can-write) / [docs/SQL.md](docs/SQL.md) (all 592 examples) |
+| Know what SQL works | [What SQL you can write](#what-sql-you-can-write) / [docs/SQL.md](docs/SQL.md) (all 592 examples — JA) |
 | **Walk through real data** | [examples/](examples/README.md) (CSV → reconcile → aggregate → chart, 3 min) |
-| Embed it in your own app | [Using it from your own app](#using-it-from-your-own-app-javascript) / [docs/API.md](docs/API.md) |
-| **Decide whether to adopt it** | [docs/LIMITS.md](docs/LIMITS.md) (every limit on one page) / [What it is not for](#what-it-is-not-for) / [Differences](docs/DIVERGENCES.md) |
-| **Check the security posture first** | [SECURITY.md](SECURITY.md) (`unsafe-eval`, passing values, storage) |
-| **Size it up: speed and memory** | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) (measured, with the reasoning) |
-| Look inside the test suite | [docs/TESTING.md](docs/TESTING.md) (breakdown, runtime, **what is not covered**) |
-| Change the internals | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) / [CONTRIBUTING.md](CONTRIBUTING.md) |
-| Put it somewhere people can try | [docs/DEPLOY.md](docs/DEPLOY.md) (a live demo, and the `file://` limits) |
-| Survey the screen's features | [docs/FEATURES.md](docs/FEATURES.md) (an inventory of 15 dialogs) |
+| Embed it in your own app | [Using it from your own app](#using-it-from-your-own-app-javascript) / [docs/API.en.md](docs/API.en.md) |
+| **Decide whether to adopt it** | [docs/LIMITS.en.md](docs/LIMITS.en.md) (every limit on one page) / [What it is not for](#what-it-is-not-for) / [Differences](docs/DIVERGENCES.md) (JA) |
+| **Check the security posture first** | [SECURITY.en.md](SECURITY.en.md) (`unsafe-eval`, passing values, storage) |
+| **Size it up: speed and memory** | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) (measured, with the reasoning — JA) |
+| Look inside the test suite | [docs/TESTING.md](docs/TESTING.md) (breakdown, runtime, **what is not covered** — JA) |
+| Change the internals | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) / [CONTRIBUTING.md](CONTRIBUTING.md) (JA) |
+| Put it somewhere people can try | [docs/DEPLOY.md](docs/DEPLOY.md) (a live demo, and the `file://` limits — JA) |
+| Survey the screen's features | [docs/FEATURES.md](docs/FEATURES.md) (an inventory of 15 dialogs — JA) |
+
+### Which documents are in English
+
+The three you need in order to decide whether to adopt this are translated; the rest are
+Japanese, and marked **JA** where they are linked.
+
+| English | Japanese only |
+|---|---|
+| [README.en.md](README.en.md), [CHANGELOG.en.md](CHANGELOG.en.md) | [docs/TESTING.md](docs/TESTING.md), [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
+| [SECURITY.en.md](SECURITY.en.md) | [docs/DIVERGENCES.md](docs/DIVERGENCES.md), [docs/TYPES.md](docs/TYPES.md) |
+| [docs/LIMITS.en.md](docs/LIMITS.en.md) | [docs/SQL.md](docs/SQL.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| [docs/API.en.md](docs/API.en.md) | [docs/DEPLOY.md](docs/DEPLOY.md), [docs/FEATURES.md](docs/FEATURES.md), [CONTRIBUTING.md](CONTRIBUTING.md) |
+
+`types/luminadb.d.ts` carries the API contract in a form that does not need translating.
+
 
 ---
 
@@ -132,7 +147,7 @@ Nothing is imported until you have seen it: the **first 20 rows are shown**, and
 
 - **Encoding** — "Save as CSV" in Japanese Excel writes Shift_JIS. It is detected automatically; if the preview looks wrong, switch it.
 - **Delimiter** — comma / tab / semicolon / pipe.
-- **Column names** — headers that cannot be identifiers get `col1` … instead. Rename them freely; the **original headers are kept as column descriptions**, so the data dictionary still shows them.
+- **Column names** — headers that cannot be identifiers get `col1` … instead. Rename them freely; the **original headers are kept as column descriptions**, so the Columns screen still shows them.
 - **Types** — override the inferred type (text / number / boolean) per column.
 
 SQL dumps are imported from the same screen, and SQL / JSON export lives next to it.
@@ -174,20 +189,19 @@ ORDER BY s.order_date;
 |-------|--------------|
 | **Command palette** (`Ctrl+K`) | One search box for opening a table, saving, exporting, showing a diagram, and so on. Type `>` to list actions only. |
 | **Query workspace** | Syntax highlighting, line numbers, completion (`Tab`, labelled table / column / function with argument lists), find and replace (`Ctrl+F` / `Ctrl+H`), history (`Ctrl+↑/↓`) and formatting (`Ctrl+Shift+F`). `Ctrl+Enter` runs. A failing statement is underlined in red, and unclosed brackets are marked as you type. |
-| **Preview** (`Ctrl+Shift+E`) | Check without running: a query plan for `SELECT`, **the rows that would change** for `UPDATE` / `DELETE`. |
+| **Check without running** (in `Run ▾` / `Ctrl+Shift+E`) | Check without running: a query plan for `SELECT`, **the rows that would change** for `UPDATE` / `DELETE`. |
 | **Parameters** | Write `:name` or `?` in the SQL and input fields appear, so you can rerun with different values. Combined with saved queries, that is "the same report with a different date". |
 | **Result grid** | Numbered rows. Click a header to sort, `▾` for a column summary (NULL rate, distinct count, most common values), drag its right edge to resize. Edit cells in place, right-click to filter by a value, and **select a range to get its sum and mean** — `Ctrl+C` pastes it into a spreadsheet. |
-| **📌 / Compare** | Keep a result, then diff it row by row against the next one (added / removed / changed). |
+| **📌 / Compare** (in `More ▾`) | Pin a result, then diff it row by row against the next one (added / removed / changed). |
 | **Chart** (Grid / Chart in the result bar) | The same result as a bar, line or pie chart. Axes are guessed and can be changed. Exports to SVG / PNG. |
-| **Table tree** (left) | Tables and columns. **+ Table** creates one by choosing columns and types. The ⚙ button opens a schema editor for adding, removing, renaming and reordering columns, changing types and keys — with the equivalent `CREATE TABLE` shown before you commit. |
+| **Table tree** (left) | Tables and columns. Drag its right edge to change the width (for long table names). **+ Table** creates one by choosing columns and types. The ⚙ button opens a schema editor for adding, removing, renaming and reordering columns, changing types and keys — with the equivalent `CREATE TABLE` shown before you commit. |
 | **Pivot** | Cross-tabulate without writing SQL. Choose rows, columns and values; the generated SQL goes into the editor and runs from there. |
-| **Dictionary / ER** | **Dictionary** lists every table and column on one searchable page (types, constraints, references and `COMMENT ON` descriptions; copies as Markdown). **ER** draws the foreign-key relationships. |
+| **Columns / ER** | **Columns** lists every table and column on one searchable page (types, constraints, references and `COMMENT ON` descriptions; copies as Markdown). **ER** draws the foreign-key relationships. |
 | **Saved queries** (bottom left / `Ctrl+Shift+K`) | Keep the queries you use under a name. Unlike history they are never pushed out, and they travel inside the `.luminadb` file. |
 | **Help** | Examples by category, searchable by command name or by the SQL itself, inserted into the editor with one click. |
 | **Console** (bottom left) | A log of what ran: the SQL, row counts, timings and errors. Click a line to load that query back into the editor. Toggle with <kbd>Ctrl</kbd>+<kbd>&#96;</kbd>. |
-| **Data** (`Ctrl+Shift+D`) | Save, load, export, reset, and generate test rows. Every action states what it does, where the result lives, and whether it can be undone. |
-| **◐ (theme)** | Light, dark, or auto (follow the OS setting). Auto is the default. |
-| **JP / EN** | Display language (Japanese by default). Table names and your own data are never translated. |
+| **Data** (inside Settings / `Ctrl+Shift+D`) | Save, load, export, reset, **sample business data**, and generate test rows. Every action states what it does, where the result lives, and whether it can be undone. The sample is 600 orders and 587 payments, deliberately not matching in a few places. |
+| **⚙ Settings** (top right) | **Display** (language, colour scheme, result row height, log entry point), **Data** (the screen above, plus when the last backup was taken) and **Keys** (every shortcut; `?` opens it too). The reset-to-defaults button lives here too. |
 
 To hand a query to someone else, use **Copy a share link** in the palette. It produces a single `LuminaDB.html#sql=...` link that lands the SQL in their editor — no data travels with it, and opening it never runs anything.
 
@@ -426,7 +440,7 @@ On top of those:
 - **The shape that ships**: 32 checks through `dist/` and `index.cjs`
 - **Zero outbound traffic**, verified statically *and* while running
   (`bun test/no-network.mjs`)
-- **lint**: 14 checks aimed at the accidents this no-build layout invites
+- **lint**: 15 checks aimed at the accidents this no-build layout invites
 
 The whole thing takes **about two minutes**.
 
@@ -578,7 +592,7 @@ Worth knowing before you commit to it. The full list is in [docs/DIVERGENCES.md]
 - **Integers beyond 2^53.** Values are IEEE-754 doubles, so they cannot be held exactly (writing one raises a warning). Keep identifiers of that size in a `TEXT` column.
 
 Implicit conversion, NULL handling and the `COLLATE` list are in [docs/TYPES.md](docs/TYPES.md);
-**every limit on one page** is [docs/LIMITS.md](docs/LIMITS.md).
+**every limit on one page** is [docs/LIMITS.en.md](docs/LIMITS.en.md).
 
 ### How much data (measured)
 
@@ -609,7 +623,7 @@ numbers fits a million rows in roughly 100MB.
   it, and there is no backup. Keep the exported file somewhere else.
 - **Several people writing at once.** The design assumes one browser.
 - **A screen where untrusted people write SQL** — unless read-only is locked with
-  `{ lock: true }` ([SECURITY.md](SECURITY.md)).
+  `{ lock: true }` ([SECURITY.en.md](SECURITY.en.md)).
 - Embedding in a page that forbids `'unsafe-eval'` (expressions go through `new Function`).
 
 ---

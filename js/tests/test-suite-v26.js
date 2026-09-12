@@ -403,9 +403,14 @@
         return tabEls().length === before - 1;
       });
       fn('V26Tab setQueryValue updates the active tab', () => {
+        // 名前は「動詞＋対象の表」で作る。対象の表が無い文（SELECT 1 AS one、
+        // PRAGMA ... など）は動詞だけになっていたので、**そういう札を 3 枚開くと
+        // 全部「SELECT」**で見分けが付かなかった。動詞の後ろを少し添える。
+        // ここで見ているのは「中身と札が連動すること」なので、
+        // 名前の作り方が変わっても意味は変わらない
         setQueryValue('SELECT 1 AS one');
         const act = tabs.find(t => t.id === activeTabId);
-        return act.sql === 'SELECT 1 AS one' && act.name === 'SELECT';
+        return act.sql === 'SELECT 1 AS one' && act.name === 'SELECT 1 AS one';
       });
 
       // ============================================================

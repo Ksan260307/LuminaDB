@@ -194,15 +194,15 @@
         val('V37D CUBE(' + k1 + ', ' + k2 + ') sums stay consistent',
             "SELECT s FROM (SELECT " + k1 + " AS x, " + k2 + " AS y, SUM(a) AS s FROM v37_t " +
             "GROUP BY CUBE(" + k1 + ", " + k2 + ")) z WHERE x IS NULL AND y IS NULL", sum(ROW, r => r.a));
-        val('V37D GROUPING() marks the total row of ROLLUP(' + k1 + ')',
+        val('V37D GROUPING() marks the total row of ROLLUP(' + k1 + ') [' + k1 + ',' + k2 + ']',
             "SELECT COUNT(*) FROM (SELECT " + k1 + ", GROUPING(" + k1 + ") AS gflag, COUNT(*) FROM v37_t " +
             "GROUP BY ROLLUP(" + k1 + ")) z WHERE gflag = 1", 1);
-        val('V37D WITH ROLLUP over ' + k1 + ' matches ROLLUP()',
+        val('V37D WITH ROLLUP over ' + k1 + ' matches ROLLUP() [' + k1 + ',' + k2 + ']',
             "SELECT COUNT(*) FROM (SELECT " + k1 + ", COUNT(*) FROM v37_t GROUP BY " + k1 + " WITH ROLLUP) z", n1 + 1);
         val('V37D GROUPING_ID over (' + k1 + ', ' + k2 + ') in CUBE',
             "SELECT COUNT(DISTINCT gid) FROM (SELECT GROUPING_ID(" + k1 + ", " + k2 + ") AS gid FROM v37_t " +
             "GROUP BY CUBE(" + k1 + ", " + k2 + ")) z", 4);
-        val('V37D GROUPING SETS of the pair and the empty set',
+        val('V37D GROUPING SETS of (' + k1 + ', ' + k2 + ') and the empty set',
             "SELECT COUNT(*) FROM (SELECT " + k1 + ", " + k2 + ", COUNT(*) FROM v37_t " +
             "GROUP BY GROUPING SETS ((" + k1 + ", " + k2 + "), ())) z", npair + 1);
       });

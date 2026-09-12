@@ -1,0 +1,76 @@
+{
+  "name": "luminadb",
+  "version": "2.0.0",
+  "description": "Build-free in-memory SQL database engine that runs entirely in the browser, with a Node/Bun entry point",
+  "type": "module",
+  "license": "MIT",
+  "author": "Ksan",
+  "main": "./index.cjs",
+  "module": "./index.mjs",
+  "types": "./types/luminadb.d.ts",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./types/luminadb.d.ts",
+      "import": "./dist/luminadb.mjs",
+      "require": "./index.cjs",
+      "default": "./dist/luminadb.mjs"
+    },
+    "./min": {
+      "types": "./types/luminadb.d.ts",
+      "import": "./dist/luminadb.min.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "index.cjs",
+    "LICENSE",
+    "README.md",
+    "README.en.md",
+    "SECURITY.md",
+    "SECURITY.en.md",
+    "CHANGELOG.md",
+    "CHANGELOG.en.md",
+    "docs/",
+    "dist/",
+    "types/"
+  ],
+  "scripts": {
+    "prepublishOnly": "bun run check && bun run lint",
+    "test": "bun test/browser-test.mjs",
+    "test:sql": "bun test/run-suite.mjs all",
+    "test:fuzz": "bun test/fuzz.mjs",
+    "test:esm": "bun test/esm-smoke.mjs",
+    "test:tz": "bun test/timezone.mjs",
+    "test:net": "bun test/no-network.mjs",
+    "bench": "bun tools/bench.mjs",
+    "screenshot": "bun tools/screenshot.mjs",
+    "docs:sql": "bun tools/sql-reference.mjs",
+    "build": "bun tools/build-esm.mjs && bun tools/build-min.mjs",
+    "build:css": "bun tools/build-tailwind.mjs && bun tools/build-dark.mjs",
+    "check:esm": "bun tools/build-esm.mjs --check && bun tools/build-min.mjs --check",
+    "check:css": "bun tools/build-tailwind.mjs --check && bun tools/build-dark.mjs --check",
+    "check:version": "bun tools/stamp-assets.mjs --check",
+    "check:index": "bun tools/test-index.mjs --check",
+    "check:sql": "bun tools/sql-reference.mjs --check",
+    "test:cross": "bun test/cross-browser.mjs",
+    "check": "bun run check:esm && bun run check:css && bun run check:version && bun run check:index && bun run check:sql",
+    "lint": "bun tools/lint.mjs",
+    "sri": "bun tools/sri.mjs",
+    "coverage": "bun tools/coverage.mjs",
+    "i18n:prune": "bun tools/i18n-prune.mjs"
+  },
+  "keywords": [
+    "sql",
+    "database",
+    "in-memory",
+    "browser",
+    "indexeddb",
+    "no-build",
+    "columnar"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

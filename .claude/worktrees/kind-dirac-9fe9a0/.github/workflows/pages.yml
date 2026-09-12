@@ -1,0 +1,73 @@
+name: Pages
+
+# 公開デモを GitHub Pages へ出す。
+#
+# **既定では動きません。** リポジトリの Settings → Pages で
+# 「Source: GitHub Actions」を選ぶまで、この仕事は失敗するか何もしません。
+# 出したくない場合は、このファイルを消してください。
+#
+# 何を出すか
+# ----------
+# 画面が動くのに必要なものだけ（HTML / js / css）。検査も道具も生成物も入れません。
+# 出したものは **同じコミットの中身そのまま**で、デモ用の細工はしません
+# （デモで動くものと、手元で開くものが違っては意味がないため）。
+#
+# 出したあとに
+# ------------
+# README の「公開デモ」の行に URL を書いてください。
+# https://<ユーザー名>.github.io/<リポジトリ名>/ になります。
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 出すものを集める
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      # 生成物がソースとずれたまま公開しない。デモが古い挙動を見せるのは
+      # 「動くものを見せる」目的そのものを裏切る
+      - run: bun run check
+      - name: 画面が動くのに要るものだけを集める
+        run: |
+          mkdir -p _site
+          cp LuminaDB.html _site/index.html
+          cp -r js _site/js
+          cp -r css _site/css
+          # 検査スイートも入れる。デモの来訪者がその場で 53,519 件を回せる
+          # （「通っています」を自分で確かめられるのは、文章より強い）。
+          # 抜くと js/tests/manifest.js が 404 になる（画面は動くが、404 を出す
+          # デモは「動くものを見せる」目的にそぐわない）
+          # 業務データの例は、デモから取り込めるように置いておく
+          mkdir -p _site/examples
+          cp examples/*.csv _site/examples/
+          cp examples/README.md _site/examples/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: 公開する
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

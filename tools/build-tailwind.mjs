@@ -206,6 +206,8 @@ const NOT_TAILWIND = new Set([
     'metric-cell',
     'col-pk', 'col-resizer', 'col-stat-top', 'col-type-select', 'col-uq',
     'column-insert-btn', 'copy-cmd-btn', 'dataPane', 'dataTabBtn', 'dict-table-btn',
+    // 設定の札とペイン（データ画面の dataPane / dataTabBtn と同じ作り）
+    'settingsPane', 'settingsTabBtn',
     'filtered',   // メトリクスの種別名（setRowsMetricKind の引数）。クラス名ではない
     'truncates',  // 英語の文言（'Excel truncates the cell there.'）に出る語。クラス名ではない
     'lumina-busy',  // ワーカー実行中に結果領域へ付ける自前のクラス（LuminaDB.html の <style>）

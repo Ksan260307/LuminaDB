@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v8] - v1.7 機能追加の回帰テスト
+    // [Test Suite v8] - 集約の FILTER 句・生成列・ウィンドウ関数・SQL の整形
     //   1. V8Filter: 集計の FILTER (WHERE ...) 句
     //   2. V8Gen   : GENERATE_SERIES() テーブル関数
     //   3. V8Win   : named window（WINDOW w AS (...) / OVER w）

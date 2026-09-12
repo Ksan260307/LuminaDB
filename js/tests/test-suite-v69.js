@@ -177,7 +177,7 @@
       // B. LIMIT の打ち切り
       //    打ち切れる形と打ち切れない形で、答えが変わらないこと
       // ============================================================
-      t('B fixture', () => {
+      t('V69 B fixture', () => {
         drop('v69_big');
         q("CREATE TABLE v69_big (id INT PRIMARY KEY, g INT, s TEXT)");
         q("INSERT INTO v69_big SELECT n, n % 7, 'x' || (n % 11) FROM GENERATE_SERIES(1, 500) AS x(n)");

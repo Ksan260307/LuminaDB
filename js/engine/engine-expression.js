@@ -2388,7 +2388,10 @@
                   const semi = shown.replace(/'(?:[^']|'')*'/g, '').replace(/--[^\n]*/g, '').replace(/;\s*$/, '');
                   const tail = semi.indexOf(';') !== -1
                       ? ` It looks like more than one statement was passed — executeQuery() runs a single statement; use LuminaDB.exec(script) for several.`
-                      : '';
+                      // 次に多いのが句のキーワードの打ち間違い。`SELECT * FORM users` は
+                      // ここへ落ちて「式が壊れています」としか言われなかった。
+                      // 打ち間違えた語は目の前にあるので、拾って言う
+                      : (this._clauseTypoHint ? this._clauseTypoHint(shown.replace(/^[*\s]+/, '')) : '');
                   throw new Error(`Malformed expression: ${shown.slice(0, 120)} — check for unbalanced parentheses, an unclosed quote, or a missing operand.${tail}`);
               }
               throw e;

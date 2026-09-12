@@ -1,5 +1,5 @@
     // ============================================================================
-    // [Test Suite v7] - v1.6 機能追加の回帰テスト
+    // [Test Suite v7] - 左辺に関数を置く比較・PREPARE・QUALIFY・シーケンス・エスケープ
     //   1. V7Lhs : LIKE / BETWEEN / IN / REGEXP の式（関数呼び出し）左辺
     //   2. V7Esc : LIKE ... ESCAPE
     //   3. V7Fn  : SHA1 / SUBSTR / OCTET_LENGTH / BIT_LENGTH / UNHEX / DATE_TRUNC /

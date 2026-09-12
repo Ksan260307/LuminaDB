@@ -5,61 +5,16 @@
     //   3. postMessage          : iframe / 別ウィンドウからのクエリ受付
     // ============================================================================
 
-    // プレースホルダを安全なリテラルへ置換する（文字列リテラル内は無視）。
-    //   - 配列       : '?' を順番にバインドする
-    //   - オブジェクト: ':name' / '@name' を名前でバインドする
-    function bindQueryParams(sql, params) {
-        if (params == null) return sql;
-        const isNamed = !Array.isArray(params) && typeof params === 'object' && !(params instanceof Date);
-        if (!isNamed && params.length === 0) return sql;
-        const toLiteral = (v) => {
-            if (v === null || v === undefined) return 'NULL';
-            if (typeof v === 'number') {
-                if (!isFinite(v)) throw new Error('Cannot bind non-finite number parameter.');
-                return String(v);
-            }
-            if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
-            if (v instanceof Date) return `DATE('${v.toISOString().replace('T', ' ').slice(0, 19)}')`;
-            return `'${String(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-        };
-        let out = '';
-        let inStr = null;
-        let idx = 0;
-        for (let p = 0; p < sql.length; p++) {
-            const ch = sql[p];
-            if (inStr) {
-                // バックスラッシュエスケープは次の1文字ごと取り込む
-                // （'\\' の直後の引用符を「エスケープ済み」と誤認して文字列が閉じなくなるのを防ぐ）
-                if (ch === '\\') {
-                    out += ch;
-                    if (p + 1 < sql.length) { out += sql[p + 1]; p++; }
-                    continue;
-                }
-                out += ch;
-                if (ch === inStr) inStr = null;
-                continue;
-            }
-            if (ch === "'" || ch === '"') { inStr = ch; out += ch; continue; }
-            if (!isNamed && ch === '?') {
-                if (idx >= params.length) throw new Error(`Parameter binding failed: placeholder #${idx + 1} has no value.`);
-                out += toLiteral(params[idx++]);
-                continue;
-            }
-            if (isNamed && (ch === ':' || ch === '@')) {
-                const nm = sql.slice(p).match(/^[:@]([a-zA-Z_][a-zA-Z0-9_]*)/);
-                if (nm) {
-                    const key = nm[1];
-                    if (!(key in params)) throw new Error(`Parameter binding failed: no value for named parameter '${ch}${key}'.`);
-                    out += toLiteral(params[key]);
-                    p += nm[0].length - 1;
-                    continue;
-                }
-            }
-            out += ch;
-        }
-        if (!isNamed && idx < params.length) throw new Error(`Parameter binding failed: ${params.length} values given but only ${idx} placeholders found.`);
-        return out;
-    }
+    // プレースホルダの置換は、エンジン側（js/engine/engine-params.js）に 1 本だけ置く。
+    //
+    // ここに複製を持っていたので、エスケープの実装が 2 つある状態になり、
+    // しかも npm から使う人にはこちらが届かなかった（api.js は ESM ビルドに
+    // 入っていない）。実装を 1 本にして、両方から同じものを呼ぶ
+    const bindQueryParams = (sql, params) => luminaBindParams(sql, params);
+
+    // 画面へ出る文言は i18n を通す。i18n.js より後に読まれる保証はあるが、
+    // ライブラリとして単体で読まれることもあるので居ないときは原文を返す
+    const apiT = (ja, ...args) => (typeof i18nT === 'function') ? i18nT(ja, ...args) : ja;
 
     // オブジェクトCRUDヘルパー共用: 識別子検証 / WHERE句の組み立て
     const _validIdent = (s) => typeof s === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s);
@@ -87,6 +42,44 @@
         }
         if (field !== '' || row.length > 0) { row.push(field); rows.push(row); }
         return rows.filter(r => !(r.length === 1 && r[0] === ''));
+    }
+
+    // ------------------------------------------------------------------
+    // 区切り文字の見当付け
+    //
+    // これが無かったあいだ、`importCSV` / `inspectCSVHeader` はカンマ決め打ちで、
+    // **ドイツ語・フランス語ロケールの Excel が書く `;` の CSV**（それと TSV、
+    // 縦棒区切り）は 1 列に潰れていた。しかも潰れた 1 列を `usable: true` と
+    // 返すので、呼び手が確かめても緑に見える。画面側には判定があり、
+    // API 側だけ無い——同じ入力で結果が違う、という状態だった。
+    //
+    // 数えるだけの判定は騙される。`id,note` の本文に `"a;b;c"` が入っていれば
+    // `;` のほうが多く出てくるが、区切りはカンマである。**候補ごとに実際に
+    // 解析して**、
+    //   ・見出しが 2 列以上に割れる
+    //   ・データ行の列数が見出しと揃う（過半数）
+    // の両方を満たすものだけを採る。引用符はパーサが見てくれる。
+    //
+    // データ行が無い（見出しだけ）ときは、揃うも揃わないも無いので見出しだけで決める。
+    // 同点はカンマ優先（候補の並び順が優先順位）
+    const CSV_DELIMS = [',', ';', '\t', '|'];
+    const CSV_DETECT_ROWS = 20;
+    function detectCsvDelimiter(text) {
+        let best = ',', bestCols = 1;
+        for (const d of CSV_DELIMS) {
+            let rows;
+            try { rows = parseCsv(String(text), d); } catch (e) { continue; }
+            if (rows.length === 0) continue;
+            const head = rows[0].length;
+            if (head < 2 || head <= bestCols) continue;
+            const data = rows.slice(1, CSV_DETECT_ROWS);
+            if (data.length) {
+                const agree = data.filter(r => r.length === head).length;
+                if (agree * 2 <= data.length) continue;   // 本文が見出しと揃わない
+            }
+            best = d; bestCols = head;
+        }
+        return best;
     }
 
     // where の演算子オブジェクト（{gt: 30, lte: 50} 等）で使えるキー → SQL演算子
@@ -233,6 +226,11 @@
             return this._writeRows('REPLACE INTO', table, rows);
         },
 
+        // 1 文へ詰め込む値の最大文字数。
+        // エンジンの受け付ける文は 1,000,000 文字までなので、表名・列名の分と
+        // 余白を見て 80% を目安にする。ここを超える行数は複数文へ分ける
+        _MAX_VALUES_CHARS: 800000,
+
         _writeRows(verb, table, rows) {
             if (!_validIdent(table)) return { error: 'Invalid table name.' };
             const list = Array.isArray(rows) ? rows : [rows];
@@ -250,13 +248,95 @@
             }
             if (cols.length === 0) return { error: 'Row object has no columns.' };
             if (!cols.every(_validIdent)) return { error: 'Invalid column name.' };
-            const params = [];
-            const groups = list.map(r => {
-                cols.forEach(c => params.push(r[c] === undefined ? null : r[c]));
-                return `(${cols.map(() => '?').join(', ')})`;
+
+            // ------------------------------------------------------------------
+            // 行数に応じて複数の文へ分ける。
+            //
+            // 以前は全行を 1 本の INSERT に畳んでいたため、プレースホルダの
+            // 並び `(?, ?, ?), (?, ?, ?), ...` が 100 万文字の上限に達し、
+            //   3 列で約 90,900 行 / 10 列で約 31,200 行 / 40 列で約 8,200 行
+            // を超えると `Query too long` で丸ごと失敗していた。
+            // CSV 取り込み（importCSV → insert）も同じ天井を持っていて、
+            // 1MB 程度の CSV が「クエリが長すぎる」という、取り込みとは
+            // 関係の無い文言で拒否されていた。
+            // ------------------------------------------------------------------
+            // 長さは **バインド後** で見ること。query() は '?' を実際の値の
+            // リテラルへ置き換えてから文を組み立てるので、プレースホルダの数で
+            // 区切ると、値の長い表で結局 100 万文字を超える
+            const litLen = (v) => {
+                if (v === null || v === undefined) return 4;             // NULL
+                if (typeof v === 'number') return String(v).length;
+                if (typeof v === 'boolean') return v ? 4 : 5;
+                if (v instanceof Date) return 30;                        // DATE('....')
+                const t = String(v);
+                // ' と \ は 2 文字へ膨らむ。前後の引用符で +2
+                let extra = 0;
+                for (let i = 0; i < t.length; i++) {
+                    const c = t.charCodeAt(i);
+                    if (c === 39 || c === 92) extra++;
+                }
+                return t.length + extra + 2;
+            };
+            const group = `(${cols.map(() => '?').join(', ')})`;
+            const head = `${verb} ${table} (${cols.join(', ')}) VALUES `;
+            const sep = group.length - cols.length + 2;   // 括弧・カンマ・", " の固定分
+            const runChunk = (slice) => {
+                const params = [];
+                for (const r of slice) {
+                    for (const c of cols) params.push(r[c] === undefined ? null : r[c]);
+                }
+                return this.query(head + Array(slice.length).fill(group).join(', '), params);
+            };
+
+            // 各行のバインド後の長さを積み上げて、上限に届く手前で切る
+            const budget = this._MAX_VALUES_CHARS;
+            const chunks = [];
+            let start = 0, acc = 0;
+            for (let i = 0; i < list.length; i++) {
+                let rowLen = sep;
+                for (const c of cols) rowLen += litLen(list[i][c]);
+                // 1 行だけで上限を超える場合はその 1 行で 1 文にする（分けようがない）
+                if (acc > 0 && acc + rowLen > budget) { chunks.push([start, i]); start = i; acc = 0; }
+                acc += rowLen;
+            }
+            chunks.push([start, list.length]);
+
+            if (chunks.length === 1) return runChunk(list);
+
+            // 複数文になるときは、途中で転んで半端に入るのを避けるため 1 つの
+            // トランザクションで包む（1 文だったころの「全部入るか、何も入らないか」を保つ）。
+            // 呼び出し側が既にトランザクション中なら、そちらに任せて何も足さない
+            const ownTx = !db.inTransaction;
+            if (ownTx) {
+                const b = db.executeQuery('BEGIN');
+                if (b.error) return b;
+                this._ownsTx = true;
+            }
+            let written = 0, last = null;
+            try {
+                for (const [from, to] of chunks) {
+                    last = runChunk(list.slice(from, to));
+                    if (last.error) {
+                        if (ownTx) { db.executeQuery('ROLLBACK'); this._ownsTx = false; }
+                        return last;
+                    }
+                    written += to - from;
+                }
+            } catch (e) {
+                if (ownTx) { db.executeQuery('ROLLBACK'); this._ownsTx = false; }
+                return { error: e.message };
+            }
+            if (ownTx) {
+                const c = db.executeQuery('COMMIT');
+                this._ownsTx = false;
+                if (c.error) return { error: c.error };
+            }
+            // 戻り値の形は 1 文のときと揃える（最後の結果に合計件数を載せる）
+            return Object.assign({}, last, {
+                data: [{ Result: 'Success', Message: db._rowsMsg(written, verb === 'INSERT INTO' ? 'inserted' : 'replaced') }],
+                scannedRows: written,
+                rows: written
             });
-            const sql = `${verb} ${table} (${cols.join(', ')}) VALUES ${groups.join(', ')}`;
-            return this.query(sql, params);
         },
 
         // SHOW STATUS をオブジェクト形式で返す（result.status.version 等でアクセス）
@@ -433,14 +513,35 @@
         csv(sql, params) {
             const data = this.rows(sql, params);
             if (data.length === 0) return '';
+            // 表計算の数式として実行されうる値を無害化する。
+            // 判定は画面側と同じ規則（js/ui/data-io.js の csvNeedsFormulaGuard を参照）。
+            // API は単体でも使われるので、同じ条件をここにも持つ
             const esc = (v) => {
                 if (v === null || v === undefined) return '';
-                const s = String(v);
-                return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+                let s = String(v);
+                const numeric = typeof v === 'number' || typeof v === 'boolean'
+                    || /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s);
+                if (!numeric && /^[=+\-@\t\r]/.test(s)) s = '\t' + s;
+                return /[",\n\r\t]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
             };
             const cols = Object.keys(data[0]);
             const lines = [cols.map(esc).join(',')];
             data.forEach(row => lines.push(cols.map(c => esc(row[c])).join(',')));
+            // タブ・CR・LF 以外の C0 制御文字（CHAR(0) などで作れる）は、CSV としては
+            // 表せない。Excel は NUL でセルを切り、他の道具は行ごと落とす。
+            // 値は書き換えず、直前の文の警告として置く（SHOW WARNINGS で読める）
+            // eslint-disable-next-line no-control-regex
+            const ctrl = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+            let n = 0;
+            data.forEach(row => cols.forEach(c => {
+                const v = row[c];
+                if (typeof v === 'string' && ctrl.test(v)) n++;
+            }));
+            if (n > 0 && db && db._warn) {
+                db._warn('CSV_CONTROL_CHARS',
+                    `${n} cell(s) contain a control character (from CHAR(0) and friends). `
+                    + `CSV cannot carry it: Excel truncates the cell there and other tools drop the row.`);
+            }
             return lines.join('\n');
         },
 
@@ -575,6 +676,15 @@
             db.readOnly = !!flag;
             db.readOnlyLocked = !!flag && !!(opts && opts.lock);
             this._emit('readonly', { readOnly: db.readOnly, locked: db.readOnlyLocked });
+            // 画面の印を更新する。SQL 経由（SET read_only = ON）でしか呼ばれていなかったので、
+            // ホストアプリがここで錠を掛けても状態バーには何も出ていなかった
+            if (typeof window !== 'undefined' && typeof window.refreshReadOnlyBadge === 'function') {
+                try { window.refreshReadOnlyBadge(); } catch (e) { /* 画面がまだ無ければ次回に任せる */ }
+            }
+            // 走っているワーカーの写しにも同じ錠を掛ける（掛からないと写しの上で書けてしまう）
+            if (this.worker && this.worker.running && this.worker.running()) {
+                try { this.worker.readOnly(db.readOnly, { lock: db.readOnlyLocked }); } catch (e) { /* 落ちても本体の設定は効く */ }
+            }
             return db.readOnly;
         },
 
@@ -761,11 +871,15 @@
         // --- バックアップ（完全な状態をファイル 1 個で往復させる） ---
         backup() { return serializeBackup(db.exportForIDB()); },
         download(filename) { return downloadBackup(filename); },
+        // 控えのファイルは人づてに渡る＝信頼できない入力。名前が使えない表が
+        // 1 つでもあれば**丸ごと断る**（復元は DB を置き換える操作なので、
+        // 一部だけ入れるほうが危ない。断ってもファイルは手元に残る）
         restoreBackup(text) {
             let dump;
             try { dump = parseBackup(text); } catch (e) { return { error: e.message }; }
             if (db.inTransaction) return { error: 'Cannot restore a backup while a transaction is active.' };
-            db.importFromIDB(dump);
+            try { db.importFromIDB(dump, { strict: true }); }
+            catch (e) { return { error: e.message, errorCode: 'INVALID_BACKUP' }; }
             if (typeof renderTree === 'function') renderTree();
             if (typeof triggerAutoSave === 'function') triggerAutoSave();
             this._emit('change', { sql: 'RESTORE BACKUP' });
@@ -825,46 +939,168 @@
             return flag === undefined ? setAutoReload(undefined) : setAutoReload(flag);
         },
 
-        // --- CSV 取り込み（RFC 4180。File / fetch のテキストをそのまま渡せる） ---
+        // 区切り文字の見当付け。画面側（js/ui/csv-import.js）も同じものを呼ぶ。
+        // 判定を 2 つ持つと「画面では読めるのに API では 1 列に潰れる」が起きる
+        _detectCsvDelimiter(text) { return detectCsvDelimiter(text); },
+
+        // ヘッダー 1 つを識別子へ均す。この方言の識別子は [A-Za-z0-9_] だけなので、
+        // 日本語のヘッダーは丸ごと落ちて空文字になる（呼ぶ側がそれを見て別名を割り当てる）
+        _csvIdent(h) {
+            // 大小文字は落とさない。エンジンは照合を小文字で行うが、書かれた綴りは
+            // 覚えていて、`SELECT *` や書き出しではそのまま返す。
+            // ここで潰すと `OrderID` の CSV を取り込んで書き出したときに
+            // `orderid` になって返る（往復で見出しが変わる）
+            return String(h).trim().replace(/[^A-Za-z0-9_]/g, '_').replace(/^_+|_+$/g, '');
+        },
+
+        // CSV のヘッダー行を読んで「そのまま列名に使えるか」を返す。
+        //
+        // 取り込み画面はこれを使って、使えないヘッダーにだけ別名（col1…）を宛てる。
+        // 以前はここが `importCSV` の中に埋まっていて、日本語のヘッダーが
+        // 全部 '_' に潰れた結果 **Duplicate column names** という
+        // 実態とずれたエラーで弾かれていた（重複ではなく、使える文字が 1 つも無い）
+        //   -> { headers: [原文], names: [提案], usable: [bool], duplicated: [bool] }
+        inspectCSVHeader(text, opts) {
+            opts = opts || {};
+            // 指定が無ければ見当を付ける（既定をカンマ決め打ちにしない）
+            const auto = opts.delimiter === undefined || opts.delimiter === null || opts.delimiter === 'auto';
+            const delim = auto ? detectCsvDelimiter(text) : String(opts.delimiter);
+            const rows = parseCsv(String(text), delim);
+            if (rows.length === 0) return { error: 'CSV is empty.' };
+            const headers = (opts.header === false ? rows[0].map((_, i) => '') : rows[0]).map(h => String(h == null ? '' : h));
+            const raw = headers.map(h => this._csvIdent(h));
+            const usable = raw.map(n => _validIdent(n));
+            // 使えるものはそのまま、使えないものだけ位置で名付ける。
+            // 重複は後ろへ連番を足して解消する（片方だけ落とすと列がずれる）
+            const seen = Object.create(null);
+            const names = raw.map((n, i) => {
+                let base = usable[i] ? n : 'col' + (i + 1);
+                let out = base, k = 2;
+                // 重複の判定は大小文字を無視する（列名の照合が小文字で行われるため）
+                while (seen[out.toLowerCase()]) out = base + '_' + (k++);
+                seen[out.toLowerCase()] = true;
+                return out;
+            });
+            const counts = Object.create(null);
+            raw.forEach(n => { const k = n.toLowerCase(); counts[k] = (counts[k] || 0) + 1; });
+            // 区切りを指定されていて 1 列にしかならないとき、別の候補なら割れるなら
+            // それを添える。「1 列に潰れているのに usable: true」で終わらせない
+            const cols = rows.length ? rows[0].length : 0;
+            let hint = null;
+            if (cols < 2) {
+                const guess = detectCsvDelimiter(text);
+                if (guess !== delim) hint = guess;
+            }
+            return {
+                headers, names, usable,
+                duplicated: raw.map(n => n !== '' && counts[n.toLowerCase()] > 1),
+                columns: cols,
+                rows: rows.length - (opts.header === false ? 0 : 1),
+                delimiter: delim,
+                delimiterDetected: auto,
+                delimiterHint: hint
+            };
+        },
+
+    
+
+    // --- CSV 取り込み（RFC 4180。File / fetch のテキストをそのまま渡せる） ---
         //   LuminaDB.importCSV(text, 'sales', { create: true })
-        // opts: { create, header (既定 true), delimiter (既定 ','), replace, types }
+        // opts: { create, header (既定 true), delimiter (既定 ','), replace, columns, types }
+        //   columns … ヘッダーの代わりに使う列名の配列（日本語ヘッダーの CSV 用）
+        //   types   … 列ごとの型の指定。配列（columns と同じ並び）か { 列名: 型 }。
+        //             指定が無い列だけ中身から推定する
         importCSV(text, table, opts) {
             if (typeof text !== 'string') return { error: 'importCSV() requires the CSV text as a string.' };
             if (!_validIdent(table)) return { error: 'Invalid table name.' };
             opts = opts || {};
-            const delim = String(opts.delimiter || ',');
+            const delim = (opts.delimiter === undefined || opts.delimiter === null || opts.delimiter === 'auto')
+                ? detectCsvDelimiter(text) : String(opts.delimiter);
             if (delim.length !== 1) return { error: 'delimiter must be a single character.' };
             const rowsRaw = parseCsv(text, delim);
             if (rowsRaw.length === 0) return { error: 'CSV is empty.' };
             const header = opts.header !== false;
+            // 見出し行は下で shift() して捨てるので、先に控えておく
+            // （エラー文で「何と書いてあったか」を見せるのに要る）
+            const headerRow = header ? (rowsRaw[0] || []).slice() : [];
             let cols;
-            if (header) {
-                cols = rowsRaw[0].map(h => String(h).trim().toLowerCase().replace(/[^a-z0-9_]/g, '_'));
+            if (Array.isArray(opts.columns) && opts.columns.length) {
+                // 呼ぶ側が列名を決めている（画面の割り当て）。ヘッダー行は読み飛ばすだけ
+                cols = opts.columns.map(String);
+                if (header) rowsRaw.shift();
+            } else if (header) {
+                cols = rowsRaw[0].map(h => this._csvIdent(h));
                 rowsRaw.shift();
             } else {
                 cols = rowsRaw[0].map((_, i) => 'column' + (i + 1));
             }
-            if (cols.length === 0 || !cols.every(_validIdent)) return { error: 'Cannot derive valid column names from the CSV header.' };
-            if (new Set(cols).size !== cols.length) return { error: 'Duplicate column names in the CSV header.' };
-            // 値の型は列ごとに推定する（全行が数値なら数値、真偽なら真偽、空欄は NULL）
+            if (cols.length === 0) return { error: 'Cannot derive valid column names from the CSV header.' };
+            // 何が悪いのかを名指しする。'Duplicate column names' としか出ないと、
+            // 「日本語のヘッダーはそもそも識別子にならない」ことに辿り着けない
+            const bad = cols.map((n, i) => [n, i]).filter(([n]) => !_validIdent(n));
+            if (bad.length) {
+                // 日本語の見出しは 1 文字も残らないので `column 1 gives ''` と出ていた。
+                // 空文字を見せられても何を直せばよいか判らないうえ、**同じ入力に対して
+                // inspectCSVHeader は `col1` という使える名前を返している**ので、
+                // 呼ぶ側から見ると 2 つの窓口が食い違って見えた。
+                // 元の見出しと、こちらが用意できる代わりの名前を両方見せる
+                const suggest = this.inspectCSVHeader(text, opts);
+                const alt = (suggest && Array.isArray(suggest.names)) ? suggest.names : null;
+                return { error: `Cannot use the CSV header as column names: `
+                    + bad.slice(0, 3).map(([n, i]) => {
+                        const raw = headerRow[i] !== undefined ? String(headerRow[i]) : '';
+                        return `column ${i + 1} is ${raw === '' ? '(empty)' : `'${raw}'`}`;
+                    }).join(', ')
+                    + `. LuminaDB identifiers may contain only letters, digits and underscores. `
+                    + (alt ? `Pass { columns: ${JSON.stringify(alt)} } to use generated names, or ` : `Pass `)
+                    + `{ columns: [...] } to name them yourself.` };
+            }
+            // 重複は大小文字を無視して見る（列名の照合が小文字で行われるため、
+            // 'ID' と 'id' は同じ列になる）
+            if (new Set(cols.map(c => c.toLowerCase())).size !== cols.length) {
+                return { error: 'Duplicate column names in the CSV header (names are compared without case).' };
+            }
+            // 値の型は列ごとに推定する（全行が数値なら数値、真偽なら真偽、空欄は NULL）。
+            // opts.types で指定された列は推定を飛ばす
+            const wanted = Array.isArray(opts.types)
+                ? (i) => opts.types[i]
+                : (i) => (opts.types && typeof opts.types === 'object') ? opts.types[cols[i]] : undefined;
+            const ALLOWED = { TEXT: 1, FLOAT: 1, INTEGER: 1, BOOLEAN: 1, DATE: 1 };
             const isNum = (v) => v !== '' && !isNaN(Number(v));
             const isBool = (v) => /^(true|false)$/i.test(v);
+            // 日付・整数として扱う書き方。エンジンの __date_parse が受ける形に合わせる。
+            // これを見ていなかったので、Excel の CSV は日付列が TEXT のまま入り、
+            // `ORDER BY` が文字列順（`2026/1/6` が `2026/02/10` の後ろ）になっていた
+            const isDate = (v) => /^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{1,2}(?::\d{1,2}(?:\.\d{1,3})?)?)?$/.test(String(v).trim());
+            const isInt = (v) => /^[+-]?\d+$/.test(String(v).trim());
             const kinds = cols.map((_, i) => {
-                let num = true, bool = true, seen = false;
+                const forced = wanted(i) === undefined ? undefined : String(wanted(i)).toUpperCase();
+                if (forced && ALLOWED[forced]) return forced;
+                let num = true, int = true, bool = true, date = true, seen = false;
                 for (const r of rowsRaw) {
                     const v = r[i];
                     if (v === undefined || v === '') continue;
                     seen = true;
                     if (!isNum(v)) num = false;
+                    if (!isInt(v)) int = false;
                     if (!isBool(v)) bool = false;
-                    if (!num && !bool) break;
+                    if (!isDate(v)) date = false;
+                    if (!num && !bool && !date) break;
                 }
-                return !seen ? 'TEXT' : (num ? 'FLOAT' : (bool ? 'BOOLEAN' : 'TEXT'));
+                if (!seen) return 'TEXT';
+                if (date) return 'DATE';
+                if (num) return int ? 'INTEGER' : 'FLOAT';
+                return bool ? 'BOOLEAN' : 'TEXT';
             });
             const conv = (v, k) => {
                 if (v === undefined || v === '') return null;
                 if (k === 'FLOAT') return Number(v);
+                // 整数として取り込むと決めた列は、小数点以下を落とさず数値のまま渡す
+                // （'1.5' を INTEGER 指定したときに 1 へ丸めると、黙って値が変わる）
+                if (k === 'INTEGER') return isNum(v) ? Number(v) : v;
                 if (k === 'BOOLEAN') return /^true$/i.test(v);
+                // DATE 列は文字列のまま渡す。日付として読めない値を勝手に捨てず、
+                // 列の型検査に判断させる（読めない行があれば取り込みが止まって判る）
                 return v;
             };
             const exists = !!db.tables[String(table).toLowerCase()];
@@ -942,6 +1178,8 @@
         //   await LuminaDB.worker.pull();                    // 書き込んだ場合は書き戻す
         worker: {
             _w: null, _seq: 0, _pending: null, url: 'js/worker/lumina-worker.js',
+            // 差し替えると、複数文の実行中に { done, total } を受け取れる
+            onProgress: null,
             supported() { return typeof Worker !== 'undefined'; },
             running() { return !!this._w; },
             start(url) {
@@ -951,14 +1189,28 @@
                 return new Promise((resolve, reject) => {
                     let w;
                     try { w = new Worker(url || this.url); }
-                    catch (e) { reject(new Error(`Failed to start the worker (${e.message}). file:// では Worker を起動できません。ローカルサーバー経由で開いてください。`)); return; }
+                    catch (e) { reject(new Error(apiT('Worker を起動できませんでした（{0}）。file:// では Worker を使えないので、ローカルサーバー経由で開いてください。', e.message))); return; }
                     self2._pending = new Map();
                     w.onmessage = (e) => {
                         const m = e.data || {};
+                        // 進み具合の便り。答えではないので待ち行列から外さない
+                        if (m.progress) {
+                            if (typeof self2.onProgress === 'function') {
+                                try { self2.onProgress(m.progress); } catch (err) { /* 表示の失敗で実行を止めない */ }
+                            }
+                            return;
+                        }
                         const p = self2._pending.get(m.id);
                         if (!p) return;
                         self2._pending.delete(m.id);
-                        if (m.ok) p.resolve(m.result); else p.reject(new Error(m.error));
+                        if (m.ok) { p.resolve(m.result); }
+                        else {
+                            // 構造化複製では Error の独自プロパティは渡らないので、
+                            // ワーカーが別に載せてきた errorCode をここで付け直す
+                            const e = new Error(m.error);
+                            if (m.errorCode) e.errorCode = m.errorCode;
+                            p.reject(e);
+                        }
                     };
                     w.onerror = (e) => {
                         const err = new Error(`Worker error: ${e.message || 'failed to load'}`);
@@ -989,13 +1241,88 @@
                 });
             },
             // メインスレッドの現在の状態をワーカーへ複製する
-            sync() { return this._call('sync', { dump: db.exportForIDB() }); },
+            // ワーカーが持っているのは **メインスレッドの複製** で、sync() を呼んだ
+            // 時点の写しでしかない。ここを黙って使わせると 2 つの事故が起きる:
+            //
+            //   1. 古い写しから答える。メインで 1 行足した直後に worker.query() を
+            //      呼ぶと、その行の無い結果が「正しい答え」として返る。
+            //   2. 書き込みが消える。worker.exec('INSERT ...') は Success を返すが、
+            //      書かれるのはワーカー側の複製で、pull() を呼ばなければ捨てられる。
+            //
+            // 画面側は dbStateSignature() で 1 を、_isReadOnlyStatement で 2 を防いで
+            // いたが、公開 API には同じ守りが無かった。ここに置いて両方から効かせる。
+            _syncedAt: null,
+            // ワーカー側にだけ在る変更があるか。true のあいだは自動同期しない
+            // （同期はメインの写しで上書きするので、その変更を消してしまう）
+            _dirty: false,
+            // いまのメインスレッドの状態を表す短い指紋（表名・行数・変更世代）
+            _signature() {
+                const parts = [];
+                for (const name of Object.keys(db.tables).sort()) {
+                    if (name.startsWith('__tmp_')) continue;
+                    const t = db.tables[name];
+                    parts.push(name + ':' + t.rowCount + ':' + (t.version || 0));
+                }
+                // 表だけでは足りない。セッション（0 除算の設定・ユーザー変数・
+                // 外部キー検査）を変えても指紋が動かないと、_ensureFresh は
+                // 「写しは新しい」と判断して**古い設定のまま**答えてしまう
+                parts.push('@' + db.divisionByZero + ':' + (db.fkChecksEnabled ? 1 : 0)
+                    + ':' + Object.keys(db.userVars || {}).sort().map(k => k + '=' + db.userVars[k]).join(','));
+                return parts.join('|');
+            },
+            // 写しが古ければ取り直す。呼ぶ側が sync() を覚えていなくてよいように
+            _ensureFresh() {
+                // ワーカーだけが持っている変更があるなら、上書きしてはいけない。
+                // 呼ぶ側が pull() か sync() を明示するまで、この写しを使い続ける
+                if (this._dirty) return Promise.resolve(false);
+                const sig = this._signature();
+                if (sig === this._syncedAt) return Promise.resolve(false);
+                return this.sync().then(() => { this._syncedAt = sig; return true; });
+            },
+            sync() {
+                const sig = this._signature();
+                const self2 = this;
+                // 上限と読み取り専用は、写しと一緒に運ぶ。
+                //
+                // これが無かったので、
+                //   ・statement_timeout がワーカーへ伝わらず、重いクエリを
+                //     逃がした先だけが無制限だった（実測: 6 万行の自己結合が 45 秒で返らない）
+                //   ・LuminaDB.readOnly(true, { lock: true }) を掛けても
+                //     ワーカーの写しは書き込み可能なままだった
+                // ワーカーは重いクエリのための逃げ場なので、上限がいちばん要る場所でもある。
+                //
+                // 上限と読み取り専用のほかに、**セッション**も運ぶ。ここが抜けていて
+                // `SET division_by_zero = error` した後に worker.query('SELECT 7/0') を
+                // 呼ぶと、本体はエラー・ワーカーは NULL という差が出ていた
+                // （ユーザー変数 @name と FOREIGN_KEY_CHECKS も同じ）
+                return this._call('sync', { dump: db.exportForIDB() })
+                    .then(r => self2._call('timeout', { ms: db.statementTimeoutMs })
+                        .then(() => self2._call('readOnly', { value: !!db.readOnly, locked: !!db.readOnlyLocked }))
+                        .then(() => self2._call('session', { session: {
+                            divisionByZero: db.divisionByZero,
+                            fkChecksEnabled: db.fkChecksEnabled,
+                            userVars: Object.assign({}, db.userVars),
+                            sessionSettings: Object.assign({}, db.sessionSettings)
+                        } }))
+                        .then(() => r))
+                    .then(r => { self2._syncedAt = sig; self2._dirty = false; return r; });
+            },
             // ワーカー側の状態をメインスレッドへ書き戻す
             pull() {
                 const self2 = this;
                 return this._call('dump', {}).then(dump => {
                     if (db.inTransaction) throw new Error('Cannot pull into the main thread while a transaction is active.');
+                    // 読み取り専用の本体へ書き戻さない。
+                    // pull() は SQL を通らないので readOnly の検査に当たらず、
+                    // 「SQL からは解除できない」はずの錠を回り込めていた
+                    if (db.readOnly) {
+                        throw new Error('Cannot pull into the main thread: the database is read-only'
+                            + (db.readOnlyLocked ? ' and locked by the host application' : '')
+                            + '. Turn read-only off first.');
+                    }
                     db.importFromIDB(dump);
+                    self2._syncedAt = self2._signature();
+                    self2._dirty = false;
                     if (typeof renderTree === 'function') renderTree();
                     if (typeof triggerAutoSave === 'function') triggerAutoSave();
                     LuminaDB._emit('change', { sql: 'WORKER PULL' });
@@ -1005,15 +1332,63 @@
             query(sql, params) {
                 let bound;
                 try { bound = bindQueryParams(sql, params); } catch (e) { return Promise.reject(new Error(e.message)); }
-                return this._call('query', { sql: bound });
+                const self2 = this;
+                // exec と同じ理由で、query も書き込みを断る。
+                // ガードを exec にだけ付けていたので、
+                //   await LuminaDB.worker.query('DELETE FROM users')  ->  10 rows deleted.
+                // が素通りしていた（本体が読み取り専用で錠が掛かっていても）
+                if (!db._isReadOnlyStatement(bound)) {
+                    return Promise.reject(new Error(
+                        'worker.query() runs read-only statements. The worker holds a copy, so a write here '
+                        + 'is lost unless you call worker.pull(). Use worker.exec(sql, { allowWrites: true }) '
+                        + 'if that is what you want, or run the statement on the main thread.'));
+                }
+                // 古い写しから答えない。変わっていなければ何も送らないので、
+                // 続けて呼んでも余計な転送は起きない
+                return this._ensureFresh().then(() => self2._call('query', { sql: bound }));
             },
-            exec(script) { return this._call('exec', { sql: String(script) }); },
+            // 書き込みは既定で断る。
+            //
+            // 通したいときは exec(sql, { allowWrites: true }) と明示し、
+            // **必ず pull() で書き戻す**こと。書き戻さなければその変更は消える
+            exec(script, opts) {
+                const sql = String(script);
+                const allow = !!(opts && opts.allowWrites);
+                // 本体が読み取り専用なら、写しの上でも書かせない
+                // （書けても pull() できないので、できることは「消える変更」だけ）
+                if (db.readOnly) {
+                    let w = [];
+                    try { w = db.splitStatements(sql).filter(st => !db._isReadOnlyStatement(st)); } catch (e) { w = [sql]; }
+                    if (w.length > 0) {
+                        return Promise.reject(new Error('Database is in read-only mode: this statement is not allowed (worker included).'));
+                    }
+                }
+                if (!allow) {
+                    let writes = [];
+                    try {
+                        writes = db.splitStatements(sql).filter(st => !db._isReadOnlyStatement(st));
+                    } catch (e) { writes = [sql]; }
+                    if (writes.length > 0) {
+                        return Promise.reject(new Error(
+                            'worker.exec() refuses writes by default: the worker holds a copy, so the change '
+                            + 'would be lost unless you call worker.pull() afterwards. '
+                            + 'Pass { allowWrites: true } and then pull(), or run the statement on the main thread.'));
+                    }
+                }
+                const self2 = this;
+                return this._ensureFresh().then(() => self2._call('exec', { sql })).then(r => {
+                    // 書き込みを通したなら、以降の自動同期を止める（消さないため）。
+                    // メインへ反映するには pull()、捨てるには sync() か reset()
+                    if (allow) self2._dirty = true;
+                    return r;
+                });
+            },
             rows(sql, params) {
                 return this.query(sql, params).then(r => { if (r.error) throw new Error(r.error); return r.data; });
             },
             timeout(ms) { return this._call('timeout', { ms }); },
-            readOnly(v) { return this._call('readOnly', { value: !!v }); },
-            reset() { return this._call('reset', {}); },
+            readOnly(v, opts) { return this._call('readOnly', { value: !!v, locked: !!(opts && opts.lock) }); },
+            reset() { const s2 = this; return this._call('reset', {}).then(r => { s2._dirty = false; s2._syncedAt = null; return r; }); },
             tables() { return this._call('tables', {}); }
         }
     };
@@ -1082,5 +1457,16 @@
         const result = LuminaDB.query(msg.sql, msg.params);
         const reply = { type: 'luminadb:result', id: msg.id !== undefined ? msg.id : null, result };
         const target = e.source || window;
-        target.postMessage(reply, (e.origin && e.origin !== 'null') ? e.origin : '*');
+        // 返信先は必ず問い合わせ元のオリジンへ。
+        //
+        // 以前は origin が 'null'（sandbox iframe や file://）のときだけ '*' で
+        // 返していた。結果セットが、同じ文脈で聞いている**別の誰か**にも届く。
+        // null オリジンは指定して送れないので、その場合は
+        // MessagePort（e.ports[0]）があればそこへ返し、無ければ返さない。
+        // 「返せないときは黙る」ほうが、全員に配るより安全
+        if (e.origin && e.origin !== 'null') {
+            target.postMessage(reply, e.origin);
+        } else if (e.ports && e.ports[0]) {
+            e.ports[0].postMessage(reply);
+        }
     });

@@ -13,15 +13,17 @@
 // プロトコル: { id, op, ... } を受け、{ id, ok, result } / { id, ok:false, error } を返す
 // ============================================================================
 importScripts(
-    '../engine/table.js',
-    '../engine/engine-core.js',
-    '../engine/engine-expression.js',
-    '../engine/engine-subquery.js',
-    '../engine/engine-select.js',
-    '../engine/engine-dml.js',
-    '../engine/engine-ddl.js',
-    '../engine/engine-transaction.js',
-    '../engine/engine-io.js'
+    '../engine/table.js?v=71cd72',
+    '../engine/engine-params.js?v=a0fb02',
+    '../engine/engine-core.js?v=9f067f',
+    '../engine/engine-expr-lib.js?v=aec36b',
+    '../engine/engine-expression.js?v=33b490',
+    '../engine/engine-subquery.js?v=d74f00',
+    '../engine/engine-select.js?v=12e1fc',
+    '../engine/engine-dml.js?v=ab84f3',
+    '../engine/engine-ddl.js?v=a79e35',
+    '../engine/engine-transaction.js?v=6a3436',
+    '../engine/engine-io.js?v=116889'
 );
 
 // eslint-disable-next-line no-undef
@@ -30,8 +32,13 @@ let wdb = new DatabaseEngine();
 const OPS = {
     // 単文クエリ。メインスレッドと同じ { data, executionTime, scannedRows } を返す
     query: (m) => wdb.executeQuery(String(m.sql)),
-    // 複数文スクリプト
-    exec: (m) => wdb.executeScript(String(m.sql)),
+    // 複数文スクリプト。
+    // 1 文終えるごとに進み具合を送る（id を添えて、答えとは別の便りとして送る）。
+    // メインスレッドは同期で走るので途中の描き直しができない——
+    // 長い実行のために用意した道がこちらなので、進み具合もこちらから出す
+    exec: (m) => wdb.executeScript(String(m.sql), (done, total) => {
+        self.postMessage({ id: m.id, progress: { done, total } });
+    }),
     // メインスレッドの状態を丸ごと受け取る（構造化複製で TypedArray もそのまま渡る）
     sync: (m) => { wdb.importFromIDB(m.dump); return { tables: Object.keys(wdb.tables).length }; },
     // ワーカー側の状態をメインスレッドへ返す
@@ -41,7 +48,39 @@ const OPS = {
     tables: () => wdb.executeQuery('SHOW TABLES'),
     // 文単位タイムアウト（ワーカー側にも独立して設定できる）
     timeout: (m) => { wdb.statementTimeoutMs = Math.max(0, Math.trunc(Number(m.ms) || 0)); return { timeout: wdb.statementTimeoutMs }; },
-    readOnly: (m) => { wdb.readOnly = !!m.value; return { readOnly: wdb.readOnly }; },
+    // 読み取り専用は、錠（SQL からは解除できない）も一緒に受け取る。
+    // メイン側が LuminaDB.readOnly(true, { lock: true }) を掛けているのに
+    // ワーカーの写しだけ書き込み可能、という抜けを塞ぐ
+    readOnly: (m) => {
+        wdb.readOnly = !!m.value;
+        wdb.readOnlyLocked = !!m.locked;
+        return { readOnly: wdb.readOnly, locked: wdb.readOnlyLocked };
+    },
+    // セッションを受け取る。
+    //
+    // これが無かったあいだ、sync() は**表だけ**を送っていた。ワーカーは
+    // 新しい DatabaseEngine なので設定は既定のまま——つまり
+    //
+    //   SET division_by_zero = error して SELECT 7/0
+    //     本体   … エラー（DIVISION_BY_ZERO）
+    //     ワーカー … NULL          ← 同じ問い合わせ・違う答え
+    //   SET @greeting = 'hi' して SELECT @greeting
+    //     本体   … 'hi'
+    //     ワーカー … NULL
+    //
+    // 画面には「ワーカーで実行」のボタンがある。押すと答えが変わる、という状態だった
+    session: (m) => {
+        const s = m.session || {};
+        if (typeof s.divisionByZero === 'string') wdb.divisionByZero = s.divisionByZero;
+        if (typeof s.fkChecksEnabled === 'boolean') wdb.fkChecksEnabled = s.fkChecksEnabled;
+        wdb.userVars = Object.assign(Object.create(null), s.userVars || {});
+        wdb.sessionSettings = Object.assign(Object.create(null), s.sessionSettings || {});
+        return {
+            divisionByZero: wdb.divisionByZero,
+            fkChecksEnabled: wdb.fkChecksEnabled,
+            userVars: Object.keys(wdb.userVars).length
+        };
+    },
     ping: () => ({ pong: true, version: (typeof LUMINA_VERSION !== 'undefined' ? LUMINA_VERSION : '?') })
 };
 
@@ -56,6 +95,12 @@ self.onmessage = (e) => {
         const result = OPS[m.op](m);
         self.postMessage({ id, ok: true, result });
     } catch (err) {
-        self.postMessage({ id, ok: false, error: err && err.message ? err.message : String(err) });
+        // errorCode も一緒に返す。ここで落とすと、同じ失敗でも
+        // **本体で実行したときだけ機械が読める印が付く**という差になる
+        self.postMessage({
+            id, ok: false,
+            error: err && err.message ? err.message : String(err),
+            errorCode: (err && err.errorCode) || undefined
+        });
     }
 };

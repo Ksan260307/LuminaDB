@@ -195,7 +195,10 @@
             check: r => r.data[0].c === AGES.filter(a => a >= 20 + i && a <= 29 + i).length
         })),
         ...Array.from({length: 10}).map((_, i) => ({
-            name: `XCplx Gen: Join Amount >= ${i % 5}`,
+            // 名前に i % 5 を使うと 10 回まわして 5 通りしか出ず、
+            // 同じ名前が 2 つずつできる。失敗の報告は名前しか出さないので、
+            // どちらのことか判らなくなる（Meta: test names are unique が見ている）
+            name: `XCplx Gen: Join Amount >= ${i % 5} (#${i})`,
             sql: `SELECT COUNT(*) AS c FROM orders o JOIN users u ON o.user_id = u.id WHERE o.amount >= ${i % 5}`,
             check: r => r.data[0].c === OAMOUNTS.filter(a => a >= i % 5).length
         })),

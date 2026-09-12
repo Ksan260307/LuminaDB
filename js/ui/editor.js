@@ -346,6 +346,15 @@
                 + (d.hint ? `<span class="text-[11px] opacity-70 truncate ml-auto">${escapeHtml(d.hint)}</span>` : '')
                 + `</div>`;
         }).join('');
+        // 確定のしかたは**画面のどこにも書いていなかった**。
+        // Tab で入る・↑↓ で選ぶ・Esc で閉じる、を候補の足元に置く。
+        // 箱は縦に流れるので、下端へ貼り付けて常に見えるようにする
+        els.suggestBox.insertAdjacentHTML('beforeend',
+            `<div class="sticky bottom-0 bg-gray-50 border-t border-gray-200 px-3 py-1 text-[11px] text-gray-500 flex gap-3">`
+            + `<span>${escapeHtml(i18nT('Tab で入れる'))}</span>`
+            + `<span>${escapeHtml(i18nT('↑↓ で選ぶ'))}</span>`
+            + `<span>${escapeHtml(i18nT('Esc で閉じる'))}</span>`
+            + `</div>`);
         if (suggestIndex >= 0) els.query.setAttribute('aria-activedescendant', `suggestOpt${suggestIndex}`);
         else els.query.removeAttribute('aria-activedescendant');
     }
@@ -641,15 +650,17 @@
     // 結合・別名・並べ替え・件数制限がひと目で判る短さにしてある。
     // 別名は英語のままにする（英語表示の利用者にも同じ例が読めるように）。
     // 言語に合わせるのは先頭の案内だけ
+    // 初回に入っている 1 文。
+    //
+    // ここは長らく 3 表の JOIN だった。動く見本としては良いが、**初めて開いた人が
+    // 最初に読む 6 行**としては重い（別名・ON・2 つの JOIN を一度に読ませる）。
+    // 簡単な 1 文にして、JOIN の見本は初回の帯の「見本で試す」へ移した。
+    // そちらは押せば実行まで進むので、読む前に動くものが見られる
     function firstRunSql() {
         return [
-            i18nT('-- 実行（Ctrl + Enter）で結果が出ます。表をクリックしても中身を見られます。'),
-            'SELECT u.name AS customer, p.name AS product, o.amount AS qty',
-            'FROM orders o',
-            '  JOIN users u    ON u.id = o.user_id',
-            '  JOIN products p ON p.id = o.product_id',
-            'ORDER BY o.order_id',
-            'LIMIT 10;'
+            i18nT('-- 実行（Ctrl + Enter）で、下に結果が出ます。'),
+            i18nT('-- 左の一覧から表をクリックすると、その表がここに入ります。'),
+            'SELECT * FROM orders;'
         ].join('\n');
     }
 
@@ -678,7 +689,11 @@
         const direct = t.match(/^(?:update|merge\s+into|merge)\s+([a-zA-Z_][a-zA-Z0-9_]*)/i);
         const kw = direct ? null : t.match(/\b(?:from|into|table|view|index)\s+([a-zA-Z_][a-zA-Z0-9_]*)/i);
         const target = direct ? direct[1] : (kw ? kw[1] : null);
-        return (target ? `${verb} ${target}` : verb).slice(0, 22);
+        if (target) return `${verb} ${target}`.slice(0, 22);
+        // 対象の表が無い文（`SELECT 1 + 1`、`PRAGMA ...` など）は動詞だけになり、
+        // 3 枚並ぶと全部「SELECT」になっていた。動詞の後ろを少し添える
+        const rest = t.slice(verb.length).trim();
+        return (rest ? `${verb} ${rest}` : verb).slice(0, 22);
     }
 
     const activeTab = () => tabs.find(t => t.id === activeTabId) || null;
@@ -731,6 +746,8 @@
     // 名前を決め直すのは「区切りがついたとき」— 実行・タブ切替・離脱・
     // プログラムからの流し込み — に限る
     function syncActiveTab(rename = true) {
+        // 札ごとに行数が違う。切り替えたら編集欄の高さも合わせ直す
+        if (typeof luminaAutoFitEditor === 'function') setTimeout(luminaAutoFitEditor, 0);
         const t = activeTab();
         if (!t) return;
         t.sql = els.query.value;
@@ -1241,11 +1258,11 @@
             splitter.setAttribute('aria-valuemin', String(MIN));
             splitter.setAttribute('aria-valuemax', String(MAXH()));
             splitter.setAttribute('aria-valuenow', String(Math.round(h)));
-            splitter.setAttribute('aria-valuetext', i18nT('編集欄の高さ {0} ピクセル', Math.round(h)));
+            splitter.setAttribute('aria-valuetext', i18nT('入力欄の高さ {0} ピクセル', Math.round(h)));
         };
         const apply = (h) => { box.style.height = clamp(h) + 'px'; describe(clamp(h)); };
-        splitter.setAttribute('aria-label', i18nT('編集欄と結果の境界。上下キーで高さを変えられます'));
-        splitter.setAttribute('title', i18nT('ドラッグ、または上下キーで編集欄の高さを変える（ダブルクリックで既定へ戻す）'));
+        splitter.setAttribute('aria-label', i18nT('入力欄と結果の境界。上下キーで高さを変えられます'));
+        splitter.setAttribute('title', i18nT('ドラッグ、または上下キーで入力欄の高さを変える（ダブルクリックで既定へ戻す）'));
         splitter.setAttribute('aria-controls', 'editorBox');
         describe(box.getBoundingClientRect().height);
         // 起動時に前回の高さを戻す（localStorage が使えない環境でも落ちないように）
@@ -1282,6 +1299,8 @@
         splitter.addEventListener('dblclick', () => {
             box.style.height = '';
             try { localStorage.removeItem(KEY); } catch (err) { /* 何もしない */ }
+            // 覚えていた高さを捨てたので、中身に合わせるほうへ戻る
+            if (typeof luminaAutoFitEditor === 'function') luminaAutoFitEditor();
             describe(box.getBoundingClientRect().height);
         });
         // キーボードでも操作できるようにする（矢印で 16px ずつ）
@@ -1292,6 +1311,94 @@
             apply(cur + (ev.key === 'ArrowDown' ? 16 : -16));
             try { localStorage.setItem(KEY, String(parseInt(box.style.height, 10) || MIN)); } catch (err) { /* 保存できなくても動作は続く */ }
         });
+    })();
+
+    // ============================================================================
+    // 編集欄の高さを中身に合わせる / 畳んで結果を広げる
+    //
+    // 1280x800 の実測で、結果が見えていたのは 308px（画面の 39%）だけだった。
+    // 上に積まれているもののうち、いちばん大きいのが編集欄の 208px で、
+    // **中身が 3 行でも 208px** だった（clamp(11rem, 26vh, 20rem) の固定）。
+    //
+    // 自分で高さを決めた人（つまみを動かした人）はそのまま。
+    // 決めていない人だけ、行数に合わせる。本文は white-space: pre で
+    // 折り返さないので、行数は改行の数そのもの——見積もりが要らない
+    // ============================================================================
+    (function initEditorAutoFit() {
+        const box = document.getElementById('editorBox');
+        const ta = document.getElementById('queryInput');
+        if (!box || !ta) return;
+        const KEY = 'luminadb_editor_height';
+        const MIN_LINES = 5;           // これ以下には縮めない（書き始める場所が要る）
+        // CSS が与えている既定の高さ。**inline style を入れる前に**測る
+        const cssDefault = Math.round(box.getBoundingClientRect().height) || 208;
+
+        const manual = () => {
+            try { return !isNaN(parseInt(localStorage.getItem(KEY) || '', 10)); } catch (e) { return false; }
+        };
+        function contentHeight() {
+            const cs = getComputedStyle(ta);
+            let lh = parseFloat(cs.lineHeight);
+            if (!lh || isNaN(lh)) lh = parseFloat(cs.fontSize) * 1.5;
+            const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+            const lines = Math.max(MIN_LINES, String(ta.value || '').split('\n').length);
+            // 横に長い行があると横スクロールバーが 1 本出る。そのぶんを足しておく
+            const bar = ta.scrollWidth > ta.clientWidth ? 16 : 0;
+            return Math.ceil(lines * lh + pad + 2 + bar);
+        }
+        let collapsed = false;
+        function autoFit() {
+            if (collapsed || manual()) return;
+            const h = Math.min(cssDefault, contentHeight());
+            box.style.height = h + 'px';
+        }
+        window.luminaAutoFitEditor = autoFit;
+        window.luminaEditorAutoFitOn = () => !collapsed && !manual();
+
+        // 打つたびに当て直す。行数が変わったときだけ書き込む（毎打鍵の reflow を避ける）
+        let lastLines = -1;
+        ta.addEventListener('input', () => {
+            const n = String(ta.value || '').split('\n').length;
+            if (n === lastLines) return;
+            lastLines = n;
+            autoFit();
+        });
+        // 札を切り替えたときや、外から読み込んだときにも当てる
+        window.addEventListener('resize', autoFit);
+
+        // --- 畳んで結果を広げる ------------------------------------------
+        //
+        // 長い結果を読んでいるあいだ、書いた SQL は読み返す必要がない。
+        // 畳む前の高さは覚えておいて、もう一度押したら戻す
+        const btn = document.getElementById('collapseEditorBtn');
+        let before = null;
+        function setCollapsed(on) {
+            collapsed = !!on;
+            if (collapsed) {
+                before = Math.round(box.getBoundingClientRect().height);
+                box.style.height = '2.25rem';
+                box.dataset.collapsed = '1';
+            } else {
+                delete box.dataset.collapsed;
+                if (before) box.style.height = before + 'px';
+                else box.style.height = '';
+                autoFit();
+            }
+            if (btn) {
+                btn.setAttribute('aria-pressed', collapsed ? 'true' : 'false');
+                // 名前は「いま押すと何が起きるか」。動くのは入力欄なので、
+                // 動くもののほうを言う（前は「⤢ 結果を広く」で、
+                // 結果の表示件数が増えるとも読めた）
+                btn.textContent = collapsed ? i18nT('⤢ 入力欄を開く') : i18nT('⤢ 入力欄を畳む');
+                btn.title = collapsed ? i18nT('入力欄を元の高さへ戻す') : i18nT('入力欄を畳んで、結果の表を広く見る');
+            }
+        }
+        if (btn) btn.addEventListener('click', () => setCollapsed(!collapsed));
+        window.luminaCollapseEditor = setCollapsed;
+        window.luminaEditorCollapsed = () => collapsed;
+
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', autoFit);
+        else autoFit();
     })();
 
     // 検査（test-suite-v72）と query-runner から触るための入口。

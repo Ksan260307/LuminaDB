@@ -4,7 +4,64 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>LuminaDB</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- タブのアイコン。外部ファイルを足さずに済むよう SVG を data: で埋める
+       （favicon.ico への 404 が毎回 1 本出ていた。file:// でも同じものが出る） -->
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Cellipse cx='16' cy='10' rx='9' ry='3.5' fill='%23fff'/%3E%3Cpath d='M7 10v12c0 1.9 4 3.5 9 3.5s9-1.6 9-3.5V10' fill='none' stroke='%23fff' stroke-width='2.4'/%3E%3Cpath d='M7 16c0 1.9 4 3.5 9 3.5s9-1.6 9-3.5' fill='none' stroke='%23fff' stroke-width='2.4'/%3E%3C/svg%3E">
+  <meta name="description" content="ブラウザで開くだけで使える SQL データベース。インストールもサーバーも不要で、データは外に出ません。">
+  <!-- 「外へ一切通信しない」を、口約束からブラウザが強制する規則にする。
+       製品コードには fetch / XMLHttpRequest / WebSocket / sendBeacon が 1 つも無いので、
+       connect-src 'none' をそのまま宣言できる（開発時に足したつもりのない通信が
+       混ざったら、ここで止まって気づける）。
+       画像は CSV / SQL から data: で作った図を出すため data: を許す。
+       'unsafe-eval' が要るのは、式の評価が SQL を JS へ組み立てて
+       new Function で実行する作りだから（js/engine/engine-expression.js）。
+       ここを外したい場合はその評価器を作り直すことになる（AST 化と同じ話）。
+
+       インライン script のハッシュ（sha256-…）は bun tools/stamp-assets.mjs が振る。
+       手で直さないこと（インライン script を 1 文字直すと値が変わる。
+       bun run check がずれを見つける）。以前は unsafe-inline と書いてあり、
+       注入されたスクリプトも同じ資格で走る状態だった。
+
+       frame-ancestors は meta では無視される（HTTP ヘッダー専用）。書いてあると
+       毎回コンソールへエラーが出るだけなので置かない。埋め込みを禁じたいときは
+       配る側が X-Frame-Options / CSP ヘッダーで指定する。
+       file:// で開くと CSP のいくつかは効かないが、その場合も害はない -->
+  <meta http-equiv="Content-Security-Policy" content="
+    default-src 'self';
+    script-src 'self' 'unsafe-eval' 'sha256-yKuQaqsG2ukNO0qlE7rYZcDz0qDEWatSwUaxkTISMWQ=' 'sha256-PXOSbsazCybUck9uyTXVWPOmnt5FNpxTPLu1axQNfao=' 'sha256-HZdKaC7g8NxxWkkq7/HC67M6rggmwIqynj+x0P1QiFE=';
+    style-src 'self' 'unsafe-inline';
+    img-src 'self' data: blob:;
+    font-src 'self';
+    connect-src 'none';
+    form-action 'none';
+    worker-src 'self';
+    base-uri 'none';
+    object-src 'none'">
+  <!-- Tailwind は生成済みの CSS を同梱する（CDN の JIT を実行時に呼ばない）。
+       作り直しは bun tools/build-tailwind.mjs。新しいユーティリティクラスを
+       使い始めたら回し直すこと（回さないとその要素だけ素のまま表示される） -->
+  <link rel="stylesheet" href="css/tailwind.css?v=79162b">
+  <!-- 暗い配色。tailwind.css の色付き規則を機械的に写した層で、
+       すべての規則が :root[data-theme="dark"] を前置してある。
+       作り直しは bun tools/build-dark.mjs（網もブラウザも要らない） -->
+  <link rel="stylesheet" href="css/dark.css?v=36648f">
+  <script>
+    // 配色を **最初の描画より前**に決める。
+    //
+    // js/ui/theme.js は body の後に読まれるので、そこで初めて属性を立てると
+    // 暗い配色を選んでいる人に「真っ白な画面が 1 フレーム」見える（起動のたびに
+    // 目を焼く）。localStorage を読むだけの数行なので、ここに置いて先に当てる。
+    // 選択肢は auto / light / dark の 3 つで、既定の auto は OS の設定に従う
+    (function () {
+      var pref = 'auto';
+      try { var s = localStorage.getItem('luminadb_theme'); if (s === 'light' || s === 'dark' || s === 'auto') pref = s; }
+      catch (e) { /* プライベートモード等では既定のまま */ }
+      var dark = pref === 'dark' || (pref === 'auto'
+          && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme-pref', pref);
+    })();
+  </script>
   <style>
     /* ------------------------------------------------------------------
        Tailwind CDN が読めなかったときの最低限のフォールバック。
@@ -39,10 +96,252 @@
     .hl-string { color: #15803d; } /* Green */
     .hl-number { color: #b45309; } /* Amber/Orange */
 
+    /* ------------------------------------------------------------------
+       暗い配色で、生成物（css/dark.css）が面倒を見ない部分。
+       あちらは Tailwind のユーティリティ規則を写しただけなので、
+       この <style> に直接書いてある色は自分で対にする必要がある。
+       書き忘れると「そこだけ明るいまま」になる（エディタの色分けが
+       白地前提のまま暗い面に載ると、緑と橙がほとんど読めなくなる）
+       ------------------------------------------------------------------ */
+    :root[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #39414d; }
+    :root[data-theme="dark"] ::-webkit-scrollbar-thumb:hover { background: #4d5765; }
+    :root[data-theme="dark"] .hl-keyword { color: #d2a8ff; }
+    :root[data-theme="dark"] .hl-string { color: #7ee787; }
+    :root[data-theme="dark"] .hl-number { color: #ffa657; }
+    :root[data-theme="dark"] #tailwindWarning { background: #3a2d10; color: #f0c674; border-bottom-color: #6b5416; }
+    :root[data-theme="dark"] #sidebarBackdrop { background: rgba(1, 4, 9, .65); }
+    :root[data-theme="dark"] :focus-visible { outline-color: #58a6ff; }
+    /* 素の HTML へ落ちたとき（スタイルシートが読めなかったとき）の下地。
+       ここを塗らないと、暗い配色を選んでいる人には白地に白文字が出る */
+    html[data-theme="dark"][data-nocss="1"] body { background: #0d1117; color: #e6edf3; }
+
+    /* 列幅を変えるつまみ。列見出しの右端の境界そのものに重ねる。
+       当たり判定が細いと掴めないので、見た目より少し広く取る（7px）。
+       掴んでいる間だけ色を出して、いまどの境界を動かしているかを示す */
+    .col-resizer {
+      position: absolute; top: 0; right: 0; width: 7px; height: 100%;
+      cursor: col-resize; user-select: none; touch-action: none; z-index: 1;
+    }
+    .col-resizer:hover, .col-resizer.is-dragging { background: rgba(37, 99, 235, .35); }
+    :root[data-theme="dark"] .col-resizer:hover,
+    :root[data-theme="dark"] .col-resizer.is-dragging { background: rgba(88, 166, 255, .45); }
+
+    /* 直接編集できるセルは、そう見えるようにする。
+       これまで手掛かりはバッジの「編集可: users」だけで、
+       ダブルクリックできることを知っている人しか使えなかった。
+       常時強調すると表が読みにくくなるので、指を乗せたときだけ出す */
+    td[data-editable] { cursor: cell; }
+    td[data-editable]:hover {
+      background: rgba(37, 99, 235, .06);
+      box-shadow: inset 0 0 0 1px rgba(37, 99, 235, .35);
+    }
+    :root[data-theme="dark"] td[data-editable]:hover {
+      background: rgba(88, 166, 255, .10);
+      box-shadow: inset 0 0 0 1px rgba(88, 166, 255, .40);
+    }
+
+    /* 行番号の溝。本文（textarea / 色分け層）と同じ字送りにすること。
+       ずれると「37 行目」が指す行が 1 行ずれる */
+    #editorGutter {
+      font-family: ui-monospace, monospace;
+      font-size: 0.875rem;
+      line-height: 1.5;
+      padding: 1rem 0.5rem 1rem 0;
+      white-space: pre;
+    }
+    :root[data-theme="dark"] #editorGutter { background: #12161c; border-right-color: #2a3038; color: #6e7681; }
+
+    /* エディタ内検索の一致。いま見ている 1 件だけ濃くする */
+    .hl-find { background: rgba(250, 204, 21, .35); border-radius: 2px; }
+    .hl-find-cur { background: rgba(249, 115, 22, .55); border-radius: 2px; }
+    :root[data-theme="dark"] .hl-find { background: rgba(250, 204, 21, .28); }
+    :root[data-theme="dark"] .hl-find-cur { background: rgba(249, 115, 22, .50); }
+
+    /* 括弧の対応。相方が無いものは赤で示す（閉じ忘れを数えさせない） */
+    .hl-bracket { background: rgba(37, 99, 235, .22); border-radius: 2px; font-weight: bold; }
+    .hl-bracket-bad { background: rgba(220, 38, 38, .28); border-radius: 2px; font-weight: bold; }
+    :root[data-theme="dark"] .hl-bracket { background: rgba(88, 166, 255, .30); }
+    :root[data-theme="dark"] .hl-bracket-bad { background: rgba(248, 81, 73, .35); }
+
+    /* 選択したセル。行の選択（bg-blue-50/60）より濃く、罫線は残す。
+       表計算と同じ「囲んだ範囲が見えている」状態を作る */
+    #resultsArea td.cell-selected { background-color: rgba(37, 99, 235, .14); }
+    :root[data-theme="dark"] #resultsArea td.cell-selected { background-color: rgba(88, 166, 255, .20); }
+
+    /* SQL のエラー箇所。エディタの色分け層の上に波線で示す。
+       背景をわずかに敷くのは、波線だけだと折り返した行で見落とすため */
+    .hl-error {
+      text-decoration: underline wavy #dc2626;
+      text-underline-offset: 3px;
+      background: rgba(220, 38, 38, .10);
+      border-radius: 2px;
+    }
+    :root[data-theme="dark"] .hl-error {
+      text-decoration-color: #f85149;
+      background: rgba(248, 81, 73, .16);
+    }
+
     /* エディタの高さの既定値。スプリッタのドラッグは inline style で上書きする
        （Tailwind のユーティリティクラスだと inline style で上書きできないため
          クラスではなくこの規則で与えている） */
-    #editorBox { height: 8rem; }
+    /* 8rem（＝5 行ぶん）だと、まだ結果が無い初回に
+       「これから書く場所」126px に対して「まだ何も無い場所」325px という
+       逆さまの配分になっていた。書ける行数を増やし、
+       画面が高いときはそのぶん受け取る（結果が出れば下へ引けばよい） */
+    #editorBox { height: clamp(11rem, 26vh, 20rem); }
+
+    /* 行の高さを詰める。1280x800 の実測で 1 行 29px・13 行だったものが、
+       上下の余白を削ると 22px・17 行になる。既定は変えない（読みやすさが先） */
+    #resultsArea[data-density="tight"] #resultsTbody td { padding-top: .125rem; padding-bottom: .125rem; }
+    #resultsArea[data-density="tight"] thead th { padding-top: .25rem; padding-bottom: .25rem; }
+
+    /* 一度でも実行したら、取引バーの案内は役目を終える。
+       画面の幅を返すだけでなく、**読むものが 1 つ減る** */
+    body[data-has-run="1"] #txnHint { display: none; }
+
+    /* 編集欄を畳んだあいだ。高さは JS が inline で与えるので、
+       ここでは中身がはみ出さないようにするだけ */
+    #editorBox[data-collapsed="1"] { overflow: hidden; }
+
+    /* まだ結果が無いあいだは、結果に対する操作をしまっておく。
+       実行前に「書き出し / ＋行 / －行 / 📌 / 比較」が並んでいても、
+       対象が無いので選べるものが増えて見えるだけだった。
+       ラベルと --- の並びも同じ理由で出さない */
+    #resultBar[data-has-result="0"] .metric-cell,
+    #resultBar[data-has-result="0"] #resultActions { display: none; }
+
+    /* ------------------------------------------------------------------
+       狭い画面ではサイドバーを引き出しにする。
+       固定 w-64 のままだと 375px 幅で本体に 119px しか残らず、
+       Run ボタンごと画面外へ出る（body が overflow-hidden なので
+       スクロールで拾うこともできない）。
+       Tailwind の max-md: 変種に頼らず素の CSS で書いているのは、
+       生成済み CSS の作り直し（bun tools/build-tailwind.mjs）を
+       この規則の追加だけのために要求しないため
+       ------------------------------------------------------------------ */
+    #sidebarToggle { display: none; }
+    #sidebarBackdrop { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, .45); z-index: 35; }
+    @media (max-width: 767px) {
+      #sidebarToggle { display: inline-flex; }
+      #sidebar {
+        position: fixed; top: 0; bottom: 0; left: 0; z-index: 40;
+        transform: translateX(-100%); transition: transform .2s ease;
+        box-shadow: 0 10px 25px rgba(0, 0, 0, .25);
+      }
+      body[data-sidebar="open"] #sidebar { transform: translateX(0); }
+      body[data-sidebar="open"] #sidebarBackdrop { display: block; }
+    }
+
+    /* ------------------------------------------------------------------
+       狭い画面で、実行ボタンが画面の外に出ていた。
+
+       幅 375px（iPhone の縦）で測ると、実行ボタンの右端が x=397 にあった。
+       **いちばん押すボタンが、押せない**。外側の箱は折り返す設定になって
+       いたが、実行まわりを束ねている内側の箱が nowrap のままだったため。
+
+       押しどころの大きさは下の (pointer: coarse) が受け持っている
+       （WCAG 2.5.8 の 24x24）。ここは折り返しだけ。
+       ------------------------------------------------------------------ */
+    @media (max-width: 640px) {
+      #editorActions { flex-wrap: wrap; justify-content: flex-end; }
+    }
+
+    /* ------------------------------------------------------------------
+       結果の表は横へスクロールするが、**できることが判る手掛かりが無かった**。
+       列が右へ続いていても、画面の端で切れているようにしか見えない。
+       スクロールできる方向にだけ影を出す（background-attachment のからくりで、
+       端に着いたら自動で消える。JS は要らない）
+       ------------------------------------------------------------------ */
+    #resultsContainer {
+      background-image:
+        linear-gradient(to right, rgba(0,0,0,.10), rgba(0,0,0,0)),
+        linear-gradient(to left,  rgba(0,0,0,.10), rgba(0,0,0,0));
+      background-position: left center, right center;
+      background-repeat: no-repeat;
+      background-size: 14px 100%, 14px 100%;
+      background-attachment: local, local;
+    }
+    :root[data-theme="dark"] #resultsContainer {
+      background-image:
+        linear-gradient(to right, rgba(0,0,0,.45), rgba(0,0,0,0)),
+        linear-gradient(to left,  rgba(0,0,0,.45), rgba(0,0,0,0));
+    }
+
+    /* 動きを減らす設定の利用者には滑走させない */
+    @media (prefers-reduced-motion: reduce) {
+      #sidebar { transition: none; }
+    }
+
+    /* ------------------------------------------------------------------
+       表の行に出る補助ボタン（列プロファイル / スキーマを編集）。
+       以前は opacity-0 + group-hover だけで現れていたため
+         ・hover が起きないタッチ環境では到達する手段が無い
+         ・Tab でフォーカスしても透明のまま（どこにいるか判らない）
+       という状態だった。既定を「薄く見える」にして、
+       行の hover と自身のフォーカスで濃くする
+       ------------------------------------------------------------------ */
+    .tree-row-action { opacity: .5; transition: opacity .15s ease; }
+    .group:hover .tree-row-action,
+    .tree-row-action:hover,
+    .tree-row-action:focus { opacity: 1; }
+    @media (hover: none) {
+      /* 指で触る環境では hover が来ないので最初から出しておく */
+      .tree-row-action { opacity: 1; }
+    }
+
+    /* フォーカスの現在地を必ず見せる。outline-none を当てている要素が多く、
+       キーボードだけだと「いまどこにいるか」が判らない箇所があった */
+    :focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
+
+    /* ------------------------------------------------------------------
+       印刷。
+       これまで @media print の規則が 1 つも無かったので、結果を印刷すると
+       サイドバー・エディタ・ツールバー・コンソールまで一緒に出て、
+       肝心の表が 1 ページ目の隅へ押し込まれていた。
+       「いま見えている結果」だけを紙へ出す
+       ------------------------------------------------------------------ */
+    @media print {
+      #sidebar, #sidebarBackdrop, #sidebarToggle, #consoleLauncher, #consolePanel,
+      #editorBox, #editorTabs, #paramBar, #toastMsg, #skipToEditor, #skipToResults, #skipToTables,
+      .no-print { display: none !important; }
+      body { overflow: visible !important; height: auto !important; display: block !important; }
+      main { overflow: visible !important; display: block !important; }
+      #resultsContainer { overflow: visible !important; max-height: none !important; }
+      #resultsArea table { width: 100%; border-collapse: collapse; }
+      #resultsArea th, #resultsArea td {
+        border: 1px solid #999 !important; padding: 2px 6px !important;
+        max-width: none !important; white-space: normal !important; position: static !important;
+      }
+      /* 行の途中でページが切れないようにする */
+      #resultsArea tr { break-inside: avoid; }
+      #resultsArea thead { display: table-header-group; }
+    }
+
+    /* ------------------------------------------------------------------
+       ハイコントラスト（Windows のハイコントラストモード / prefers-contrast）。
+       色で意味を伝えている箇所は、色が置き換えられると意味ごと消える。
+       枠線と下線で同じ区別を作り直す
+       ------------------------------------------------------------------ */
+    @media (forced-colors: active), (prefers-contrast: more) {
+      button, select, input, textarea { border: 1px solid currentColor; }
+      :focus-visible { outline: 3px solid Highlight; outline-offset: 2px; }
+      #resultsArea th, #resultsArea td { border: 1px solid currentColor; }
+      /* 状態を色だけで示していたセルに、下線を足す */
+      #resultsArea td.text-green-600, #resultsArea td.text-red-600 { text-decoration: underline; }
+      #readOnlyBadge { border-width: 2px; }
+    }
+
+    /* ------------------------------------------------------------------
+       触れる大きさ。
+       指で操作する画面では、記号 1 文字のボタンが 18x12 まで小さくなっていた
+       （WCAG 2.5.8 の 24x24 にも届かない）。マウスの精度が要らない環境では
+       当たり判定だけ広げる（見た目は変えない）
+       ------------------------------------------------------------------ */
+    @media (pointer: coarse) {
+      button, [role="button"], a[href] { min-width: 24px; min-height: 24px; }
+      #langToggle button, #themeToggle, .tree-row-action, .col-menu-btn,
+      #schemaSearchClear, #resultFilterClear { min-width: 32px; min-height: 32px; }
+    }
 
     /* エディタの重ね合わせ */
     #queryInput, #highlightLayer {
@@ -50,24 +349,152 @@
       font-size: 0.875rem;
       line-height: 1.5;
       padding: 1rem;
-      white-space: pre-wrap;
-      word-wrap: break-word;
+      /* 折り返さない。
+         pre-wrap のときは 1 本の論理行が 2 行以上に伸びるのに、
+         左の溝は論理行ごとに番号を 1 つずつ並べるだけだったので、
+         4 行目あたりから**横に並んでいる番号がその行の番号ではなくなる**
+         （実測: 本文 263px に対して溝 209px）。
+         エラーの行番号もカーソル位置の文の切り出しも論理行で数えるので、
+         溝を本文に合わせるのではなく本文の折り返しをやめる。
+         長い行は横スクロールで読む（scrollLeft は色分け層と同期させてある） */
+      white-space: pre;
+      overflow-wrap: normal;
       border: 1px solid transparent;
+    }
+    /* 横へ送ったとき、本文が溝の下をくぐらないようにする（溝は不透明で前面） */
+    #editorGutter { z-index: 20; }
+
+    /* 結果に横の続きがあることを示す影。
+       40 列の結果でも手掛かりは高さ 8px のスクロールバーだけで、
+       右端まで見たのかどうかも判らなかった。
+       data-hscroll は js/ui/results.js の syncHScrollHint() が入れる */
+    #resultsContainer { position: relative; }
+    #resultsContainer[data-hscroll="right"], #resultsContainer[data-hscroll="both"] {
+      box-shadow: inset -14px 0 12px -12px rgba(15, 23, 42, .35);
+    }
+    #resultsContainer[data-hscroll="left"] {
+      box-shadow: inset 14px 0 12px -12px rgba(15, 23, 42, .35);
+    }
+    #resultsContainer[data-hscroll="both"] {
+      box-shadow: inset -14px 0 12px -12px rgba(15, 23, 42, .35),
+                  inset 14px 0 12px -12px rgba(15, 23, 42, .35);
+    }
+    :root[data-theme="dark"] #resultsContainer[data-hscroll="right"],
+    :root[data-theme="dark"] #resultsContainer[data-hscroll="both"] {
+      box-shadow: inset -14px 0 12px -12px rgba(0, 0, 0, .75);
+    }
+    :root[data-theme="dark"] #resultsContainer[data-hscroll="left"] {
+      box-shadow: inset 14px 0 12px -12px rgba(0, 0, 0, .75);
+    }
+    :root[data-theme="dark"] #resultsContainer[data-hscroll="both"] {
+      box-shadow: inset -14px 0 12px -12px rgba(0, 0, 0, .75),
+                  inset 14px 0 12px -12px rgba(0, 0, 0, .75);
+    }
+
+    /* ワーカーで走っているあいだ、結果領域に残っている前の表を薄くする。
+       そのままだと「いま出ている答え」に見えるので、
+       17.8 秒のあいだずっと古い数字を読まされることになる */
+    #resultsContainer.lumina-busy { opacity: .45; filter: saturate(.6); pointer-events: none; }
+    @media (prefers-reduced-motion: reduce) { #resultsContainer.lumina-busy { filter: none; } }
+
+    /* #50 暗い配色で行番号が 3.95:1 しか無かった（明るい側は v1.49 で直した） */
+    :root[data-theme="dark"] #editorGutter { color: #8b949e; }
+
+    /* ------------------------------------------------------------------
+       狭い画面の作り直し。実測で出た数字はこう:
+         ・320px … メトリクスの並びが右端 399px まで伸び、body は
+                    overflow:hidden なので「この結果の元」と「選択」に
+                    届く手段が無かった（WCAG 1.4.10）。
+         ・375px … ツールバーの文字が語の途中で折れ（「★ 保／存」）、
+                    結果の帯が 223px・5 段・13 個。その下の表は 145px。
+                    道具立てがデータの 1.5 倍を占めていた。
+         ・1280px … 「この結果の元」を足したぶん、帯が 3 段 127px に。
+       ------------------------------------------------------------------ */
+
+    /* メトリクスの並びは折り返す。これが無いと画面外へ出て戻せない */
+    #resultBar > div:first-child { flex-wrap: wrap; row-gap: .25rem; }
+    /* 「この結果の元」は伸び縮みしてよい（他の 3 つを押し出さない） */
+    #resultSource { min-width: 0; }
+
+    /* ボタンの中の語を割らない。日本語は単語の切れ目が無いので、
+       既定のままだと 2 文字目で折れる（「ク／リア」） */
+    #executeBtn, #bgRunBtn, #clearBtn, #formatBtn, #explainBtn, #saveQueryBtn,
+    #cancelRunBtn, #openHistoryBtn, #openPaletteBtn, #openShortcutsBtn,
+    #pinResultBtn, #diffResultBtn, #addRowBtn, #delRowBtn, #exportMenuBtn,
+    .dataTabBtn, .tab-label { white-space: nowrap; }
+
+    @media (max-width: 767px) {
+      /* 帯は 2 段までに収める。3 段目から先は畳んでおく */
+      #resultBar { padding-top: .375rem; padding-bottom: .375rem; row-gap: .375rem; }
+      #resultBar .metric-cell { font-size: 11px; }
+      /* 「この結果の元」は縦を食うわりに、狭い画面では読み切れない。
+         同じ内容は結果の脚注と履歴から辿れるので、ここでは畳む */
+      #resultSourceCell { display: none; }
+      /* コンソールは結果の 1 行目に被っていた。狭い画面では下端いっぱいに置く */
+      #consolePanel { left: .5rem; right: .5rem; bottom: .5rem; width: auto; max-width: none; height: 40vh; }
+      #consoleLauncher { bottom: .5rem; left: .5rem; }
+      /* ランチャーが表の 1 行目を隠さないよう、結果の下に逃げ場を作る */
+      #resultsContainer { padding-bottom: 3.5rem; }
+      /* 道具は折り返さず横へ流す。
+         13 個が 4 段に積まれて 197px を占め、その下の表は 145px しか無かった。
+         横スクロールにすれば全部そのまま届いて、高さは 1 段で済む */
+      #resultActions { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; }
+      #resultActions > * { flex: 0 0 auto; }
+    }
+
+    /* 文字を大きくしたときに、結果の場所が残るようにする。
+       実測（root 32px）: 結果の帯が 399px まで伸び、結果領域は 64px（1 行ぶん）に
+       なっていた。編集欄の高さは分割つまみが持っている（JS 側で画面の 70% に
+       収めている）ので、ここでは**帯のほうを抑える**。
+       文字が大きいときは道具の字を本文より小さく保ち、
+       結果には必ず 8rem 残す */
+    #resultsContainer { min-height: 8rem; }
+    @media (min-resolution: 0.001dppx) {
+      /* 帯の中の文字は本文に連動させず固定する（12px）。
+         道具立てが本文と同じ倍率で伸びると、結果の場所を食い尽くす */
+      #resultBar, #resultBar select, #resultBar button, #resultBar input { font-size: 12px; }
+      #resultBar .metric-cell span:first-child { font-size: 11px; }
+    }
+
+    /* #37 コンソールの大きさを変えられるようにする（420x45vh の固定だった） */
+    @media (min-width: 768px) {
+      #consolePanel { resize: both; overflow: auto; min-width: 20rem; min-height: 10rem; max-width: calc(100vw - 2rem); max-height: calc(100vh - 2rem); }
     }
   </style>
 </head>
 <body class="h-screen w-full bg-gray-50 text-gray-800 font-sans flex overflow-hidden">
-  <!-- CDN が読めなかったときだけ見える帯（既定は display:none） -->
+  <!-- キーボードで主作業面へ直行する。フォーカスしたときだけ見える。
+       Tab で辿れる場所は 53 個あり、その最初の 10 個が左のサイドバー
+       （表の一覧・検索・4 つの入口）だった。編集欄へは飛べたが、
+       **結果の表へ行く道と、一覧へ戻る道**が無く、
+       結果を読んでから次の操作へ移るのに Tab を 20 回押すことがあった -->
+  <a href="#queryInput" id="skipToEditor"
+     class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[60] focus:bg-blue-600 focus:text-white focus:px-3 focus:py-2 focus:rounded focus:shadow-lg">クエリ入力欄へ移動</a>
+  <a href="#resultsContainer" id="skipToResults"
+     class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-48 focus:z-[60] focus:bg-blue-600 focus:text-white focus:px-3 focus:py-2 focus:rounded focus:shadow-lg">結果へ移動</a>
+  <a href="#schemaSearch" id="skipToTables"
+     class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-80 focus:z-[60] focus:bg-blue-600 focus:text-white focus:px-3 focus:py-2 focus:rounded focus:shadow-lg">表の一覧へ移動</a>
+
+  <!-- スタイルシートが読めなかったときだけ見える帯（既定は display:none） -->
   <div id="tailwindWarning">
-    スタイルシート（Tailwind CDN）を読み込めませんでした。表示は簡素になりますが、SQL の実行と保存は問題なく動きます。
+    スタイルシート（css/tailwind.css）を読み込めませんでした。表示は簡素になりますが、SQL の実行と保存は問題なく動きます。
   </div>
   <script>
-    // Tailwind Play CDN は読み込み後に window.tailwind を定義する。
-    // 定義されていなければ CDN が落ちている＝フォールバック規則を有効にする。
-    // 同期スクリプトの直後では判定できないことがあるので load でも再確認する
+    // スタイルが当たっているかを、規則そのものを試して判定する。
+    //
+    // 以前は Tailwind CDN が定義する window.tailwind の有無で見ていたが、
+    // CDN をやめて生成済みの CSS を同梱したので、その手は使えない。
+    // 代わりに既知のユーティリティを付けた要素の計算値を読む。
+    // 判定に使う bg-blue-600 は、ページ自身の <style> には無い規則を選んでいる
     (function () {
       const mark = () => {
-        const ok = typeof window.tailwind !== 'undefined';
+        const probe = document.createElement('div');
+        probe.className = 'bg-blue-600';
+        probe.style.cssText = 'position:absolute;left:-9999px;top:0';
+        document.body.appendChild(probe);
+        const bg = getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        const ok = bg === 'rgb(37, 99, 235)';
         document.documentElement.setAttribute('data-nocss', ok ? '0' : '1');
       };
       mark();
@@ -78,22 +505,22 @@
   <!-- ============================================================================ -->
   <!-- 左サイドバー -->
   <!-- ============================================================================ -->
-  <aside class="w-64 bg-white border-r border-gray-200 flex flex-col shrink-0 shadow-sm z-10">
+  <aside id="sidebar" aria-label="スキーマとデータ" class="w-64 bg-white border-r border-gray-200 flex flex-col shrink-0 shadow-sm z-10">
     <!-- ヘッダー -->
-    <div class="p-4 border-b border-gray-200 flex justify-between items-center bg-gray-50/50">
+    <!-- 見出しの右は 2 つだけ。
+         ここは最初に目へ入る場所なのに、JP/EN・配色・Help の 3 種類が並び、
+         すぐ下にもう 1 つ大きなボタンがあった。毎回は触らないもの
+         （言語・配色・データの出し入れ）は「設定」へ畳み、
+         読み物（Help）だけ残す -->
+    <header aria-label="アプリの見出し" class="p-4 border-b border-gray-200 flex justify-between items-center bg-gray-50/50">
       <h1 class="font-bold text-lg text-blue-600">LuminaDB</h1>
-      <div class="flex items-center gap-2">
-        <!-- 表示言語の切り替え（既定は日本語）。選択は localStorage に残る。
-             SQL エンジンのエラーは元から英語なので切り替えの対象外 -->
-        <div id="langToggle" data-i18n-skip class="flex border border-gray-300 rounded overflow-hidden text-[10px] leading-none" role="group" aria-label="Language">
-          <!-- ラベルは JP / EN。どちらの言語でも同じ幅・同じ読み方で選べるようにする
-               （説明は両言語を併記する。この箱は data-i18n-skip なので訳されない） -->
-          <button type="button" data-lang="ja" class="px-1.5 py-1 hover:bg-gray-100 transition-colors" title="日本語で表示 / Show in Japanese">JP</button>
-          <button type="button" data-lang="en" class="px-1.5 py-1 hover:bg-gray-100 transition-colors border-l border-gray-300" title="英語で表示 / Show in English">EN</button>
-        </div>
-        <button id="openHelpBtn" class="text-sm text-gray-500 hover:text-blue-600 font-medium transition-colors" title="コマンドリファレンス">Help</button>
+      <div class="flex items-center gap-1">
+        <button id="openSettingsBtn" data-opens="settingsModal" type="button"
+                class="text-sm text-gray-600 hover:text-blue-600 px-2 py-1 rounded hover:bg-gray-100 transition-colors"
+                title="設定 — 表示・データ・キー操作">⚙ 設定</button>
+        <button id="openHelpBtn" data-opens="helpModal" class="text-sm text-gray-600 hover:text-blue-600 font-medium px-2 py-1 rounded hover:bg-gray-100 transition-colors" title="コマンドリファレンス">Help</button>
       </div>
-    </div>
+    </header>
 
     <!-- ツールバー
          v1.24: 説明の無い 4 つのボタン（Export SQL / Import SQL / Import CSV / Test Data）を
@@ -104,38 +531,68 @@
          データが残るのかが読み取れなかったため。移した先では 1 件ずつ説明を付けている。
          よく使う保存は Ctrl+S（このブラウザ）/ Ctrl+Shift+S（ファイル）で直接呼べる -->
     <div class="p-2 border-b border-gray-200 flex flex-col gap-2 text-xs">
-      <button id="openDataBtn" title="保存・読み込み・書き出し・テストデータ (Ctrl+Shift+D)" class="w-full bg-white hover:bg-gray-100 border border-gray-300 py-2 rounded text-blue-600 font-medium transition-colors shadow-sm flex items-center justify-center gap-1.5">
-        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 1.66 3.58 3 8 3s8-1.34 8-3V7M4 7c0 1.66 3.58 3 8 3s8-1.34 8-3M4 7c0-1.66 3.58-3 8-3s8 1.34 8 3m0 5c0 1.66-3.58 3-8 3s-8-1.34-8-3"/></svg>
-        データ — 保存 / 読み込み / 入出力
-      </button>
-      <input type="file" id="sqlFileInput" accept=".sql,.txt" class="hidden">
+      <!-- データの出し入れは「設定」の中へ移した。
+           ここから消えても届かなくはならない——すぐ下の保存状態の行が
+           同じ画面を開き、Ctrl+Shift+D も効く -->
+      <!-- 目には見えない（ボタンから click() する）が、名前は付けておく。
+           支援技術がこの手の入力を拾う場面がある -->
+      <input type="file" id="sqlFileInput" accept=".sql,.txt" class="hidden" aria-label="SQL ファイルを選ぶ">
 
       <!-- 自動保存の状態と、開いているファイル名。どちらも「今どこに残るのか」を
            常に見えるようにするためのもので、操作は上のボタンから行う -->
-      <div id="storageStateLine" data-i18n-skip class="w-full text-[10px] text-gray-500 flex items-center gap-1.5">
+      <!-- 「どこに保存され、いつ消えるか」は、この道具でいちばん不安なところ。
+           答えはデータ画面の中にあるのに、そこへの導線が無かった。
+           状態そのものを押せるようにする（表示は変えない） -->
+      <button type="button" id="storageStateLine" data-i18n-skip
+              title="保存先と、消える条件を見る"
+              class="w-full text-xs text-gray-500 flex items-center gap-1.5 text-left rounded px-1 -mx-1 py-0.5 hover:bg-gray-100 transition-colors">
         <span class="inline-block w-1.5 h-1.5 rounded-full bg-green-500 shrink-0"></span>
         <span>このブラウザへ自動保存</span>
-      </div>
-      <div id="openFileLabel" data-i18n-skip class="hidden w-full text-[10px] text-gray-500 truncate" title="開いているファイル"></div>
+      </button>
+      <div id="openFileLabel" data-i18n-skip class="hidden w-full text-xs text-gray-500 truncate" title="開いているファイル"></div>
     </div>
 
     <!-- テーブル一覧 -->
     <div class="flex-1 overflow-y-auto p-4">
       <div class="flex items-center justify-between mb-2">
-        <div class="text-xs font-semibold text-gray-400 uppercase tracking-widest">Tables</div>
-        <button id="openErBtn" class="text-[10px] text-gray-500 hover:text-blue-600 border border-gray-200 hover:border-blue-300 bg-white px-1.5 py-0.5 rounded transition-colors" title="外部キーの関係を図で見る">ER図</button>
+        <h2 class="text-xs font-semibold text-gray-500">表</h2>
+        <div class="flex items-center gap-1 flex-wrap justify-end">
+          <button id="newTableBtn" class="text-xs text-gray-600 hover:text-blue-600 border border-gray-300 hover:border-blue-300 bg-white px-2 py-1 rounded transition-colors" title="列と型を決めて新しい表を作る">＋ 表</button>
+          <!-- ここから右は「同じデータを別の見方で開く」もの。作る操作と区切る -->
+          <span aria-hidden="true" class="w-px h-4 bg-gray-200 mx-0.5"></span>
+          <button id="openPivotBtn" class="text-xs text-gray-600 hover:text-blue-600 border border-gray-300 hover:border-blue-300 bg-white px-2 py-1 rounded transition-colors" title="SQL を書かずにクロス集計する">集計</button>
+          <button id="openDictBtn" class="text-xs text-gray-600 hover:text-blue-600 border border-gray-300 hover:border-blue-300 bg-white px-2 py-1 rounded transition-colors" title="全部の表と列を 1 枚で見る（データ辞書）">列の一覧</button>
+          <button id="openErBtn" class="text-xs text-gray-600 hover:text-blue-600 border border-gray-300 hover:border-blue-300 bg-white px-2 py-1 rounded transition-colors" title="外部キーの関係を図で見る（ER 図）">つながり図</button>
+        </div>
       </div>
       <!-- スキーマ検索: 表名・列名の部分一致で絞り込む（列に当たった表は自動で展開） -->
       <div class="relative mb-2">
-        <svg class="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z"/></svg>
-        <input id="schemaSearch" type="text" autocomplete="off" placeholder="表・列を検索" class="w-full bg-white border border-gray-300 text-gray-700 text-xs rounded pl-7 pr-6 py-1.5 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
-        <button id="schemaSearchClear" title="クリア" class="absolute right-1 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 text-xs px-1 rounded hover:bg-gray-100 leading-none">✕</button>
+        <svg aria-hidden="true" class="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z"/></svg>
+        <input id="schemaSearch" type="text" autocomplete="off" placeholder="表・列を検索" aria-label="表・列を検索" class="w-full bg-white border border-gray-300 text-gray-700 text-xs rounded pl-7 pr-6 py-1.5 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
+        <button id="schemaSearchClear" aria-label="表・列の検索を消す" title="表・列の検索を消す" class="absolute right-0.5 top-1/2 -translate-y-1/2 text-gray-500 hover:text-gray-600 text-xs w-6 h-6 grid place-items-center rounded hover:bg-gray-100 leading-none">✕</button>
       </div>
-      <div id="schemaSearchNote" data-i18n-skip class="hidden text-[11px] text-gray-400 mb-1"></div>
+      <div id="schemaSearchNote" data-i18n-skip class="hidden text-xs text-gray-500 mb-1"></div>
       <!-- 表の右クリックメニュー。DDL 表示・データ閲覧・削除など、
            これまでどこからも辿れなかった操作への導線 -->
       <div id="treeMenu" data-i18n-skip class="hidden fixed z-50 bg-white border border-gray-200 rounded shadow-xl py-1 text-xs min-w-[11rem]"></div>
-      <ul id="tableTree" data-i18n-skip class="space-y-1">
+      <!-- 表・ビュー・索引などへ渡り歩く場所。ランドマークとして拾えるようにする -->
+      <ul id="tableTree" role="navigation" aria-label="スキーマの一覧" data-i18n-skip class="space-y-1">
+        <!-- JSで描画 -->
+      </ul>
+    </div>
+
+    <!-- 保存済みクエリ。
+         履歴は 50 件で押し出される入れ物なので、育てた集計クエリを留めておけなかった。
+         ここは自分で選んだものだけが名前付きで残る。1 件も無いときは節ごと隠す
+         （空の見出しはサイドバーの縦を食うだけなので） -->
+    <!-- 下の余白は Console のランチャー（fixed bottom-4 left-4）の逃げ。
+         これが無いと、最後の 1〜2 件が丸いボタンの下に隠れて押せない -->
+    <div id="savedSection" class="hidden border-t border-gray-200 px-4 pt-3 pb-14 shrink-0 max-h-52 overflow-y-auto">
+      <div class="flex items-center justify-between mb-1.5">
+        <h2 class="text-xs font-semibold text-gray-500">保存済みクエリ</h2>
+        <span id="savedCount" data-i18n-skip class="text-xs text-gray-500"></span>
+      </div>
+      <ul id="savedList" data-i18n-skip class="space-y-0.5">
         <!-- JSで描画 -->
       </ul>
     </div>
@@ -144,61 +601,146 @@
   <!-- ============================================================================ -->
   <!-- メイン領域 -->
   <!-- ============================================================================ -->
+  <!-- 狭い画面でサイドバーを引き出しとして開いたときの背景（押すと閉じる） -->
+  <div id="sidebarBackdrop" tabindex="-1" aria-hidden="true"></div>
+
   <main class="flex-1 flex flex-col overflow-hidden relative bg-gray-50">
+
+    <!-- 初めて開いた人へ。閉じたら二度と出ない（js/ui/first-run.js）。
+         ここに手順を積み上げないこと——初回に読ませる文が増えるほど読まれない -->
+    <div id="firstRunStrip" class="hidden shrink-0 border-b border-blue-200 bg-blue-50 px-4 py-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+      <p class="text-sm text-blue-900 leading-snug">
+        このページは、あなたのブラウザの中だけで動きます。データはどこにも送られません。まずはここから:
+      </p>
+      <div class="flex items-center gap-2 flex-wrap">
+        <button id="firstRunImport" type="button" class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1.5 rounded text-sm font-medium shadow-sm transition-colors">自分のデータを入れる</button>
+        <button id="firstRunSample" type="button" class="bg-white hover:bg-gray-100 border border-gray-300 text-gray-700 px-3 py-1.5 rounded text-sm font-medium shadow-sm transition-colors">見本で試す</button>
+        <button id="firstRunHelp" type="button" class="bg-white hover:bg-gray-100 border border-gray-300 text-gray-700 px-3 py-1.5 rounded text-sm font-medium shadow-sm transition-colors">書き方を見る</button>
+      </div>
+      <button id="firstRunClose" type="button" class="ml-auto text-blue-800 hover:text-gray-800 px-2 py-1 rounded hover:bg-gray-100 transition-colors text-sm" aria-label="この案内を閉じる" title="この案内を閉じる">✕</button>
+    </div>
     
     <!-- エディタ部分 -->
     <div class="p-4 border-b border-gray-200 bg-white flex flex-col shrink-0 shadow-sm z-0">
-      <div class="flex justify-between items-center mb-2">
-        <label class="text-sm font-semibold text-gray-600">Query Workspace</label>
-        <div class="flex gap-2 items-center text-xs">
-          <button id="formatBtn" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors" title="SQLを整形 (Ctrl+Shift+F)">Format</button>
-          <button id="explainBtn" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors" title="実行計画を見る (Ctrl+Shift+E) — 実行はしない">Explain</button>
-          <button id="clearBtn" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors">Clear</button>
-          <button id="executeBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-5 py-1.5 rounded font-medium shadow-sm transition-colors">Run</button>
+      <div class="flex flex-wrap justify-between items-center gap-x-2 gap-y-2 mb-2">
+        <div class="flex items-center gap-2">
+          <!-- 狭い画面でだけ出る。サイドバー（表の一覧・データ画面の入口）を引き出しとして開く -->
+          <button id="sidebarToggle" type="button" aria-controls="sidebar" aria-expanded="false"
+                  class="items-center text-gray-500 hover:text-gray-800 border border-gray-300 rounded px-2 py-1 hover:bg-gray-100 transition-colors" title="表の一覧を開く">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
+          <!-- 見出しでもある（h2）。ラベルとしての結び付きは for= が持つ -->
+          <h2 class="contents"><label for="queryInput" class="text-sm font-semibold text-gray-600">クエリ入力欄</label></h2>
+          <!-- 書いている途中の文が「読める形になっているか」。
+               実行するまで判らなかったので、打ち間違いは必ず 1 回失敗してから判った。
+               文言は js/ui/editor-tools.js の renderSqlStatus() が入れる -->
+          <span id="sqlStatus" data-i18n-skip role="status" aria-live="polite" class="text-xs text-gray-500 truncate max-w-[20rem]"></span>
+        </div>
+        <!-- 実行まわりの並び。狭い画面では折り返す（下の @media を参照） -->
+        <div id="editorActions" class="flex gap-2 items-center text-xs">
+          <button id="saveQueryBtn" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors" title="このクエリに名前を付けて残す (Ctrl+Shift+K)">★ 保存</button>
+          <button id="formatBtn" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors" title="SQLを整形 (Ctrl+Shift+F)">整形</button>
+          <button id="explainBtn" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors" title="実行せずに確かめる (Ctrl+Shift+E) — SELECT は実行計画、UPDATE / DELETE は対象になる行">試し読み</button>
+          <button id="clearBtn" title="エディタの内容を空にする" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors">クリア</button>
+          <!-- 編集欄を畳んで結果を広げる。長い結果を読むあいだ、書いた SQL は要らない。
+               もう一度押すと元の高さへ戻る（畳む前の高さを覚えている） -->
+          <button id="collapseEditorBtn" type="button" aria-pressed="false" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors" title="編集欄を畳んで結果を広げる">⤢ 結果を広く</button>
+          <button id="bgRunBtn" class="text-gray-500 hover:text-gray-800 px-2 py-1 rounded border border-gray-200 hover:bg-gray-100 transition-colors" title="別スレッド（ワーカー）で実行 (Ctrl+Alt+Enter) — 画面が固まらず、途中で止められる">⧉ 裏で実行</button>
+          <button id="cancelRunBtn" class="hidden bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded font-medium shadow-sm transition-colors" title="実行中のクエリを止める">中止</button>
+          <button id="executeBtn" title="いまのエディタの内容を実行 (Ctrl + Enter)" class="bg-blue-600 hover:bg-blue-700 text-white px-5 py-1.5 rounded font-medium shadow-sm transition-colors">実行</button>
         </div>
       </div>
       
       <!-- エディタタブ: 複数のクエリを並行して書き溜め、localStorage に保存する -->
       <div class="flex items-end gap-1 mb-1 overflow-x-auto" id="editorTabsWrap">
         <div id="editorTabs" data-i18n-skip class="flex items-end gap-1 min-w-0"></div>
-        <button id="tabAddBtn" class="shrink-0 text-gray-400 hover:text-gray-700 hover:bg-gray-100 border border-transparent hover:border-gray-200 rounded px-2 py-1 text-sm leading-none transition-colors" title="新しいタブ (Ctrl+Alt+T)">＋</button>
+        <button id="tabAddBtn" class="shrink-0 text-gray-500 hover:text-gray-700 hover:bg-gray-100 border border-transparent hover:border-gray-200 rounded px-2 py-1 text-sm leading-none transition-colors" aria-label="新しいタブ" title="新しいタブ (Ctrl+Alt+T)">＋</button>
       </div>
 
       <!-- 高さは Tailwind の h-32 ではなく下の #editorBox 規則で与える。
            スプリッタが inline style で上書きするため（Tailwind CDN の
            ユーティリティは inline style より強く効くことがある） -->
-      <div id="editorBox" class="relative w-full bg-white border border-gray-300 rounded overflow-hidden focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500 transition-colors shadow-inner">
-        <!-- text-gray-900 でハイライトのベース色を指定 -->
-        <pre id="highlightLayer" aria-hidden="true" class="absolute inset-0 m-0 pointer-events-none text-gray-800 overflow-hidden bg-transparent z-0"></pre>
-        <!-- 入力エリアの文字色は透明にして、ハイライトを見せる -->
-        <textarea id="queryInput" class="absolute inset-0 w-full h-full bg-transparent text-transparent caret-black outline-none resize-none z-10" spellcheck="false"></textarea>
-        <!-- オートコンプリート用サジェストボックス -->
-        <div id="suggestBox" class="absolute hidden bg-white border border-gray-200 shadow-xl rounded-md text-sm z-50 max-h-40 overflow-y-auto w-48 font-mono"></div>
+      <!-- 検索と置換。textarea の中身にブラウザの Ctrl+F は当たらないので、
+           エディタ自身が持つしかない。既定は隠れていて Ctrl+F / Ctrl+H で出る -->
+      <div id="findBar" data-i18n-skip class="hidden mb-1 flex flex-col gap-1 text-xs">
+        <div class="flex items-center gap-1.5">
+          <input id="findInput" type="text" autocomplete="off" spellcheck="false" placeholder="エディタ内を検索"
+                 aria-label="エディタ内を検索"
+                 class="w-56 bg-white border border-gray-300 text-gray-800 rounded px-2 py-1 outline-none focus:border-blue-500">
+          <span id="findCount" class="text-gray-500 min-w-[5rem]"></span>
+          <button id="findPrevBtn" type="button" title="前の一致 (Shift+Enter)" aria-label="前の一致"
+                  class="text-gray-600 border border-gray-300 bg-white hover:bg-gray-100 rounded px-2 py-1 transition-colors">↑</button>
+          <button id="findNextBtn" type="button" title="次の一致 (Enter)" aria-label="次の一致"
+                  class="text-gray-600 border border-gray-300 bg-white hover:bg-gray-100 rounded px-2 py-1 transition-colors">↓</button>
+          <button id="findCaseBtn" type="button" aria-pressed="false" title="大文字と小文字を区別する" aria-label="大文字と小文字を区別する"
+                  class="text-gray-600 border border-gray-300 bg-white hover:bg-gray-100 rounded px-2 py-1 font-semibold transition-colors">Aa</button>
+          <button id="findToggleReplaceBtn" type="button" title="置換欄の表示を切り替える"
+                  class="text-gray-600 border border-gray-300 bg-white hover:bg-gray-100 rounded px-2 py-1 transition-colors">置換…</button>
+          <button id="findCloseBtn" type="button" title="閉じる (Esc)" aria-label="検索を閉じる"
+                  class="ml-auto text-gray-500 hover:text-gray-800 px-2 py-1 rounded hover:bg-gray-100 transition-colors">✕</button>
+        </div>
+        <div id="replaceRow" class="hidden flex items-center gap-1.5">
+          <input id="replaceInput" type="text" autocomplete="off" spellcheck="false" placeholder="置き換える文字列"
+                 aria-label="置き換える文字列"
+                 class="w-56 bg-white border border-gray-300 text-gray-800 rounded px-2 py-1 outline-none focus:border-blue-500">
+          <button id="replaceOneBtn" type="button" class="text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 rounded px-2 py-1 transition-colors">置換</button>
+          <button id="replaceAllBtn" type="button" class="text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 rounded px-2 py-1 transition-colors">すべて置換</button>
+        </div>
       </div>
 
-      <!-- エディタと結果ペインの境界。ドラッグでエディタの高さを変えられる -->
+      <div id="editorBox" class="relative w-full bg-white border border-gray-300 rounded overflow-hidden focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500 transition-colors shadow-inner">
+        <!-- 行番号の溝。本文と同じ行の高さで、縦スクロールに追随する -->
+        <div id="editorGutter" data-i18n-skip aria-hidden="true" class="absolute left-0 top-0 bottom-0 overflow-hidden text-right text-gray-500 bg-gray-50 border-r border-gray-200 select-none pointer-events-none z-0"></div>
+        <!-- text-gray-900 でハイライトのベース色を指定 -->
+        <pre id="highlightLayer" data-i18n-skip aria-hidden="true" class="absolute inset-0 m-0 pointer-events-none text-gray-800 overflow-hidden bg-transparent z-0"></pre>
+        <!-- 入力エリアの文字色は透明にして、ハイライトを見せる -->
+        <!-- combobox として宣言する。role が無いと支援技術には「ただの入力欄」に見え、
+             候補が出ていることも件数も選択位置も伝わらない（実際の値は editor.js が更新する） -->
+        <textarea id="queryInput" role="combobox" aria-autocomplete="list" aria-controls="suggestBox" aria-expanded="false"
+                  class="absolute inset-0 w-full h-full bg-transparent text-transparent caret-black outline-none resize-none z-10" spellcheck="false"></textarea>
+        <!-- オートコンプリート用サジェストボックス -->
+        <!-- 中身は JS が i18nT() で組み立てる（表名・列名という利用者のデータも混ざる）。
+             言語切り替えの走査対象にすると、開いたまま切り替えたときに
+             候補の種別ラベルが「訳し漏れ」として引っかかる -->
+        <div id="suggestBox" data-i18n-skip role="listbox" aria-label="SQL 補完候補" class="absolute hidden bg-white border border-gray-200 shadow-xl rounded-md text-sm z-50 max-h-40 overflow-y-auto w-96 max-w-[90%] font-mono"></div>
+      </div>
+
+      <!-- エディタと結果ペインの境界。ドラッグでエディタの高さを変えられる。
+           role="separator" で focusable なのに名前も値も無かったので、
+           読み上げでは「セパレーター」とだけ言われ、何を動かすつまみなのか
+           判らなかった。aria-valuenow は js/ui/editor.js が高さに合わせて更新する -->
+      <!-- 8px の細線に 2px の線を 1 本引いていただけで、**掴めるものに見えなかった**。
+           当たり判定を 12px に広げ、つまみを太く長くする（Fitts の法則の素直な適用） -->
       <div id="editorSplitter" role="separator" aria-orientation="horizontal" tabindex="0"
            title="ドラッグでエディタの高さを変更（ダブルクリックで既定へ戻す）"
-           class="h-2 -mb-1 mt-0.5 cursor-row-resize group flex items-center justify-center select-none">
-        <div class="h-0.5 w-16 rounded bg-gray-200 group-hover:bg-blue-400 transition-colors"></div>
+           class="h-3 -mb-1 mt-0.5 cursor-row-resize group flex items-center justify-center select-none">
+        <div class="h-1 w-24 rounded-full bg-gray-300 group-hover:bg-blue-400 group-focus:bg-blue-400 transition-colors"></div>
       </div>
     </div>
 
     <!-- トランザクション操作バー: 実DBクライアント同様に明示的な境界制御を提供する -->
-    <div class="px-4 py-1.5 bg-white flex items-center gap-3 border-b border-gray-200 shrink-0 text-xs">
-      <span id="txnIndicator" class="inline-flex items-center gap-1.5 font-semibold text-gray-400" title="トランザクション状態">
+    <!-- 上下の余白は py-1。この帯は AUTOCOMMIT の表示がほとんどで、
+         毎回 37px を使うだけの価値が無かった -->
+    <div class="px-4 py-1 bg-white flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-gray-200 shrink-0 text-xs">
+      <span id="txnIndicator" class="inline-flex items-center gap-1.5 font-semibold text-gray-500" title="トランザクション状態">
         <span id="txnDot" class="w-2 h-2 rounded-full bg-gray-300"></span>
-        <span id="txnLabel">AUTOCOMMIT</span>
+        <span id="txnLabel">自動確定（AUTOCOMMIT）</span>
       </span>
-      <div class="flex items-center gap-1.5">
-        <button id="txnBeginBtn" class="border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 px-2.5 py-1 rounded shadow-sm transition-colors disabled:opacity-40 disabled:hover:bg-white" title="BEGIN — トランザクションを開始">Begin</button>
-        <button id="txnCommitBtn" class="border border-green-300 bg-green-50 hover:bg-green-100 text-green-700 px-2.5 py-1 rounded shadow-sm transition-colors disabled:opacity-40 disabled:hover:bg-green-50" title="COMMIT — 変更を確定">Commit</button>
-        <button id="txnRollbackBtn" class="border border-red-300 bg-red-50 hover:bg-red-100 text-red-700 px-2.5 py-1 rounded shadow-sm transition-colors disabled:opacity-40 disabled:hover:bg-red-50" title="ROLLBACK — 変更を破棄">Rollback</button>
-      </div>
+      <!-- Begin / Commit / Rollback は「まとめて書いて、まとめて取り消したい」人の
+           ための操作で、初回から要る人はまずいない。既定の AUTOCOMMIT のままで
+           全部動くので、畳んでおく（開いた状態は覚える） -->
+      <details id="txnDetails" class="inline-block">
+        <summary class="cursor-pointer text-gray-500 hover:text-gray-800 select-none px-1.5 py-1 rounded hover:bg-gray-100" title="まとめて書いて、まとめて取り消したいときに使います">まとめて反映…</summary>
+        <div class="inline-flex items-center gap-1.5 ml-2 align-middle">
+          <button id="txnBeginBtn" class="border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 px-2.5 py-1 rounded shadow-sm transition-colors disabled:opacity-40 disabled:hover:bg-white" title="BEGIN — ここから先をまとめる">Begin</button>
+          <button id="txnCommitBtn" class="border border-green-300 bg-green-50 hover:bg-green-100 text-green-700 px-2.5 py-1 rounded shadow-sm transition-colors disabled:opacity-40 disabled:hover:bg-green-50" title="COMMIT — まとめたぶんを確定">Commit</button>
+          <button id="txnRollbackBtn" class="border border-red-300 bg-red-50 hover:bg-red-100 text-red-700 px-2.5 py-1 rounded shadow-sm transition-colors disabled:opacity-40 disabled:hover:bg-red-50" title="ROLLBACK — まとめたぶんを捨てる">Rollback</button>
+        </div>
+      </details>
       <!-- 結果グリッドの編集可否。編集可なら基底表名を、不可ならその理由を出す -->
-      <span id="editBadge" class="inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded border text-[11px] font-medium border-gray-200 bg-gray-50 text-gray-400" title="結果セルをダブルクリックで直接編集できるかどうか">
-        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path></svg>
-        <span id="editBadgeText">Read-only</span>
+      <span id="editBadge" class="inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded border text-xs font-medium border-gray-200 bg-gray-50 text-gray-600" title="結果セルをダブルクリックで直接編集できるかどうか">
+        <svg aria-hidden="true" class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path></svg>
+        <span id="editBadgeText">読み取り専用</span>
       </span>
       <!-- 実行時間の上限。ブラウザ DB はクエリが UI スレッドを占有するので、
            暴走クエリでタブごと固まらないよう既定で上限を掛ける -->
@@ -211,57 +753,165 @@
           <option value="120000">2分</option>
         </select>
       </label>
-      <span id="txnHint" class="text-gray-400 ml-3">Ctrl+Enter でカーソル位置の文だけ実行 · セルをダブルクリックで編集</span>
+      <!-- 初回だけの案内。一度でも実行したら消す（body[data-has-run] で効かせる） -->
+      <span id="txnHint" class="text-gray-500 ml-3">Ctrl+Enter でカーソル位置の文だけ実行 · セルをダブルクリックで編集</span>
     </div>
 
-    <!-- メトリクス & ツール -->
-    <div class="px-4 py-2 bg-gray-100 flex justify-between items-center border-b border-gray-200 shrink-0 text-sm">
-      <div class="flex gap-6">
-        <div class="flex flex-col">
-          <span class="text-[10px] text-gray-500 uppercase font-semibold">Time</span>
-          <span id="metricTime" class="font-mono text-gray-700 font-medium">---</span>
+    <!-- クエリのパラメータ。SQL に :name / ? を書いたときだけ出る。
+         JS API は前からプレースホルダを受け取れたが、画面からは値を渡す手段が無く、
+         `WHERE id = ?` は Malformed expression で落ちるだけだった。
+         保存済みクエリと組み合わせると「日付だけ変えて毎回同じ集計」が回せる -->
+    <!-- 別のタブが先に保存したときに出る帯。
+         以前は 3 秒で消えるトーストだけだったので、消えたあとは
+         「自分が古い写しを見ている」ことを示すものが画面に何も無かった。
+         状態は状態として出しっぱなしにする。文言は js/ui/data-io.js が入れる -->
+    <div id="staleBar" data-i18n-skip class="hidden px-4 py-2 bg-amber-50 border-b border-amber-200 shrink-0 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-amber-900"></div>
+
+    <!-- ワーカーで走っているあいだの進み具合。
+         17.8 秒かかる問い合わせでも動くものが画面に無く、
+         前のクエリの表が現在のもののように出続けていた。
+         文言は js/ui/query-runner.js の renderWorkerProgress() が入れる -->
+    <div id="workerProgress" data-i18n-skip role="status" aria-live="polite"
+         class="hidden px-4 py-2 bg-blue-50 border-b border-blue-200 shrink-0 text-xs text-blue-900 tabular-nums"></div>
+
+    <div id="paramBar" data-i18n-skip class="hidden px-4 py-2 bg-blue-50 border-b border-blue-100 shrink-0 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs"></div>
+
+    <!-- メトリクス & ツール
+         flex-wrap は必須。無いと 1024px 幅の時点で Limit・History・? が画面外へ出る。
+         body が overflow-hidden なのでスクロールでも拾えず、
+         とくに Limit が消えると「結果は 100 件のまま、変える手段が無い」状態になる -->
+    <!-- 実行前は「実行時間 --- / 件数 ---」というラベルとダッシュだけが並んでいた。
+         値が入ってから出す（#resultBar の data-has-result で切り替える） -->
+    <div id="resultBar" data-has-result="0" class="px-4 py-2 bg-gray-100 flex flex-wrap justify-between items-center gap-x-6 gap-y-2 border-b border-gray-200 shrink-0 text-sm">
+      <!-- 見出しを値の上へ積むと、帯だけで 91px（画面の 11%）になっていた。
+           横に並べれば 1 行で済む。折り返しは許す（狭い画面では 2 段になる） -->
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <div class="flex items-baseline gap-1.5 metric-cell">
+          <span class="text-xs text-gray-600 font-semibold">実行時間</span>
+          <span id="metricTime" data-i18n-skip class="font-mono text-gray-700 font-medium">---</span>
         </div>
-        <div class="flex flex-col">
-          <span class="text-[10px] text-gray-500 uppercase font-semibold">Rows</span>
-          <span id="metricRows" class="font-mono text-gray-700 font-medium">---</span>
+        <div class="flex items-baseline gap-1.5 metric-cell">
+          <!-- 文の種類で指すものが変わる。見出しは js/ui/results.js の
+               setRowsMetricKind() が「取得した行」「変えた行」へ差し替える -->
+          <span id="metricRowsLabel" class="text-xs text-gray-600 font-semibold">取得した行</span>
+          <span id="metricRows" data-i18n-skip class="font-mono text-gray-700 font-medium">---</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <!-- 読み取り専用のあいだ出す印。以前は書き込みが失敗して初めて判った -->
+          <span id="readOnlyBadge" data-i18n-skip class="hidden text-xs font-medium text-amber-800 bg-amber-100 border border-amber-300 rounded px-2 py-0.5"></span>
+        </div>
+        <!-- いま出ている表を出した文。編集欄の中身は「次に実行するもの」であって、
+             実行してから 1 文字でも打てば画面の結果とは別物になる。
+             文言は js/ui/results.js の setResultSource() が入れる -->
+        <div id="resultSourceCell" class="flex items-baseline gap-1.5 metric-cell min-w-0">
+          <span class="text-xs text-gray-600 font-semibold">この結果の元</span>
+          <span id="resultSource" data-i18n-skip class="hidden font-mono text-xs text-gray-600 truncate max-w-[22rem]" title=""></span>
+        </div>
+        <!-- 留めた結果があることは、留めたボタン自身の色でしか判らなかった。
+             そのボタンは「そのほか」の中に畳まれているので、**開かないと見えない**。
+             留めているあいだだけ、畳まれていない場所へ印を出す。
+             文言は js/ui/diff.js の syncPinUi() が入れる -->
+        <button id="pinnedBadge" type="button" data-i18n-skip
+                class="hidden items-center gap-1.5 text-xs text-blue-800 bg-blue-50 border border-blue-300 rounded px-2 py-0.5 hover:bg-blue-100 transition-colors"></button>
+        <!-- セルを範囲選択したときだけ出る。表計算の人がまず探す場所なので、
+             実行時間・件数と同じ並びに置く（2 セル以上を囲んだときだけ） -->
+        <!-- 2 セル以上を囲んだときだけ出す。値だけ隠しても見出しは残るので、
+             箱ごと hidden にしておき、js/ui/results.js の syncSelectionMetric() が開け閉めする -->
+        <div class="hidden items-baseline gap-1.5 metric-cell">
+          <span class="text-xs text-gray-600 font-semibold">選択</span>
+          <span id="selectionStat" data-i18n-skip class="hidden font-mono text-gray-700 font-medium"></span>
         </div>
       </div>
 
-      <div class="flex items-center gap-3">
+      <div id="resultActions" class="flex flex-wrap items-center gap-x-2 gap-y-2">
+        <!-- 表 / グラフ の切り替え。同じ結果セットの見せ方を変えるだけで、再実行はしない。
+             集計は書けるのに読み取れるのが数字の列だけ、という状態を埋めるためのもの -->
+        <!-- ボタン側に bg-white を置かないこと。選択中は JS が bg-blue-600 を足すが、
+             生成済み CSS では .bg-blue-600 が .bg-white より前に出るので、
+             両方付いていると白が勝って**選択中のボタンが白抜き文字の白地**になる
+             （文字が消える）。地色は外枠に持たせ、ボタンは透明のままにする -->
+        <div id="resultViewToggle" class="flex border border-gray-300 rounded overflow-hidden text-xs shadow-sm bg-white" role="group" aria-label="結果の見せ方">
+          <!-- ラベルは「グリッド」。ここを「表」にすると、サイドバー見出しの「表」と
+               同じ辞書キーになり、英語表示で Tables（表の一覧）になってしまう。
+               画面の他の場所（ショートカット一覧）でも「結果グリッド」と呼んでいる -->
+          <button type="button" data-view="table" class="px-2.5 py-1.5 hover:bg-gray-100 transition-colors" title="表で見る">グリッド</button>
+          <button type="button" data-view="chart" class="px-2.5 py-1.5 hover:bg-gray-100 border-l border-gray-300 transition-colors" title="グラフで見る（棒 / 折れ線 / 円）">グラフ</button>
+        </div>
         <!-- 結果セットの絞り込み（全列を対象にした部分一致。商用クライアントのグリッドフィルタ相当） -->
         <div class="relative">
-          <svg class="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
-          <input id="resultFilter" type="text" autocomplete="off" placeholder="結果を絞り込み" class="w-44 bg-white border border-gray-300 text-gray-700 text-xs rounded pl-8 pr-7 py-1.5 shadow-sm outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
-          <button id="resultFilterClear" title="クリア" class="absolute right-1.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 text-xs px-1 rounded hover:bg-gray-100 leading-none">✕</button>
+          <svg aria-hidden="true" class="w-3.5 h-3.5 text-gray-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+          <input id="resultFilter" type="text" autocomplete="off" placeholder="結果を絞り込み" aria-label="結果を絞り込み" class="w-44 bg-white border border-gray-300 text-gray-700 text-xs rounded pl-8 pr-7 py-1.5 shadow-sm outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
+          <button id="resultFilterCase" type="button" aria-pressed="false" title="大文字と小文字を区別する" aria-label="大文字と小文字を区別する"
+                  class="absolute right-7 top-1/2 -translate-y-1/2 text-gray-600 hover:text-gray-800 text-[11px] font-semibold w-6 h-6 grid place-items-center rounded hover:bg-gray-100 leading-none">Aa</button>
+          <button id="resultFilterClear" aria-label="結果の絞り込みを消す" title="結果の絞り込みを消す" class="absolute right-0.5 top-1/2 -translate-y-1/2 text-gray-600 hover:text-gray-800 text-xs w-6 h-6 grid place-items-center rounded hover:bg-gray-100 leading-none">✕</button>
         </div>
-        <button id="exportCsvBtn" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm disabled:opacity-50 disabled:bg-gray-100 transition-colors" disabled>
-          Export CSV
-        </button>
-        <button id="exportJsonBtn" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm disabled:opacity-50 disabled:bg-gray-100 transition-colors" disabled>
-          Export JSON
-        </button>
-        <!-- 結果を他所へ貼るための書式。Markdown は課題票やレビューへ、INSERT は別DBへの移送に使う -->
-        <button id="copyMdBtn" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm disabled:opacity-50 disabled:bg-gray-100 transition-colors" disabled title="結果を Markdown 表としてクリップボードへコピー">
-          Copy MD
-        </button>
-        <button id="copyTsvBtn" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm disabled:opacity-50 disabled:bg-gray-100 transition-colors" disabled title="結果を TSV としてコピー（表計算ソフトへそのまま貼れる）">
-          Copy TSV
-        </button>
-        <button id="copyInsertBtn" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm disabled:opacity-50 disabled:bg-gray-100 transition-colors" disabled title="結果を INSERT 文としてクリップボードへコピー">
-          Copy INSERT
-        </button>
+        <!-- 「結果を外へ出す」5 つは 1 つのメニューへ畳む。
+             常時 5 個並べていたせいで、1280px 幅ではツールバーが 2 段に折り返し、
+             結果領域が画面の 35% まで縮んでいた（1440px 以上なら 1 段）。
+             v1.24 でサイドバーの 4 ボタンを「データ」1 つへ集約したのと同じ整理。
+             ボタンの id は据え置き（setResultExportEnabled と検査が参照する） -->
+        <div class="relative">
+          <button id="exportMenuBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu"
+                  title="絞り込み後の全行が対象です（表示件数の設定は影響しません）"
+                  class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm disabled:opacity-50 disabled:bg-gray-100 transition-colors" disabled>
+            書き出し ▾
+          </button>
+          <div id="exportMenu" role="menu" aria-labelledby="exportMenuBtn"
+               class="hidden absolute right-0 mt-1 z-40 w-72 bg-white border border-gray-200 rounded-md shadow-xl py-1 text-xs">
+            <!-- 6 通り並んでいるだけで、**どれを選べばよいかの目安**がどこにも無かった。
+                 名前ではなく「誰に渡すか」で読めるように、行き先を添える -->
+            <div class="px-3 pt-1 pb-0.5 text-[11px] font-semibold text-gray-500">ファイルにする</div>
+            <button id="exportCsvBtn" role="menuitem" title="絞り込み後の全行を書き出します（表示件数の設定は影響しません）" class="w-full text-left px-3 py-1.5 text-gray-700 hover:bg-gray-100 disabled:opacity-50 transition-colors" disabled>
+              CSV 書き出し<div class="text-[11px] text-gray-500">Excel・表計算ソフトで開く</div>
+            </button>
+            <button id="exportJsonBtn" role="menuitem" title="絞り込み後の全行を書き出します（表示件数の設定は影響しません）" class="w-full text-left px-3 py-1.5 text-gray-700 hover:bg-gray-100 disabled:opacity-50 transition-colors" disabled>
+              JSON 書き出し<div class="text-[11px] text-gray-500">プログラムに渡す</div>
+            </button>
+            <!-- 道具を持っていない人へ渡すための経路。SQL・表・グラフを 1 枚の HTML に畳む -->
+            <button id="exportReportBtn" role="menuitem" title="SQL・結果の表・グラフを 1 枚の HTML にまとめて書き出します（外部への参照なし）" class="w-full text-left px-3 py-1.5 text-gray-700 hover:bg-gray-100 disabled:opacity-50 transition-colors" disabled>
+              レポート (HTML) 書き出し<div class="text-[11px] text-gray-500">ブラウザで開くだけの 1 枚。SQL と表とグラフ入り</div>
+            </button>
+            <div class="my-1 border-t border-gray-100" role="separator"></div>
+            <!-- 結果を他所へ貼るための書式。Markdown は課題票やレビューへ、INSERT は別DBへの移送に使う -->
+            <div class="px-3 pt-1 pb-0.5 text-[11px] font-semibold text-gray-500">その場で貼る</div>
+            <button id="copyMdBtn" role="menuitem" class="w-full text-left px-3 py-1.5 text-gray-700 hover:bg-gray-100 disabled:opacity-50 transition-colors" disabled title="結果を Markdown 表としてクリップボードへコピー">
+              Markdown コピー<div class="text-[11px] text-gray-500">課題票・チャット・レビューへ</div>
+            </button>
+            <button id="copyTsvBtn" role="menuitem" class="w-full text-left px-3 py-1.5 text-gray-700 hover:bg-gray-100 disabled:opacity-50 transition-colors" disabled title="結果を TSV としてコピー（表計算ソフトへそのまま貼れる）">
+              TSV コピー<div class="text-[11px] text-gray-500">表計算のシートへそのまま貼る</div>
+            </button>
+            <button id="copyInsertBtn" role="menuitem" class="w-full text-left px-3 py-1.5 text-gray-700 hover:bg-gray-100 disabled:opacity-50 transition-colors" disabled title="結果を INSERT 文としてクリップボードへコピー">
+              INSERT コピー<div class="text-[11px] text-gray-500">別のデータベースへ移す</div>
+            </button>
+          </div>
+        </div>
         <!-- 編集可能な結果グリッドでの行操作。読み取り専用のときは無効化される -->
-        <button id="addRowBtn" class="text-green-700 hover:text-green-900 text-xs border border-green-300 bg-green-50 hover:bg-green-100 px-3 py-1.5 rounded shadow-sm disabled:opacity-40 disabled:bg-gray-100 disabled:text-gray-500 disabled:border-gray-300 transition-colors" disabled title="基底表へ空の行を追加する">+ Row</button>
-        <button id="delRowBtn" class="text-red-700 hover:text-red-900 text-xs border border-red-300 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded shadow-sm disabled:opacity-40 disabled:bg-gray-100 disabled:text-gray-500 disabled:border-gray-300 transition-colors" disabled title="選択中の行を基底表から削除する">− Row</button>
-        <button id="openHistoryBtn" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm transition-colors" title="クエリ履歴">History</button>
-        <button id="openShortcutsBtn" class="text-gray-500 hover:text-gray-800 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-2 py-1.5 rounded shadow-sm transition-colors" title="キーボードショートカット (?)">?</button>
+        <button id="addRowBtn" class="text-green-800 hover:text-green-900 text-xs border border-green-300 bg-green-50 hover:bg-green-100 px-3 py-1.5 rounded shadow-sm disabled:opacity-40 disabled:bg-gray-100 disabled:text-gray-500 disabled:border-gray-300 transition-colors" disabled title="基底表へ空の行を追加する">＋ 行</button>
+        <button id="delRowBtn" class="text-red-700 hover:text-red-900 text-xs border border-red-300 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded shadow-sm disabled:opacity-40 disabled:bg-gray-100 disabled:text-gray-500 disabled:border-gray-300 transition-colors" disabled title="選択中の行を基底表から削除する">－ 行</button>
+        <!-- 結果の比較。留めた結果と、次に出した結果を行単位で突き合わせる。
+             「直す前」と「直した後」を目で覚えておく作業を無くす -->
+        <!-- ここから下は「使う人は使うが、毎回は使わない」もの。
+             13 個を一列に並べていたので、**よく使う 4 つ**（表/グラフ・絞り込み・
+             書き出し・行の増減）が同じ重さで埋もれていた。消さずに畳む -->
+        <details id="resultMoreDetails" class="inline-block align-middle">
+          <summary class="cursor-pointer select-none text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm transition-colors inline-block" title="留める・比較・履歴・コマンド・キー操作">そのほか</summary>
+          <div class="inline-flex items-center gap-2 ml-2 align-middle">
+            <button id="pinResultBtn" aria-pressed="false" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-2 py-1.5 rounded shadow-sm transition-colors" title="いまの結果を留める（あとで次の結果と比べる）" aria-label="いまの結果を留める">📌 留める</button>
+            <button id="diffResultBtn" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm transition-colors" title="先に 📌 で結果を留めてください">比較</button>
+            <button id="openHistoryBtn" data-opens="historyModal" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm transition-colors" title="クエリ履歴">履歴</button>
+            <!-- コマンドパレット。Ctrl+K を知らないと開けないうえ、
+                 「実行時間を見る（遅いクエリ）」はここからしか辿れなかった -->
+            <button id="openPaletteBtn" class="text-gray-600 hover:text-gray-900 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded shadow-sm transition-colors" title="操作を名前で探して実行する (Ctrl + K)">コマンド</button>
+            <button id="openShortcutsBtn" data-opens="shortcutModal" class="text-gray-500 hover:text-gray-800 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-2 py-1.5 rounded shadow-sm transition-colors" title="キーボードショートカット (?)" aria-label="キーボードショートカット">? キー操作</button>
+          </div>
+        </details>
         <div class="flex items-center gap-2">
-          <label class="text-[10px] text-gray-500 uppercase font-semibold">Limit</label>
+          <label for="displayLimit" title="画面に描く件数の上限です。クエリには手を加えないので、取得した行数は変わりません。書き出し・コピーも常に絞り込み後の全行が対象です" class="text-xs text-gray-600 font-semibold">画面に出す件数</label>
           <select id="displayLimit" class="bg-white border border-gray-300 text-gray-700 text-xs rounded px-2 py-1 outline-none shadow-sm focus:border-blue-500 cursor-pointer">
             <option value="100" selected>100</option>
             <option value="1000">1,000</option>
             <option value="10000">10,000</option>
-            <option value="all">All</option>
+            <option value="all">全件</option>
           </select>
         </div>
       </div>
@@ -271,50 +921,80 @@
     <div id="resultTabs" class="hidden flex-wrap items-center gap-1 px-4 pt-2 border-b border-gray-200 bg-gray-50"></div>
 
     <!-- 結果エリア -->
-    <div id="resultsContainer" class="flex-1 overflow-auto p-4 relative">
+    <!-- 実行の結末を支援技術へ伝える窓口。画面には出さない（sr-only）。
+         これが無かったころ、Ctrl+Enter を押しても読み上げは無音で、
+         3 件返ったのか表が無くて失敗したのかを知る手段が無かった
+         （唯一の aria-live はトーストで、SELECT の成功では鳴らない）。
+         文言は js/ui/query-runner.js の announceResult() が入れる -->
+    <p id="resultAnnounce" role="status" aria-live="polite" aria-atomic="true" class="sr-only" data-i18n-skip></p>
+    <h2 class="sr-only">結果</h2>
+    <div id="resultsContainer" tabindex="-1" class="flex-1 overflow-auto p-4 relative">
+      <!-- 文が出した警告。**トーストは消えるが、ここは残る**。
+           WHERE なしの全行更新のような話は、あとから「何が起きたのか」を
+           確かめに来たときに読めないと意味がない -->
+      <div id="resultWarnings" data-i18n-skip class="hidden shrink-0 mx-4 mt-2 text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded px-3 py-2"></div>
       <div id="resultsArea" data-i18n-skip class="min-h-full flex flex-col">
-        <div class="m-auto text-gray-400 text-sm">Run a query to see results.</div>
+        <!-- 起動中の表示。読み込むスクリプトが 39 本あり、終わるまで画面は動かないので、
+             「出ているのに反応しない」ではなく「用意している」と判るようにする。
+             js/main.js が読み込みを終えたところで、下の案内へ差し替える -->
+        <div id="bootLoading" class="m-auto flex items-center gap-2 text-gray-500 text-sm">
+          <span class="inline-block w-3.5 h-3.5 rounded-full border-2 border-gray-300 border-t-blue-500 animate-spin" aria-hidden="true"></span>
+          <span>用意しています…</span>
+        </div>
+        <div id="bootReady" class="hidden m-auto text-gray-500 text-sm">クエリを実行すると、ここに結果が出ます。</div>
       </div>
     </div>
     
     <!-- システムメッセージ (Toast) -->
     <!-- トーストは JS が i18nT() で組み立てて流すので、言語切り替えの走査対象にしない
          （出したあとの文言を後から訳し直しても意味が無い。コンソールのログと同じ扱い） -->
-    <div id="toastMsg" data-i18n-skip class="absolute bottom-4 right-4 px-4 py-2 rounded shadow-lg transition-opacity duration-300 opacity-0 pointer-events-none z-50 text-sm font-medium"></div>
+    <div id="toastMsg" data-i18n-skip role="status" aria-live="polite" class="absolute bottom-4 right-4 px-4 py-2 rounded shadow-lg transition-opacity duration-300 opacity-0 pointer-events-none z-50 text-sm font-medium"></div>
   </main>
 
   <!-- ============================================================================ -->
   <!-- モーダル: スキーマ編集 -->
   <!-- ============================================================================ -->
-  <div id="schemaModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+  <div id="schemaModal" role="dialog" aria-modal="true" aria-labelledby="schemaModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
     <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-2xl p-6 m-4 flex flex-col gap-4 max-h-[90vh]">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
-        <h2 class="text-lg font-bold text-gray-800 flex items-center gap-2">
-          <svg class="w-5 h-5 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
-          Table Editor: <span id="schemaTableName" class="text-blue-600 font-mono"></span>
+        <h2 id="schemaModalTitle" class="text-lg font-bold text-gray-800 flex items-center gap-2">
+          <svg aria-hidden="true" class="w-5 h-5 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+          <span id="schemaModalVerb">表の編集:</span>
+          <span id="schemaTableName" data-i18n-skip class="text-blue-600 font-mono"></span>
+          <!-- 新規作成のときだけ出る名前欄。既存表の編集では表名は変えられない
+               （改名は SQL の RENAME で行う） -->
+          <input id="schemaNewTableName" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="例: sales_2026" aria-label="新しい表の名前"
+                 class="hidden text-base font-mono text-blue-600 border border-gray-300 rounded px-2 py-1 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                 pattern="[a-zA-Z_][a-zA-Z0-9_]*" maxlength="64">
         </h2>
-        <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
       </div>
       
       <div class="flex-1 overflow-y-auto p-1 space-y-2" id="schemaColumnList">
          <!-- JSでカラムリストを描画 -->
       </div>
-      <button id="schemaAddColBtn" class="text-sm text-blue-600 font-medium hover:text-blue-800 text-left w-fit px-2 py-1 hover:bg-blue-50 rounded transition-colors shrink-0">+ Add Column</button>
+      <button id="schemaAddColBtn" class="text-sm text-blue-600 font-medium hover:text-blue-800 text-left w-fit px-2 py-1 hover:bg-blue-50 rounded transition-colors shrink-0">＋ 列を追加</button>
 
       <div class="mt-2 shrink-0">
          <label class="text-xs font-semibold text-gray-500 uppercase tracking-widest flex items-center gap-1 mb-1">
-           <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"></path></svg>
-           Dynamic Preview
+           <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"></path></svg>
+           生成される DDL
          </label>
          <pre id="schemaPreviewText" class="w-full h-28 bg-gray-800 border-gray-700 rounded-md p-3 text-sm font-mono text-green-400 overflow-y-auto shadow-inner whitespace-pre-wrap select-all"></pre>
       </div>
 
+      <!-- 保存で失われるもの（列の削除・型変換）の予告。
+           データ画面は破壊的操作を 1 件ずつ説明しているのに、
+           ここだけ無警告で dropColumn / changeColumnType を走らせていた -->
+      <div id="schemaDangerMsg" data-i18n-skip class="hidden text-sm text-amber-800 bg-amber-50 border border-amber-300 p-2.5 rounded shrink-0"></div>
+
       <div id="schemaErrorMsg" class="hidden text-sm text-red-600 bg-red-50 border border-red-200 p-2.5 rounded shrink-0 font-medium"></div>
 
       <div class="pt-3 flex justify-end gap-2 border-t border-gray-100 shrink-0">
-        <button class="closeModalBtn bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">Cancel</button>
-        <button id="execSchemaSaveBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2 rounded text-sm font-medium transition-colors shadow-sm">Save Schema</button>
+        <button class="closeModalBtn bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">キャンセル</button>
+        <button id="execSchemaSaveBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2 rounded text-sm font-medium transition-colors shadow-sm">スキーマを保存</button>
       </div>
     </div>
   </div>
@@ -322,24 +1002,37 @@
   <!-- ============================================================================ -->
   <!-- モーダル: コマンドリファレンス -->
   <!-- ============================================================================ -->
-  <div id="helpModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
-    <div id="helpOverlay" class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm cursor-pointer"></div>
+  <div id="helpModal" role="dialog" aria-modal="true" data-autofocus="helpSearchInput" aria-labelledby="helpModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+    <!-- 他の 13 枚と同じく背景クリックで閉じる。
+         cursor-pointer だけ付いていて閉じないので、押せるように見えて反応しない状態だった -->
+    <div id="helpOverlay" class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-3xl p-6 m-4 flex flex-col gap-4 max-h-[85vh]">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3">
-        <h2 class="text-lg font-bold text-gray-800">Command Reference</h2>
-        <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+        <h2 id="helpModalTitle" class="text-lg font-bold text-gray-800">コマンドリファレンス</h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
       </div>
+      <!-- エラー文が英語なのは仕様（機械が読む errorCode と対にしてある）だが、
+           そう書いてある場所が docs の中にしか無かった。ここが目に入る場所 -->
+      <!-- 中に <span> を入れると段落まるごとが 1 つの辞書キーになる（i18nIsUnit）。
+           強調のために分けたら訳が当たらなくなったので、素の 1 文にしてある -->
+      <p class="text-xs text-gray-600 bg-gray-50 border border-gray-200 rounded px-2 py-1.5">実行時のエラー文は英語です。表示言語の設定は画面の文言にだけ効きます（エラーには機械が読む errorCode が付きます）。</p>
       <div class="flex items-center gap-2 flex-wrap">
-        <label class="text-sm text-gray-600 font-medium">Target Table:</label>
+        <label for="helpTableSelect" class="text-sm text-gray-600 font-medium">対象の表:</label>
         <select id="helpTableSelect" class="bg-gray-50 border border-gray-300 text-gray-800 text-sm rounded px-3 py-1.5 focus:border-blue-500 outline-none cursor-pointer"></select>
-        <span id="helpSearchCount" class="text-xs text-gray-400 ml-auto"></span>
+        <span id="helpSearchCount" class="text-xs text-gray-500 ml-auto"></span>
       </div>
       <div class="relative">
-        <svg class="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+        <svg aria-hidden="true" class="w-4 h-4 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
         <input id="helpSearchInput" type="text" autocomplete="off" placeholder="コマンドを検索 (例: JOIN, DATE, INSERT, JSON)" class="w-full bg-gray-50 border border-gray-300 text-gray-800 text-sm rounded pl-9 pr-9 py-2 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none">
-        <button id="helpSearchClear" title="クリア" class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 text-sm px-1.5 rounded hover:bg-gray-100 leading-none">✕</button>
+        <button id="helpSearchClear" aria-label="リファレンスの検索を消す" title="リファレンスの検索を消す" class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-gray-600 text-sm px-1.5 rounded hover:bg-gray-100 leading-none">✕</button>
       </div>
-      <div id="helpNoResults" class="hidden text-sm text-gray-400 text-center py-10">一致するコマンドがありません。</div>
+      <!-- 60 カテゴリ・590 項目・縦 4 万px（表示領域の 105 画面分）を
+           目次なしでスクロールさせていたので、飛べるようにする -->
+      <div class="flex items-center gap-2 mt-1 shrink-0">
+        <label for="helpCatJump" class="text-xs text-gray-600 shrink-0">カテゴリへ移動</label>
+        <select id="helpCatJump" class="flex-1 min-w-0 bg-white border border-gray-300 text-gray-700 text-xs rounded px-2 py-1 outline-none shadow-sm focus:border-blue-500 cursor-pointer"></select>
+      </div>
+      <div id="helpNoResults" class="hidden text-sm text-gray-500 text-center py-10">一致するコマンドがありません。</div>
       <div class="overflow-y-auto pr-2 mt-1 space-y-5" id="helpContent" data-i18n-skip></div>
     </div>
   </div>
@@ -350,21 +1043,28 @@
        画面上で説明する。旧 generatorModal / csvModal の入力要素は ID を保ったまま
        このモーダルのタブへ移設している） -->
   <!-- ============================================================================ -->
-  <div id="dataModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+  <div id="dataModal" role="dialog" aria-modal="true" aria-labelledby="dataModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
     <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-2xl p-6 m-4 flex flex-col gap-4 max-h-[88vh]">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3">
-        <h2 class="text-lg font-bold text-gray-800">データ — 保存 / 読み込み / 入出力</h2>
-        <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+        <h2 id="dataModalTitle" class="text-lg font-bold text-gray-800">データ — 保存 / 読み込み / 入出力</h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
       </div>
 
-      <!-- タブ -->
-      <div class="flex gap-1 border-b border-gray-200 -mb-1 flex-wrap" role="tablist">
-        <button class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-blue-600 text-blue-700" data-pane="dataPaneBrowser" role="tab">このブラウザ</button>
-        <button class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="dataPaneFile" role="tab">ファイル</button>
-        <button class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="dataPaneExport" role="tab">書き出し</button>
-        <button class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="dataPaneImport" role="tab">読み込み</button>
-        <button id="openGeneratorBtn" class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="dataPaneGen" role="tab">テストデータ</button>
+      <!-- タブ。
+           5 枚を平らに並べていたので、**保存の話が「このブラウザ」と「DB ファイル」の
+           2 枚に割れている**ことが読み取れなかった（どちらも「どこへ残すか」の話）。
+           意味で 3 つに束ねて、束の名前を先に出す -->
+      <div class="flex gap-1 border-b border-gray-200 -mb-1 flex-wrap items-center" role="tablist">
+        <span class="text-xs text-gray-500 font-semibold pr-1">残す:</span>
+        <button class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-blue-600 text-blue-700" data-pane="dataPaneBrowser" role="tab" title="この端末のブラウザの中へ自動保存する（既定）">このブラウザ</button>
+        <button class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="dataPaneFile" role="tab" title="データベース全体を 1 つのファイルとして開く／上書き保存する">DB ファイル</button>
+        <span class="text-gray-300 px-1" aria-hidden="true">|</span>
+        <span class="text-xs text-gray-500 font-semibold pr-1">出し入れ:</span>
+        <button id="openImportBtn" class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="dataPaneImport" role="tab" title="他のツールが作ったファイルを取り込む">読み込み</button>
+        <button class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="dataPaneExport" role="tab" title="他のツールで読める形へ出す">書き出し</button>
+        <span class="text-gray-300 px-1" aria-hidden="true">|</span>
+        <button id="openGeneratorBtn" class="dataTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="dataPaneGen" role="tab" title="試すためのデータを用意する">見本・テストデータ</button>
       </div>
 
       <div class="overflow-y-auto pr-1 -mr-1">
@@ -380,21 +1080,34 @@
               <span class="font-semibold">変更は 1 秒後にこのブラウザへ自動保存されます。</span>
               下のボタンは、その保存を今すぐ行う / 保存した地点へ戻す / 消して作り直すためのものです。
             </p>
-            <p class="text-xs text-blue-900/80 leading-relaxed mt-1.5">
-              保存先はこのブラウザのこのサイト（IndexedDB）だけです。<span class="font-medium">閲覧データを削除すると消え、他の端末やブラウザからは見えません</span>。
-              持ち出す・バックアップを取るなら <span class="font-medium">ファイル</span> タブか <span class="font-medium">書き出し</span> タブを使ってください。
-            </p>
+            <details class="mt-1.5">
+              <summary class="text-xs text-blue-900/80 cursor-pointer hover:underline">保存先と、消える条件について</summary>
+              <p class="text-xs text-blue-900/80 leading-relaxed mt-1">
+                保存先はこのブラウザのこのサイト（IndexedDB）だけです。<span class="font-medium">閲覧データを削除すると消え、他の端末やブラウザからは見えません</span>。
+                持ち出す・バックアップを取るなら <span class="font-medium">DB ファイル</span> タブか <span class="font-medium">書き出し</span> タブを使ってください。
+              </p>
+            </details>
           </div>
 
-          <div id="idbStatusLine" data-i18n-skip class="text-[11px] text-gray-500 border border-gray-200 rounded px-3 py-2"></div>
+          <div id="idbStatusLine" data-i18n-skip class="text-xs text-gray-500 border border-gray-200 rounded px-3 py-2"></div>
+          <!-- 保存が暗号化されているか。Web Crypto が無い文脈（http:// の LAN アドレス等）では
+               黙って平文になるので、必ずここに出す。文言は data-io.js の refreshStorageInfo が入れる -->
+          <div id="idbCryptoLine" data-i18n-skip class="text-xs text-gray-500 mt-1"></div>
+          <!-- 使用量・上限・永続化。ブラウザDBの失敗はほぼ容量なので、
+               「保存に失敗しました」で初めて知るのではなく常に見せる。
+               文言は js/ui/data-io.js の refreshStorageQuota() が入れる -->
+          <div id="idbQuotaLine" data-i18n-skip class="text-xs text-gray-500 mt-1"></div>
+          <div class="mt-2">
+            <button id="persistBtn" type="button"
+                    class="text-xs text-blue-700 border border-blue-300 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded transition-colors"
+                    title="ブラウザに「この保存領域を消さない」よう申請します">保存領域の保持を申請する</button>
+          </div>
 
           <div class="border border-gray-200 rounded p-3 flex items-center justify-between gap-3">
             <div>
               <div class="text-sm font-semibold text-gray-800">今すぐ保存 <span class="ml-1 font-mono text-[10px] bg-gray-100 border border-gray-300 rounded px-1 py-0.5 text-gray-600">Ctrl + S</span></div>
               <p class="text-xs text-gray-500 leading-relaxed mt-0.5">
-                現在の状態をこのブラウザへ書き込みます。<span class="font-medium">変更のあった表だけ</span>を書き直すので、
-                表が増えても待たされません。自動保存があるので普段は不要ですが、タブを閉じる直前など
-                確実に書いておきたいときに押してください。
+                現在の状態をこのブラウザへ書き込みます。自動保存があるので普段は不要です。
               </p>
             </div>
             <button id="saveIdbBtn" class="shrink-0 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">保存</button>
@@ -434,14 +1147,17 @@
               普通のアプリと同じ<span class="font-medium">「開く → 編集 → 上書き保存」</span>で、
               別の端末へ持ち出す・世代のバックアップを取る・チームで共有するといった扱いができます。
             </p>
-            <p class="text-xs text-gray-500 leading-relaxed mt-1.5">
-              中身は表・ビュー・トリガーなどを含む復元用のテキストです。SQL として読みたいだけなら
-              <span class="font-medium">書き出し</span> タブの SQL ダンプを使ってください。
-            </p>
+            <details class="mt-1.5">
+              <summary class="text-xs text-gray-500 cursor-pointer hover:underline">中身について</summary>
+              <p class="text-xs text-gray-500 leading-relaxed mt-1">
+                表・ビュー・トリガーなどを含む復元用のテキストです。SQL として読みたいだけなら
+                <span class="font-medium">書き出し</span> タブの SQL ダンプを使ってください。
+              </p>
+            </details>
           </div>
 
           <div id="openFileName" data-i18n-skip class="text-[11px] text-gray-500 border border-gray-200 rounded px-3 py-2"></div>
-          <div id="fileApiNote" data-i18n-skip class="hidden text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-2"></div>
+          <div id="fileApiNote" data-i18n-skip class="hidden text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-2"></div>
 
           <div class="border border-gray-200 rounded p-3 flex items-center justify-between gap-3">
             <div>
@@ -477,39 +1193,9 @@
         </div>
 
         <!-- 書き出し -->
-        <div id="dataPaneExport" class="dataPane hidden flex-col gap-3">
-          <div class="border border-gray-200 rounded p-3 flex flex-col gap-2">
-            <div class="flex items-center justify-between gap-3">
-              <div>
-                <div class="text-sm font-semibold text-gray-800">SQL ダンプ (.sql)</div>
-                <p class="text-xs text-gray-500 leading-relaxed mt-0.5">
-                  全テーブルの <code class="bg-gray-100 px-1 rounded">CREATE TABLE</code> と
-                  <code class="bg-gray-100 px-1 rounded">INSERT</code> を 1 つのテキストにします。
-                  別のブラウザや別の DB へ移すとき、または変更をファイルとして残すときに使います。
-                </p>
-              </div>
-              <button id="exportSqlBtn" class="shrink-0 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">書き出す</button>
-            </div>
-            <div id="exportSqlInfo" data-i18n-skip class="text-[11px] text-gray-400"></div>
-          </div>
-
-          <div class="border border-gray-200 rounded p-3 flex items-center justify-between gap-3">
-            <div>
-              <div class="text-sm font-semibold text-gray-800">JSON (.json)</div>
-              <p class="text-xs text-gray-500 leading-relaxed mt-0.5">
-                全テーブルを <code class="bg-gray-100 px-1 rounded">{ 表名: [行, ...] }</code> の形で書き出します。
-                他のツールやスクリプトへ渡すとき向けです。結果セットだけが要るなら、結果ツールバーの
-                <span class="font-medium">Export JSON</span> を使ってください。
-              </p>
-            </div>
-            <button id="exportJsonAllBtn" class="shrink-0 bg-white hover:bg-gray-100 border border-gray-300 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">書き出す</button>
-          </div>
-        </div>
-
-        <!-- 読み込み -->
         <div id="dataPaneImport" class="dataPane hidden flex-col gap-3">
           <div id="dataDropZone" class="border-2 border-dashed border-gray-300 rounded p-4 text-center text-xs text-gray-500 transition-colors">
-            ここに <span class="font-medium">.sql</span> / <span class="font-medium">.csv</span> ファイルをドラッグ&amp;ドロップしても読み込めます
+            ここでなくても、画面のどこへでもファイルを落とせます。表計算からコピーして貼り付けても取り込めます。
           </div>
 
           <div class="border border-gray-200 rounded p-3 flex flex-col gap-2">
@@ -521,39 +1207,25 @@
                   書き出した SQL ダンプを戻すときに使います。<span class="font-medium">失敗した文はエラー内容ごと下に表示します</span>。
                 </p>
               </div>
-              <button id="importSqlBtn" class="shrink-0 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">ファイルを選ぶ</button>
+              <button id="importSqlBtn" class="shrink-0 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">SQL ファイルを選ぶ</button>
             </div>
           </div>
 
+          <!-- CSV はここで取り込まず、内容を見せる画面へ渡す。
+               ここで直接読むと文字コードを UTF-8 に決め打ちすることになり、
+               Excel が書く Shift_JIS のファイルが黙って文字化けしたまま表になる -->
           <div class="border border-gray-200 rounded p-3 flex flex-col gap-3">
-            <div>
-              <div class="text-sm font-semibold text-gray-800">CSV ファイル (.csv)</div>
-              <p class="text-xs text-gray-500 leading-relaxed mt-0.5">
-                1 行目をヘッダーとして読み、行を取り込みます。引用符の中のカンマ・改行にも対応します。
-                取り込み先に <span class="font-medium">「新しい表を作る」</span>を選ぶと、ヘッダーから列を作り型を推定します。
-              </p>
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div class="flex flex-col gap-1">
-                <label class="text-xs text-gray-600 font-medium" for="csvTableSelect">取り込み先</label>
-                <select id="csvTableSelect" data-i18n-skip class="bg-gray-50 border border-gray-300 text-gray-800 text-sm rounded px-3 py-2 w-full focus:border-blue-500 outline-none cursor-pointer"></select>
+            <div class="flex items-center justify-between gap-3">
+              <div>
+                <div class="text-sm font-semibold text-gray-800">CSV ファイル (.csv / .tsv)</div>
+                <p class="text-xs text-gray-500 leading-relaxed mt-0.5">
+                  取り込む前に<span class="font-medium">先頭 20 行を表示</span>します。文字コード（Excel の CSV は Shift_JIS）・区切り文字・
+                  列名・型をそこで確かめてから取り込めます。日本語の見出しには使える列名を自動で割り当て、元の見出しは列の説明として残します。
+                </p>
               </div>
-              <div class="flex flex-col gap-1">
-                <label class="text-xs text-gray-600 font-medium" for="csvFileInput">CSV ファイル</label>
-                <input type="file" id="csvFileInput" accept=".csv,.txt" class="text-sm text-gray-600 file:mr-3 file:py-1.5 file:px-3 file:rounded file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer">
-              </div>
+              <button id="csvChooseBtn" class="shrink-0 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">CSV ファイルを選ぶ</button>
             </div>
-            <div id="csvNewTableRow" class="hidden flex-col gap-1">
-              <label class="text-xs text-gray-600 font-medium" for="csvNewTableName">新しい表の名前</label>
-              <input id="csvNewTableName" type="text" autocomplete="off" placeholder="例: sales_2026" class="bg-gray-50 border border-gray-300 text-gray-800 text-sm rounded px-3 py-2 w-full outline-none focus:border-blue-500">
-            </div>
-            <label class="flex items-center gap-2 text-xs text-gray-600">
-              <input id="csvReplaceChk" type="checkbox" class="rounded border-gray-300">
-              取り込む前に既存の行を削除する
-            </label>
-            <div class="flex justify-end">
-              <button id="execCsvImportBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">取り込む</button>
-            </div>
+            <input type="file" id="csvFileInput" accept=".csv,.tsv,.txt" class="hidden" aria-label="CSV ファイルを選ぶ">
           </div>
 
           <!-- 取り込み結果（成功件数・失敗した文の内容）。従来は件数しか出さず、
@@ -562,7 +1234,56 @@
         </div>
 
         <!-- テストデータ -->
+        <div id="dataPaneExport" class="dataPane hidden flex-col gap-3">
+          <div class="border border-gray-200 rounded p-3 flex flex-col gap-2">
+            <div class="flex items-center justify-between gap-3">
+              <div>
+                <div class="text-sm font-semibold text-gray-800">SQL ダンプ (.sql)</div>
+                <p class="text-xs text-gray-500 leading-relaxed mt-0.5">
+                  全ての表の <code class="bg-gray-100 px-1 rounded">CREATE TABLE</code> と
+                  <code class="bg-gray-100 px-1 rounded">INSERT</code> を 1 つのテキストにします。
+                  別のブラウザや別の DB へ移すとき、または変更をファイルとして残すときに使います。
+                </p>
+              </div>
+              <button id="exportSqlBtn" class="shrink-0 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">書き出す</button>
+            </div>
+            <div id="exportSqlInfo" data-i18n-skip class="text-xs text-gray-500"></div>
+          </div>
+
+          <div class="border border-gray-200 rounded p-3 flex items-center justify-between gap-3">
+            <div>
+              <div class="text-sm font-semibold text-gray-800">JSON (.json)</div>
+              <p class="text-xs text-gray-500 leading-relaxed mt-0.5">
+                全ての表を <code class="bg-gray-100 px-1 rounded">{ 表名: [行, ...] }</code> の形で書き出します。
+                他のツールやスクリプトへ渡すとき向けです。結果セットだけが要るなら、結果ツールバーの
+                <span class="font-medium">書き出し ▾</span> を使ってください。
+              </p>
+            </div>
+            <button id="exportJsonAllBtn" class="shrink-0 bg-white hover:bg-gray-100 border border-gray-300 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">書き出す</button>
+          </div>
+        </div>
+
+        <!-- 読み込み -->
         <div id="dataPaneGen" class="dataPane hidden flex-col gap-3">
+          <!-- 「ダミー行」しか無かったので、**試すためのデータが数字の羅列**だった。
+               examples/ には業務らしい CSV（受注 600 行・入金 587 行、わざと
+               突き合わない）が入っているが、このページは網へ出ない
+               （connect-src 'none'）ので取りに行けない。**同じ形をその場で作る**
+               ——file:// でも動き、57KB を同梱せずに済む -->
+          <div class="border border-gray-200 rounded p-3 flex flex-col gap-3">
+            <div>
+              <div class="text-sm font-semibold text-gray-800">見本の業務データ</div>
+              <p class="text-xs text-gray-500 leading-relaxed mt-0.5">
+                受注（600 行）と入金（587 行）を作ります。日付・地域・商品名の入った、
+                実際にありそうな形です。入金の無い受注が 13 件、金額の合わない受注が 1 件
+                混ざっているので、「突き合わせて、合わないものを見つける」まで試せます。
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="loadSampleDataBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">見本データを入れる</button>
+              <span id="sampleDataInfo" data-i18n-skip class="text-xs text-gray-500"></span>
+            </div>
+          </div>
           <div class="border border-gray-200 rounded p-3 flex flex-col gap-3">
             <div>
               <div class="text-sm font-semibold text-gray-800">ダミー行の生成</div>
@@ -593,38 +1314,198 @@
   <!-- ============================================================================ -->
   <!-- モーダル: クエリ履歴（検索して読み込み / 実行できる） -->
   <!-- ============================================================================ -->
-  <div id="historyModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+  <div id="historyModal" role="dialog" aria-modal="true" data-autofocus="historySearch" aria-labelledby="historyModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
     <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-3xl p-6 m-4 flex flex-col gap-3 max-h-[85vh]">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
-        <h2 class="text-lg font-bold text-gray-800">Query History <span id="historyCount" class="text-sm font-normal text-gray-400"></span></h2>
-        <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+        <h2 id="historyModalTitle" class="text-lg font-bold text-gray-800">クエリ履歴 <span id="historyCount" data-i18n-skip class="text-sm font-normal text-gray-500"></span></h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
       </div>
       <div class="relative shrink-0">
-        <svg class="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+        <svg aria-hidden="true" class="w-4 h-4 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
         <input id="historySearch" type="text" autocomplete="off" placeholder="履歴を検索" class="w-full bg-gray-50 border border-gray-300 text-gray-800 text-sm rounded pl-9 pr-3 py-2 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
       </div>
       <div id="historyList" data-i18n-skip class="overflow-y-auto flex-1 divide-y divide-gray-100 min-h-[8rem]"></div>
       <div class="pt-2 flex justify-between items-center border-t border-gray-100 shrink-0">
-        <button id="historyClearBtn" class="text-red-600 hover:text-red-800 text-xs border border-red-200 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded transition-colors">履歴を消去</button>
-        <span class="text-xs text-gray-400">クリックでエディタへ読み込み · Run で即実行</span>
+        <button id="historyClearBtn" class="text-red-600 hover:text-red-800 text-xs border border-red-200 bg-red-50 hover:bg-red-100 px-3 py-1.5 rounded transition-colors">履歴を削除</button>
+        <span class="text-xs text-gray-500">クリックでエディタへ読み込み · 「実行」でそのまま実行</span>
       </div>
+    </div>
+  </div>
+
+  <!-- ============================================================================ -->
+  <!-- モーダル: データ辞書（全部の表と列を 1 枚で見る）
+       ER 図は関係、列プロファイルは 1 表ずつ、ツリーは一覧。
+       「表 × 列」を横断して探せる面がどこにも無かったので足した。
+       COMMENT ON で書いた説明も、SQL の外で読める場所はここだけ -->
+  <!-- ============================================================================ -->
+  <div id="dictModal" role="dialog" aria-modal="true" data-autofocus="dictSearch" aria-labelledby="dictModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+    <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
+    <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-6xl p-6 m-4 flex flex-col gap-3 max-h-[88vh]">
+      <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
+        <h2 id="dictModalTitle" class="text-lg font-bold text-gray-800">データ辞書 <span id="dictCount" data-i18n-skip class="text-sm font-normal text-gray-500"></span></h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 shrink-0">
+        <div class="relative flex-1 min-w-[12rem]">
+          <svg aria-hidden="true" class="w-4 h-4 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+          <input id="dictSearch" type="text" autocomplete="off" placeholder="表・列・型・説明で検索" class="w-full bg-gray-50 border border-gray-300 text-gray-800 text-sm rounded pl-9 pr-8 py-2 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
+          <button id="dictSearchClear" aria-label="辞書の検索を消す" title="辞書の検索を消す" class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-gray-600 text-sm px-1 rounded hover:bg-gray-100 leading-none">✕</button>
+        </div>
+        <button id="dictStatsBtn" aria-pressed="false" class="text-xs text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 px-3 py-2 rounded shadow-sm transition-colors" title="NULL 率と相異なり数を数える（行数が多いと少し待ちます）">統計も出す</button>
+        <button id="dictCopyBtn" class="text-xs text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 px-3 py-2 rounded shadow-sm transition-colors" title="いま見えている内容を Markdown の表としてコピー">Markdown コピー</button>
+      </div>
+      <div id="dictBody" data-i18n-skip class="overflow-auto flex-1 border border-gray-200 rounded min-h-[10rem]"></div>
+      <div id="dictNote" data-i18n-skip class="text-xs text-gray-500 shrink-0"></div>
+      <div class="text-xs text-gray-500 shrink-0">表名をクリックすると、その表の先頭 100 行を見に行きます。</div>
+    </div>
+  </div>
+
+  <!-- ============================================================================ -->
+  <!-- モーダル: CSV の取り込み（読む前に見せる）
+       以前はファイルを選んで「取り込む」を押すだけで、押した後にしか結果が判らなかった。
+       日本のデータでは 2 つの失敗が黙って起きる:
+         ・Excel が既定で書く Shift_JIS を UTF-8 として読み、中身が文字化けする
+         ・日本語のヘッダーは識別子にならず、取り込み自体が弾かれる
+       どちらも「押す前に見えていれば起きない」ので、先頭 20 行を必ず見せる -->
+  <!-- ============================================================================ -->
+  <div id="csvModal" role="dialog" aria-modal="true" aria-labelledby="csvModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+    <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
+    <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-5xl p-6 m-4 flex flex-col gap-3 max-h-[88vh]">
+      <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
+        <h2 id="csvModalTitle" class="text-lg font-bold text-gray-800">CSV の取り込み <span id="csvFileInfo" data-i18n-skip class="text-sm font-normal text-gray-500"></span></h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
+      </div>
+
+      <!-- 読み方の指定。変えるとプレビューがその場で作り直される -->
+      <div class="flex flex-wrap items-end gap-3 shrink-0 text-xs">
+        <div class="flex flex-col gap-1">
+          <label class="text-gray-600 font-medium" for="csvEncoding">文字コード</label>
+          <select id="csvEncoding" class="bg-gray-50 border border-gray-300 text-gray-800 rounded px-2 py-1.5 outline-none focus:border-blue-500 cursor-pointer">
+            <option value="auto">自動判定</option>
+            <option value="utf-8">UTF-8</option>
+            <option value="shift_jis">Shift_JIS（Excel の既定）</option>
+            <option value="euc-jp">EUC-JP</option>
+            <option value="utf-16le">UTF-16 LE</option>
+          </select>
+        </div>
+        <div class="flex flex-col gap-1">
+          <label class="text-gray-600 font-medium" for="csvDelimiter">区切り文字</label>
+          <select id="csvDelimiter" class="bg-gray-50 border border-gray-300 text-gray-800 rounded px-2 py-1.5 outline-none focus:border-blue-500 cursor-pointer">
+            <option value="auto">自動判定</option>
+            <option value=",">カンマ ,</option>
+            <option value="&#9;">タブ</option>
+            <option value=";">セミコロン ;</option>
+            <option value="|">縦棒 |</option>
+          </select>
+        </div>
+        <label class="flex items-center gap-1.5 text-gray-600 pb-1.5">
+          <input id="csvHasHeader" type="checkbox" checked class="rounded border-gray-300">
+          1 行目は見出し
+        </label>
+        <div class="flex flex-col gap-1">
+          <label class="text-gray-600 font-medium" for="csvDestSelect">取り込み先</label>
+          <select id="csvDestSelect" data-i18n-skip class="bg-gray-50 border border-gray-300 text-gray-800 rounded px-2 py-1.5 outline-none focus:border-blue-500 cursor-pointer"></select>
+        </div>
+        <div id="csvDestNameWrap" class="flex flex-col gap-1">
+          <label class="text-gray-600 font-medium" for="csvDestName">新しい表の名前</label>
+          <input id="csvDestName" type="text" autocomplete="off" placeholder="例: sales_2026" aria-describedby="csvDestNameHint" class="bg-gray-50 border border-gray-300 text-gray-800 rounded px-2 py-1.5 outline-none focus:border-blue-500">
+          <!-- 名前の規則は、弾かれてから知るのでは遅い。打つ前に言う -->
+          <p id="csvDestNameHint" class="text-xs text-gray-500 leading-snug">英数字と _ だけ。日本語は使えません（列の見出しは日本語のままで大丈夫です）。</p>
+        </div>
+        <label class="flex items-center gap-1.5 text-gray-600 pb-1.5">
+          <input id="csvReplaceRows" type="checkbox" class="rounded border-gray-300">
+          取り込む前に既存の行を削除する
+        </label>
+      </div>
+
+      <!-- 気づいてほしいことだけを出す帯（文字化け・使えない見出し） -->
+      <div id="csvWarn" data-i18n-skip class="hidden shrink-0 text-xs rounded border px-3 py-2 leading-relaxed"></div>
+
+      <!-- プレビュー。1 行目は列名の入力欄と型、その下に実データ -->
+      <div id="csvPreview" data-i18n-skip class="overflow-auto flex-1 border border-gray-200 rounded min-h-[8rem]"></div>
+
+      <div class="flex items-center justify-between gap-3 shrink-0">
+        <p id="csvHint" data-i18n-skip class="text-xs text-gray-500 leading-relaxed"></p>
+        <div class="flex gap-2 shrink-0">
+          <!-- この画面へ他の経路（コマンドパレット等）から来ると、ファイルを選ぶ手段が
+               どこにも無く、設定だけが並んで行き止まりになっていた。ここにも入口を置く -->
+          <button id="csvPickBtn" class="text-blue-700 border border-blue-300 bg-blue-50 hover:bg-blue-100 px-4 py-2 rounded text-sm transition-colors">ファイルを選ぶ…</button>
+          <button class="closeModalBtn text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 px-4 py-2 rounded text-sm transition-colors">やめる</button>
+          <button id="csvImportRunBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">この内容で取り込む</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================================================================ -->
+  <!-- モーダル: クロス集計（SQL を書かずに GROUP BY する）
+       README の 3 つの用途のうち「手元のデータを集計したい」だけ、
+       最後の一歩が SQL に残っていた。組み立てた SQL は必ずエディタへ出す -->
+  <!-- ============================================================================ -->
+  <div id="pivotModal" role="dialog" aria-modal="true" aria-labelledby="pivotModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+    <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
+    <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-3xl p-6 m-4 flex flex-col gap-3 max-h-[88vh]">
+      <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
+        <h2 id="pivotModalTitle" class="text-lg font-bold text-gray-800">クロス集計</h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
+      </div>
+      <p class="text-xs text-gray-500 leading-relaxed shrink-0">
+        行・列・値を選ぶと SQL を組み立てます。<span class="font-medium">組み立てた SQL はエディタに入る</span>ので、
+        そこから手で書き足せます。列に広げる分類は、実際の値から作ります。
+      </p>
+      <div id="pivotBody" data-i18n-skip class="overflow-y-auto flex-1 min-h-[8rem]"></div>
+      <div class="shrink-0">
+        <div class="text-xs font-semibold text-gray-500 mb-1">組み立てた SQL</div>
+        <pre id="pivotPreview" data-i18n-skip class="w-full max-h-40 overflow-auto bg-gray-800 rounded-md p-3 text-xs font-mono text-green-400 whitespace-pre-wrap select-all"></pre>
+      </div>
+      <div id="pivotError" data-i18n-skip class="hidden text-sm text-amber-800 bg-amber-50 border border-amber-300 p-2.5 rounded shrink-0"></div>
+      <div class="pt-1 flex justify-end gap-2 shrink-0">
+        <button id="pivotCopyBtn" class="text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 px-4 py-2 rounded text-sm transition-colors">SQL をコピー</button>
+        <button id="pivotRunBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2 rounded text-sm font-medium transition-colors shadow-sm disabled:opacity-50 disabled:bg-gray-300">実行する</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================================================================ -->
+  <!-- モーダル: パフォーマンス（重いのはどのクエリか）
+       SHOW PROFILE / SHOW SLOW QUERIES はエンジンにあり、例文にも載っているのに
+       画面が無く、思い出した人が手で打つものになっていた -->
+  <!-- ============================================================================ -->
+  <div id="perfModal" role="dialog" aria-modal="true" aria-labelledby="perfModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+    <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
+    <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-4xl p-6 m-4 flex flex-col gap-3 max-h-[85vh]">
+      <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
+        <h2 id="perfModalTitle" class="text-lg font-bold text-gray-800">実行時間の記録</h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
+      </div>
+      <div class="flex flex-wrap items-center gap-3 shrink-0 text-xs">
+        <label class="flex items-center gap-1.5 text-gray-600">
+          遅いと見なす閾値
+          <input id="perfThreshold" type="number" min="0" step="10" class="w-24 bg-gray-50 border border-gray-300 text-gray-800 rounded px-2 py-1 outline-none focus:border-blue-500">
+          ミリ秒
+        </label>
+        <button id="perfRefreshBtn" class="text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 px-3 py-1.5 rounded transition-colors">更新</button>
+        <button id="perfClearBtn" class="text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 px-3 py-1.5 rounded transition-colors">記録を消す</button>
+      </div>
+      <div id="perfBody" data-i18n-skip class="overflow-y-auto flex-1 min-h-[8rem]"></div>
+      <div class="text-xs text-gray-500 shrink-0">SQL をクリックすると、その文をエディタへ戻します。</div>
     </div>
   </div>
 
   <!-- ============================================================================ -->
   <!-- モーダル: 列プロファイル（テーブルの中身を列ごとに要約する） -->
   <!-- ============================================================================ -->
-  <div id="profileModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+  <div id="profileModal" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
     <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-5xl p-6 m-4 flex flex-col gap-3 max-h-[85vh]">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
-        <h2 class="text-lg font-bold text-gray-800">Column Profile: <span id="profileTable" class="text-blue-600 font-mono text-base"></span>
-          <span id="profileRows" class="text-sm font-normal text-gray-400"></span></h2>
-        <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+        <h2 id="profileModalTitle" class="text-lg font-bold text-gray-800">列プロファイル: <span id="profileTable" data-i18n-skip class="text-blue-600 font-mono text-base"></span>
+          <span id="profileRows" data-i18n-skip class="text-sm font-normal text-gray-500"></span></h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
       </div>
       <div id="profileBody" data-i18n-skip class="overflow-auto flex-1 min-h-[8rem]"></div>
-      <div class="pt-2 flex justify-between items-center border-t border-gray-100 shrink-0 text-xs text-gray-400">
+      <div class="pt-2 flex justify-between items-center border-t border-gray-100 shrink-0 text-xs text-gray-500">
         <span>列名クリックでその列の分布クエリをエディタへ</span>
         <span id="profileNote"></span>
       </div>
@@ -634,18 +1515,26 @@
   <!-- ============================================================================ -->
   <!-- モーダル: ER 図（外部キーの関係を俯瞰する） -->
   <!-- ============================================================================ -->
-  <div id="erModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+  <div id="erModal" role="dialog" aria-modal="true" aria-labelledby="erModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
     <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-6xl p-6 m-4 flex flex-col gap-3 max-h-[90vh]">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
-        <h2 class="text-lg font-bold text-gray-800">Schema Diagram <span id="erCount" class="text-sm font-normal text-gray-400"></span></h2>
+        <h2 id="erModalTitle" class="text-lg font-bold text-gray-800">スキーマ図 <span id="erCount" data-i18n-skip class="text-sm font-normal text-gray-500"></span></h2>
+        <!-- 表が増えると横一列に伸びる（20 表で 3,548px）。
+             窓に収める / 拡大縮小できるようにする -->
+        <div class="flex items-center gap-1 ml-auto mr-2">
+          <button id="erFitBtn" class="text-xs text-gray-600 border border-gray-300 bg-white hover:bg-gray-100 px-2 py-1 rounded" title="図全体が見えるように縮める">全体を見る</button>
+          <button id="erZoomOutBtn" class="text-xs text-gray-600 border border-gray-300 bg-white hover:bg-gray-100 w-7 h-7 grid place-items-center rounded" aria-label="縮小" title="縮小">−</button>
+          <span id="erZoomLabel" data-i18n-skip class="text-xs text-gray-600 tabular-nums w-12 text-center">100%</span>
+          <button id="erZoomInBtn" class="text-xs text-gray-600 border border-gray-300 bg-white hover:bg-gray-100 w-7 h-7 grid place-items-center rounded" aria-label="拡大" title="拡大">＋</button>
+        </div>
         <div class="flex items-center gap-2">
-          <button id="erCopyBtn" class="text-gray-500 hover:text-gray-800 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-2.5 py-1 rounded shadow-sm transition-colors" title="SVG をクリップボードへコピー">Copy SVG</button>
-          <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+          <button id="erCopyBtn" class="text-gray-500 hover:text-gray-800 text-xs border border-gray-300 bg-white hover:bg-gray-50 px-2.5 py-1 rounded shadow-sm transition-colors" title="SVG をクリップボードへコピー">SVG をコピー</button>
+          <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
         </div>
       </div>
       <div id="erBody" data-i18n-skip class="overflow-auto flex-1 bg-gray-50 rounded border border-gray-200 min-h-[12rem]"></div>
-      <div class="pt-2 flex justify-between items-center border-t border-gray-100 shrink-0 text-xs text-gray-400">
+      <div class="pt-2 flex justify-between items-center border-t border-gray-100 shrink-0 text-xs text-gray-500">
         <span>実線＝外部キー（子 → 親）· 表クリックで SELECT をエディタへ</span>
         <span id="erNote"></span>
       </div>
@@ -655,22 +1544,66 @@
   <!-- ============================================================================ -->
   <!-- モーダル: キーボードショートカット一覧 -->
   <!-- ============================================================================ -->
-  <div id="shortcutModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+  <!-- ============================================================================ -->
+  <!-- モーダル: コマンドパレット（Ctrl+K）
+       機能がサイドバー・上部ツールバー・結果バー・6 枚のモーダル・コンソール・
+       ツリーの右クリックへ散っていて、知っている人しか辿り着けなくなっていた。
+       ここは「打った言葉に当たるもの」を、表・保存済みクエリ・履歴・例文・
+       操作コマンドから横断して出す 1 つの入口 -->
+  <!-- ============================================================================ -->
+  <div id="paletteModal" role="dialog" aria-modal="true" data-autofocus="paletteInput" aria-labelledby="paletteModalTitle" class="hidden fixed inset-0 z-50 flex items-start justify-center">
+    <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
+    <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-2xl m-4 mt-[8vh] flex flex-col max-h-[76vh] overflow-hidden">
+      <h2 id="paletteModalTitle" class="sr-only">コマンドパレット</h2>
+      <!-- 押して閉じられるようにする。Esc は脚注に書いてあるが、
+           マウスだけで使う人には「背景を狙う」しか無かった -->
+      <button class="closeModalBtn absolute right-2 top-2 z-10 text-gray-500 hover:text-gray-800 w-8 h-8 grid place-items-center rounded hover:bg-gray-100 text-lg leading-none" aria-label="閉じる" title="閉じる">✕</button>
+      <div class="flex items-center gap-2 px-4 py-3 border-b border-gray-200 shrink-0">
+        <svg class="w-4 h-4 text-gray-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+        <input id="paletteInput" type="text" autocomplete="off" spellcheck="false"
+               role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list"
+               placeholder="表・操作・保存済み・履歴・例文をまとめて探す"
+               class="flex-1 bg-transparent text-gray-800 text-sm outline-none">
+        <kbd class="font-mono text-[10px] bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5 text-gray-500 shrink-0">Esc</kbd>
+      </div>
+      <div id="paletteList" data-i18n-skip role="listbox" aria-label="候補" class="overflow-y-auto flex-1 py-1 min-h-[6rem]"></div>
+      <!-- 説明の文字は <div> に分ける。<kbd> と同じ要素に地の文を入れると、
+           翻訳の単位が「kbd のマークアップごと 1 つ」になり、辞書のキーに
+           class 属性まで入ってしまう（それを避けると英語表示で 3 語だけ日本語が残る） -->
+      <div class="px-4 py-2 border-t border-gray-200 text-[11px] text-gray-500 shrink-0 flex gap-4">
+        <div class="flex items-center gap-1"><kbd class="font-mono bg-gray-100 border border-gray-300 rounded px-1 py-0.5">↑ ↓</kbd><div>選ぶ</div></div>
+        <div class="flex items-center gap-1"><kbd class="font-mono bg-gray-100 border border-gray-300 rounded px-1 py-0.5">Enter</kbd><div>実行</div></div>
+        <div class="flex items-center gap-1"><kbd class="font-mono bg-gray-100 border border-gray-300 rounded px-1 py-0.5">&gt;</kbd><div>操作コマンドだけ</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="shortcutModal" role="dialog" aria-modal="true" aria-labelledby="shortcutModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
     <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-lg p-6 m-4 flex flex-col gap-4 max-h-[85vh]">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
-        <h2 class="text-lg font-bold text-gray-800">Keyboard Shortcuts</h2>
-        <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+        <h2 id="shortcutModalTitle" class="text-lg font-bold text-gray-800">キーボードショートカット</h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
       </div>
       <dl class="overflow-y-auto text-sm divide-y divide-gray-100">
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">コマンドパレット（表・操作・保存済み・履歴・例文をまとめて探す）</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + K</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">カーソル位置の文だけ実行</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Enter</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">エディタ全体を実行</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Shift + Enter</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">ワーカーで実行（画面が固まらない・途中で止められる）</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Alt + Enter</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">エディタ内を検索</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + F</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">エディタ内を置換</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + H</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">SQL を整形</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Shift + F</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">このクエリに名前を付けて残す</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Shift + K</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">クエリ履歴を遡る / 進む</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + ↑ / ↓</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">編集を取り消す / やり直す</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Z / Ctrl + Y</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">結果グリッド: 行頭 / 行末へ</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Home / End</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">結果グリッド: 表の先頭 / 末尾へ</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Home / End</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">結果グリッド: 20 行ずつ移動</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">PageUp / PageDown</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">結果グリッド: 見えている範囲を全選択</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + A</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">新しいエディタタブ</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Alt + T</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">エディタタブを閉じる</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Alt + W</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">n 枚目のエディタタブへ</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Alt + 1 〜 9</kbd></dd></div>
-        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">実行計画を見る（実行しない）</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Shift + E</kbd></dd></div>
+        <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">実行せずに確かめる（SELECT は実行計画、UPDATE / DELETE は対象になる行）</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Shift + E</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">データ画面（保存 / 読み込み / 入出力）</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Shift + D</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">このブラウザへ保存</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + S</kbd></dd></div>
         <div class="flex justify-between py-2 gap-4"><dt class="text-gray-600">ファイルへ保存（開いていれば上書き）</dt><dd><kbd class="font-mono text-xs bg-gray-100 border border-gray-300 rounded px-1.5 py-0.5">Ctrl + Shift + S</kbd></dd></div>
@@ -680,8 +1613,11 @@
       </dl>
       <div class="border-t border-gray-100 pt-3 text-xs text-gray-500 leading-relaxed shrink-0">
         結果グリッド: セルを<b>クリック</b>で値の詳細、<b>ダブルクリック</b>で直接編集（単一表の SELECT で
-        キー列が結果に含まれる場合のみ）。列見出しのクリックで並び替え。<br>
-        エディタタブ: 名前は SQL から自動で付き、<b>ダブルクリック</b>で任意の名前に変更できる。内容はブラウザに保存される。
+        キー列が結果に含まれる場合のみ）、<b>右クリック</b>でその値による絞り込み。
+        列見出しのクリックで並び替え、<b>▾</b> で列の要約、右端を<b>ドラッグ</b>で列幅。
+        見出しにフォーカスがあれば <b>Alt+↓</b> で要約、<b>Shift+←→</b> で列幅（<b>Shift+Home</b> で戻す）。<br>
+        エディタタブ: 名前は SQL から自動で付き、<b>ダブルクリック</b>で任意の名前に変更できる。内容はブラウザに保存される。<br>
+        保存済みクエリ: 左の一覧で<b>クリック</b>して読み込み、<b>ダブルクリック</b>で名前の変更。
       </div>
     </div>
   </div>
@@ -689,41 +1625,80 @@
   <!-- ============================================================================ -->
   <!-- モーダル: セル値の詳細表示（長いテキスト / JSON をそのまま読むため） -->
   <!-- ============================================================================ -->
-  <div id="cellModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+  <div id="cellModal" role="dialog" aria-modal="true" aria-labelledby="cellModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
     <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-2xl p-6 m-4 flex flex-col gap-3 max-h-[85vh]">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
-        <h2 class="text-lg font-bold text-gray-800">Cell Value: <span id="cellModalCol" class="text-blue-600 font-mono text-base"></span></h2>
-        <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+        <h2 id="cellModalTitle" class="text-lg font-bold text-gray-800">セルの値: <span id="cellModalCol" data-i18n-skip class="text-blue-600 font-mono text-base"></span></h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
       </div>
       <div class="flex items-center gap-3 text-xs text-gray-500 shrink-0">
-        <span>Type: <span id="cellModalType" class="font-mono text-gray-700"></span></span>
-        <span>Length: <span id="cellModalLen" class="font-mono text-gray-700"></span></span>
+        <span>型: <span id="cellModalType" data-i18n-skip class="font-mono text-gray-700"></span></span>
+        <span>長さ: <span id="cellModalLen" data-i18n-skip class="font-mono text-gray-700"></span></span>
         <button id="cellModalPretty" class="hidden ml-auto border border-gray-300 bg-white hover:bg-gray-50 px-2 py-1 rounded shadow-sm transition-colors">JSON整形</button>
       </div>
       <pre id="cellModalValue" data-i18n-skip class="flex-1 overflow-auto bg-gray-800 rounded-md p-3 text-xs font-mono text-green-400 whitespace-pre-wrap break-all shadow-inner select-all min-h-[6rem]"></pre>
       <div class="pt-2 flex justify-end gap-2 border-t border-gray-100 shrink-0">
-        <button id="cellModalCopy" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">Copy</button>
-        <button class="closeModalBtn bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">Close</button>
+        <button id="cellModalCopy" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">コピー</button>
+        <button class="closeModalBtn bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">閉じる</button>
       </div>
     </div>
   </div>
 
   <!-- ============================================================================ -->
+  <!-- モーダル: 名前を尋ねる（タブ名・保存済みクエリの名前）
+       以前は window.prompt を使っていた。素の見た目で画面から浮き、
+       文言はブラウザ任せで訳せず、長すぎる名前をその場で断ることもできない。
+       埋め込み先（iframe）では黙って無効化されることもある -->
+  <div id="askNameModal" role="dialog" aria-modal="true" data-autofocus="askNameInput" aria-labelledby="askNameTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+    <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
+    <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-sm p-6 m-4 flex flex-col gap-3">
+      <div class="flex justify-between items-center border-b border-gray-100 pb-3">
+        <h2 id="askNameTitle" data-i18n-skip class="text-base font-bold text-gray-800">名前</h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
+      </div>
+      <!-- 読み札が無く、読み上げでは「編集テキスト」としか言われなかった。
+           見出し（何の名前か）と注記（60 文字まで）を結びつける -->
+      <input id="askNameInput" type="text" maxlength="60" autocomplete="off" spellcheck="false"
+             aria-labelledby="askNameTitle" aria-describedby="askNameHint"
+             class="w-full border border-gray-300 rounded px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
+      <div id="askNameHint" data-i18n-skip class="text-xs text-gray-500">60 文字まで。空のままにすると既定の名前になります。</div>
+      <div class="pt-2 flex justify-end gap-2">
+        <button class="closeModalBtn bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors">キャンセル</button>
+        <button id="askNameOkBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2 rounded text-sm font-medium transition-colors shadow-sm">決定</button>
+      </div>
+    </div>
+  </div>
+
   <!-- モーダル: データクリア確認 -->
   <!-- ============================================================================ -->
-  <div id="clearConfirmModal" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+  <div id="clearConfirmModal" role="dialog" aria-modal="true" aria-labelledby="clearConfirmModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
     <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
     <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-sm p-6 m-4 flex flex-col gap-4">
       <div class="flex justify-between items-center border-b border-gray-100 pb-3">
-        <h2 class="text-lg font-bold text-red-600">Confirm Clear</h2>
-        <button class="closeModalBtn text-gray-400 hover:text-gray-600 text-xl font-bold leading-none">✕</button>
+        <h2 id="clearConfirmModalTitle" class="text-lg font-bold text-red-600">初期化の確認</h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
       </div>
-      <p class="text-sm text-gray-600 leading-relaxed">IndexedDB のデータを完全に削除し、初期状態のデータベースにリセットしますか？この操作は取り消せません。</p>
+      <p class="text-sm text-gray-600 leading-relaxed">このブラウザに保存したデータを完全に削除し、初期状態へ戻します。この操作は取り消せません。</p>
+      <!-- 何がどれだけ消えるのかを数で出す。
+           「取り消せません」だけでは、消してよい量なのかを判断できない。
+           文言は js/ui/data-io.js の renderClearSummary() が入れる -->
+      <ul id="clearSummary" data-i18n-skip class="text-xs text-gray-700 bg-red-50 border border-red-200 rounded px-3 py-2 space-y-0.5"></ul>
+
+      <!-- 実行の取り消し（5 段）は初期化を対象にしていない——全部消したあとに
+           戻す先が無いため。取り消せないなら、**消す前に控えを取る道**を
+           その場に置くしかない。最後の控えがいつかもここに出す
+           （文言は js/ui/data-io.js が入れる） -->
+      <div class="flex flex-col gap-2 border border-amber-200 bg-amber-50 rounded px-3 py-2">
+        <p id="clearBackupLine" data-i18n-skip class="text-xs text-amber-900 leading-relaxed">控えを取っていません。</p>
+        <div>
+          <button id="clearBackupBtn" type="button" class="text-xs text-amber-900 border border-amber-300 bg-white hover:bg-amber-100 px-3 py-1.5 rounded transition-colors">消す前に控えを取る</button>
+        </div>
+      </div>
       
       <div class="pt-3 flex justify-end gap-2">
-        <button class="closeModalBtn bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">Cancel</button>
-        <button id="execClearIdbBtn" class="bg-red-600 hover:bg-red-700 text-white px-5 py-2 rounded text-sm font-medium transition-colors shadow-sm">Clear Data</button>
+        <button class="closeModalBtn bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded text-sm font-medium transition-colors shadow-sm">キャンセル</button>
+        <button id="execClearIdbBtn" class="bg-red-600 hover:bg-red-700 text-white px-5 py-2 rounded text-sm font-medium transition-colors shadow-sm">初期化する</button>
       </div>
     </div>
   </div>
@@ -732,126 +1707,250 @@
   <!-- コンソール: 画面左下の実行ログ（表示/非表示をトグル可能） -->
   <!-- ============================================================================ -->
   <button id="consoleLauncher" class="fixed bottom-4 left-4 z-40 hidden inline-flex items-center gap-2 bg-gray-800 hover:bg-gray-700 text-gray-100 text-xs font-medium pl-3 pr-2.5 py-2 rounded-full shadow-lg border border-gray-700 transition-colors" title="コンソールを開く (Ctrl+`)">
-    <svg class="w-4 h-4 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1z"></path></svg>
+    <svg aria-hidden="true" class="w-4 h-4 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1z"></path></svg>
     Console
-    <span id="consoleBadge" class="bg-gray-700 text-gray-300 text-[10px] px-1.5 py-0.5 rounded-full min-w-[1.25rem] text-center">0</span>
+    <span id="consoleBadge" data-i18n-skip class="bg-gray-700 text-gray-200 text-[10px] px-1.5 py-0.5 rounded-full min-w-[1.25rem] text-center">0</span>
   </button>
 
   <div id="consolePanel" class="fixed bottom-4 left-4 z-50 hidden flex flex-col w-[420px] max-w-[calc(100vw-2rem)] h-[45vh] bg-gray-900 border border-gray-700 rounded-lg shadow-2xl overflow-hidden">
     <div class="flex items-center justify-between px-3 py-2 bg-gray-800 border-b border-gray-700 shrink-0">
       <div class="flex items-center gap-2 text-gray-200 text-xs font-semibold">
-        <svg class="w-4 h-4 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1z"></path></svg>
-        Console <span class="text-gray-500 font-normal">(<span id="consoleCount">0</span>)</span>
+        <svg aria-hidden="true" class="w-4 h-4 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M4 5h16a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1z"></path></svg>
+        Console <span class="text-gray-400 font-normal">(<span id="consoleCount">0</span>)</span>
       </div>
       <div class="flex items-center gap-1">
-        <button id="consoleCopyBtn" class="text-gray-400 hover:text-gray-100 text-[11px] px-2 py-1 rounded hover:bg-gray-700 transition-colors" title="ログをコピー">Copy</button>
-        <button id="consoleClearBtn" class="text-gray-400 hover:text-gray-100 text-[11px] px-2 py-1 rounded hover:bg-gray-700 transition-colors">Clear</button>
+        <!-- 種別の絞り込み。300 行の中から警告だけを探す手段が無かった -->
+        <select id="consoleFilter" data-i18n-skip aria-label="ログの種別で絞り込む" title="ログの種別で絞り込む"
+                class="bg-gray-800 border border-gray-700 text-gray-200 text-[11px] rounded px-1.5 py-1 outline-none focus:border-blue-500">
+          <option value="all">すべて</option>
+          <option value="error">エラー</option>
+          <option value="warn">警告</option>
+          <option value="query">クエリ</option>
+          <option value="info">情報</option>
+          <option value="success">成功</option>
+        </select>
+        <button id="consoleCopyBtn" class="text-gray-400 hover:text-gray-100 text-[11px] px-2 py-1 rounded hover:bg-gray-700 transition-colors" title="ログをコピー">コピー</button>
+        <button id="consoleClearBtn" class="text-gray-400 hover:text-gray-100 text-[11px] px-2 py-1 rounded hover:bg-gray-700 transition-colors">消す</button>
         <button id="consoleCloseBtn" class="text-gray-400 hover:text-gray-100 px-2 py-1 rounded hover:bg-gray-700 transition-colors leading-none text-sm" title="閉じる (Ctrl+`)">✕</button>
       </div>
     </div>
-    <div id="consoleBody" data-i18n-skip class="flex-1 overflow-y-auto p-3 font-mono text-xs text-gray-300 space-y-0.5"></div>
+    <div id="consoleBody" data-i18n-skip class="flex-1 overflow-y-auto p-3 font-mono text-xs text-gray-400 space-y-0.5"></div>
   </div>
 
   <!-- Engine: テーブル構造とSQLエンジン (engine-core が本体、他は prototype 拡張) -->
-  <script src="js/engine/table.js?v=17"></script>
-  <script src="js/engine/engine-core.js?v=51"></script>
-  <script src="js/engine/engine-expression.js?v=54"></script>
-  <script src="js/engine/engine-subquery.js?v=30"></script>
-  <script src="js/engine/engine-select.js?v=55"></script>
-  <script src="js/engine/engine-dml.js?v=35"></script>
-  <script src="js/engine/engine-ddl.js?v=50"></script>
-  <script src="js/engine/engine-transaction.js?v=13"></script>
-  <script src="js/engine/engine-io.js?v=24"></script>
+  <!-- すべて defer で読む。
+       素のスクリプトを 40 本並べる構成なので、defer が無いと 1 本ごとに
+       HTML の解析が止まる（合計 2.0MB／実測で DOMContentLoaded まで 890ms）。
+       defer は **書いた順の実行を保つ**ので、この並び（engine → storage → ui →
+       api → main）の依存関係はそのまま。DOM の構築を待ってから走るので、
+       読み込み時に getElementById する側にとってもむしろ安全になる -->
+  <script defer src="js/engine/table.js?v=71cd72"></script>
+  <script defer src="js/engine/engine-params.js?v=a0fb02"></script>
+  <script defer src="js/engine/engine-core.js?v=9f067f"></script>
+  <script defer src="js/engine/engine-expr-lib.js?v=aec36b"></script>
+  <script defer src="js/engine/engine-expression.js?v=33b490"></script>
+  <script defer src="js/engine/engine-subquery.js?v=d74f00"></script>
+  <script defer src="js/engine/engine-select.js?v=12e1fc"></script>
+  <script defer src="js/engine/engine-dml.js?v=ab84f3"></script>
+  <script defer src="js/engine/engine-ddl.js?v=a79e35"></script>
+  <script defer src="js/engine/engine-transaction.js?v=6a3436"></script>
+  <script defer src="js/engine/engine-io.js?v=116889"></script>
   <!-- Storage: IndexedDB 永続化 -->
-  <script src="js/storage/idb.js?v=6"></script>
+  <script defer src="js/storage/idb.js?v=e1f755"></script>
   <!-- UI: state と i18n を先頭に、描画系 → 入出力系の順で読み込む
        （i18n の t() は描画時に呼ばれるので、描画系より前に置く必要がある） -->
-  <script src="js/ui/state.js?v=3"></script>
-  <script src="js/ui/i18n.js?v=4"></script>
-  <script src="js/ui/i18n-en.js?v=3"></script>
-  <script src="js/ui/editor.js?v=28"></script>
-  <script src="js/ui/help.js?v=30"></script>
-  <script src="js/ui/modals.js?v=8"></script>
-  <script src="js/ui/schema-editor.js?v=5"></script>
-  <script src="js/ui/results.js?v=10"></script>
-  <script src="js/ui/table-tree.js?v=10"></script>
-  <script src="js/ui/schema-insight.js?v=3"></script>
-  <script src="js/ui/data-io.js?v=11"></script>
-  <script src="js/ui/query-runner.js?v=13"></script>
-  <script src="js/ui/console.js?v=6"></script>
+  <script defer src="js/ui/state.js?v=cc5870"></script>
+  <!-- Esc の受け口。ほかの UI が自分を登録するので、必ず先に読む -->
+  <script defer src="js/ui/dismiss.js?v=aa6355"></script>
+  <script defer src="js/ui/i18n.js?v=ea7be4"></script>
+  <!-- 英語の辞書（88KB）は静的に読まない。既定は日本語なので、
+       日本語で使う人が一度も引かない 88KB を毎回払っていた。
+       URL だけ渡し、EN を選んだときに js/ui/i18n.js が取り寄せる。
+       ?v= は tools/stamp-assets.mjs が下の行にも振る -->
+  <script>window.LUMINA_EN_DICT_URL = "js/ui/i18n-en.js?v=153781";</script>
+  <script defer src="js/ui/theme.js?v=573680"></script>
+  <!-- ショートカットの表記を、その機械の修飾キーへ（macOS で Ctrl と案内していた） -->
+  <script defer src="js/ui/platform-keys.js?v=2babb5"></script>
+  <script defer src="js/ui/editor.js?v=fee6cc"></script>
+  <script defer src="js/ui/editor-tools.js?v=c009c8"></script>
+  <script defer src="js/ui/params.js?v=2ed322"></script>
+  <script defer src="js/ui/help.js?v=cec0e4"></script>
+  <script defer src="js/ui/modals.js?v=7dde80"></script>
+  <script defer src="js/ui/schema-editor.js?v=cc7e8c"></script>
+  <script defer src="js/ui/results.js?v=9a1b6c"></script>
+  <script defer src="js/ui/chart.js?v=5af2d9"></script>
+  <script defer src="js/ui/diff.js?v=806e70"></script>
+  <script defer src="js/ui/report.js?v=e7aaf0"></script>
+  <script defer src="js/ui/table-tree.js?v=bb6eee"></script>
+  <script defer src="js/ui/schema-insight.js?v=a21d25"></script>
+  <script defer src="js/ui/dictionary.js?v=8b199e"></script>
+  <script defer src="js/ui/perf.js?v=8e3708"></script>
+  <script defer src="js/ui/pivot.js?v=5fb7ad"></script>
+  <script defer src="js/ui/data-io.js?v=6af725"></script>
+  <script defer src="js/ui/csv-import.js?v=63722e"></script>
+  <script defer src="js/ui/query-runner.js?v=aa65e9"></script>
+  <script defer src="js/ui/console.js?v=5c1f2d"></script>
+  <script defer src="js/ui/saved.js?v=71acb8"></script>
+  <script defer src="js/ui/share.js?v=c3e8a4"></script>
+  <script defer src="js/ui/palette.js?v=d1f7a7"></script>
+  <!-- 画面のどこへでも落とせる / 貼り付けられる入口 -->
+  <script defer src="js/ui/ingest.js?v=72266d"></script>
+  <!-- 初めて開いた人へ出す帯（閉じたら二度と出ない） -->
+  <script defer src="js/ui/first-run.js?v=8fe93f"></script>
+  <!-- 設定画面と、実行ログの窓の移動 -->
+  <script defer src="js/ui/settings.js?v=2bef2e"></script>
   <!-- API: 外部クエリ受付 (fetch インターセプト / window.LuminaDB / postMessage) -->
-  <script src="js/api/api.js?v=15"></script>
+  <!-- テストは既定で読み込まない（js/tests は製品コードより大きい）。
+       runtest / ?autotest=1 のときだけ js/tests/manifest.js が動的に読む -->
+  <script defer src="js/tests/manifest.js?v=b843aa"></script>
+  <script defer src="js/api/api.js?v=139a7e"></script>
   <!-- Tests & Bootstrap -->
-  <script src="js/tests/test-helpers.js?v=2"></script>
-  <script src="js/tests/test-suite-extra.js?v=15"></script>
-  <script src="js/tests/test-suite-features.js?v=5"></script>
-  <script src="js/tests/test-suite-fixes.js?v=3"></script>
-  <script src="js/tests/test-suite-v2.js?v=4"></script>
-  <script src="js/tests/test-suite-v3.js?v=2"></script>
-  <script src="js/tests/test-suite-v4.js?v=2"></script>
-  <script src="js/tests/test-suite-v5.js?v=2"></script>
-  <script src="js/tests/test-suite-v6.js?v=3"></script>
-  <script src="js/tests/test-suite-v7.js?v=3"></script>
-  <script src="js/tests/test-suite-v8.js?v=2"></script>
-  <script src="js/tests/test-suite-v9.js?v=1"></script>
-  <script src="js/tests/test-suite-v10.js?v=2"></script>
-  <script src="js/tests/test-suite-v11.js?v=1"></script>
-  <script src="js/tests/test-suite-v12.js?v=3"></script>
-  <script src="js/tests/test-suite-v13.js?v=5"></script>
-  <script src="js/tests/test-suite-v14.js?v=6"></script>
-  <script src="js/tests/test-suite-v15.js?v=2"></script>
-  <script src="js/tests/test-suite-v16.js?v=3"></script>
-  <script src="js/tests/test-suite-v17.js?v=5"></script>
-  <script src="js/tests/test-suite-v18.js?v=4"></script>
-  <script src="js/tests/test-suite-v19.js?v=3"></script>
-  <script src="js/tests/test-suite-v20.js?v=4"></script>
-  <script src="js/tests/test-suite-v21.js?v=5"></script>
-  <script src="js/tests/test-suite-v22.js?v=3"></script>
-  <script src="js/tests/test-suite-v23.js?v=5"></script>
-  <script src="js/tests/test-suite-v24.js?v=3"></script>
-  <script src="js/tests/test-suite-v25.js?v=4"></script>
-  <script src="js/tests/test-suite-v26.js?v=4"></script>
-  <script src="js/tests/test-suite-v27.js?v=6"></script>
-  <script src="js/tests/test-suite-v28.js?v=4"></script>
-  <script src="js/tests/test-suite-v29.js?v=5"></script>
-  <script src="js/tests/test-suite-v30.js?v=4"></script>
-  <script src="js/tests/test-suite-v31.js?v=4"></script>
-  <script src="js/tests/test-suite-v32.js?v=5"></script>
-  <script src="js/tests/test-suite-v33.js?v=8"></script>
-  <script src="js/tests/test-suite-v34.js?v=3"></script>
-  <script src="js/tests/test-suite-v35.js?v=2"></script>
-  <script src="js/tests/test-suite-v36.js?v=2"></script>
-  <script src="js/tests/test-suite-v37.js?v=2"></script>
-  <script src="js/tests/test-suite-v38.js?v=2"></script>
-  <script src="js/tests/test-suite-v39.js?v=2"></script>
-  <script src="js/tests/test-suite-v40.js?v=2"></script>
-  <script src="js/tests/test-suite-v41.js?v=2"></script>
-  <script src="js/tests/test-suite-v42.js?v=2"></script>
-  <script src="js/tests/test-suite-v43.js?v=2"></script>
-  <script src="js/tests/test-suite-v44.js?v=2"></script>
-  <script src="js/tests/test-suite-v45.js?v=2"></script>
-  <script src="js/tests/test-suite-v46.js?v=2"></script>
-  <script src="js/tests/test-suite-v47.js?v=2"></script>
-  <script src="js/tests/test-suite-v48.js?v=2"></script>
-  <script src="js/tests/test-suite-v49.js?v=2"></script>
-  <script src="js/tests/test-suite-v50.js?v=2"></script>
-  <script src="js/tests/test-suite-v51.js?v=2"></script>
-  <script src="js/tests/test-suite-v52.js?v=2"></script>
-  <script src="js/tests/test-suite-v53.js?v=2"></script>
-  <script src="js/tests/test-suite-v54.js?v=2"></script>
-  <script src="js/tests/test-suite-v55.js?v=2"></script>
-  <script src="js/tests/test-suite-v56.js?v=2"></script>
-  <script src="js/tests/test-suite-v57.js?v=1"></script>
-  <script src="js/tests/test-suite-v58.js?v=1"></script>
-  <script src="js/tests/test-suite-v59.js?v=1"></script>
-  <script src="js/tests/test-suite-v60.js?v=1"></script>
-  <script src="js/tests/test-suite-v61.js?v=1"></script>
-  <script src="js/tests/test-suite-v62.js?v=1"></script>
-  <script src="js/tests/test-suite-v63.js?v=1"></script>
-  <script src="js/tests/test-suite-v64.js?v=2"></script>
-  <script src="js/tests/test-suite-v65.js?v=1"></script>
-  <script src="js/tests/test-suite-v66.js?v=2"></script>
-  <script src="js/tests/test-suite.js?v=55"></script>
-  <script src="js/main.js"></script>
+  <script defer src="js/main.js?v=de5629"></script>
+  <!-- ============================================================================ -->
+  <!-- 設定 — 毎回は触らないものを 1 枚へ                                          -->
+  <!--                                                                              -->
+  <!-- 左上（見出しの右）に JP/EN・配色・Help が並び、そのすぐ下に大きなデータの   -->
+  <!-- ボタンがあった。**最初に目へ入る場所がいちばん密**という並びだったので、     -->
+  <!-- 使う頻度で分けてここへ畳んだ。                                               -->
+  <!--                                                                              -->
+  <!-- 配色は「◐ を押すと次へ回る」1 つのボタンだった。見出しの幅では 3 つ並べ      -->
+  <!-- られなかったためだが、ここは幅があるので**いまどれかが一目で判る形**にする。 -->
+  <!-- 回すボタン（#themeToggle）も残してある——コマンドパレットと既存の            -->
+  <!-- ショートカットがそれを指している                                             -->
+  <!-- ============================================================================ -->
+  <div id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" class="hidden fixed inset-0 z-50 flex items-center justify-center">
+    <div class="absolute inset-0 bg-gray-900/40 backdrop-blur-sm closeModalBg cursor-pointer"></div>
+    <div class="relative bg-white border border-gray-200 rounded-lg shadow-2xl w-full max-w-md p-6 m-4 flex flex-col gap-4 max-h-[85vh] overflow-y-auto">
+      <div class="flex justify-between items-center border-b border-gray-100 pb-3 shrink-0">
+        <h2 id="settingsModalTitle" class="text-lg font-bold text-gray-800">設定</h2>
+        <button class="closeModalBtn text-gray-500 hover:text-gray-600 text-xl font-bold leading-none" aria-label="閉じる" title="閉じる">✕</button>
+      </div>
+
+      <!-- 何がここにあるのかを、開いた瞬間に読めるようにする。
+           「設定」という名前だけでは、入るかどうかを決められない -->
+      <div id="settingsTabs" role="tablist" class="flex gap-1 border-b border-gray-200 shrink-0 -mt-1">
+        <button type="button" class="settingsTabBtn px-3 py-2 text-sm font-medium border-b-2 border-blue-600 text-blue-700" data-pane="settingsPaneView" role="tab" aria-selected="true">表示</button>
+        <button type="button" class="settingsTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="settingsPaneData" role="tab" aria-selected="false">データ</button>
+        <button type="button" class="settingsTabBtn px-3 py-2 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-800" data-pane="settingsPaneKeys" role="tab" aria-selected="false">キー操作</button>
+      </div>
+
+      <!-- ========================= 表示 ========================= -->
+      <div id="settingsPaneView" class="settingsPane flex flex-col gap-4">
+
+      <!-- 表示言語 -->
+      <div class="flex flex-col gap-2">
+        <div class="text-sm font-semibold text-gray-800">表示言語</div>
+        <p class="text-xs text-gray-500 leading-relaxed">画面の文言だけが変わります。エンジンのエラーは元から英語です。</p>
+        <div id="langToggle" data-i18n-skip class="flex border border-gray-300 rounded overflow-hidden text-sm leading-none w-fit" role="group" aria-label="Language">
+          <!-- ラベルは JP / EN。どちらの言語でも同じ幅・同じ読み方で選べるようにする
+               （説明は両言語を併記する。この箱は data-i18n-skip なので訳されない） -->
+          <button type="button" data-lang="ja" class="px-4 py-2 hover:bg-gray-100 transition-colors" title="日本語で表示 / Show in Japanese">日本語</button>
+          <button type="button" data-lang="en" class="px-4 py-2 hover:bg-gray-100 transition-colors border-l border-gray-300" title="英語で表示 / Show in English">English</button>
+        </div>
+      </div>
+
+      <!-- 配色 -->
+      <div class="flex flex-col gap-2">
+        <div class="text-sm font-semibold text-gray-800">配色</div>
+        <div id="themeChoice" class="flex border border-gray-300 rounded overflow-hidden text-sm leading-none w-fit" role="group" aria-label="配色">
+          <button type="button" data-theme-pref="auto" class="px-4 py-2 hover:bg-gray-100 transition-colors">自動</button>
+          <button type="button" data-theme-pref="light" class="px-4 py-2 hover:bg-gray-100 transition-colors border-l border-gray-300">明るい</button>
+          <button type="button" data-theme-pref="dark" class="px-4 py-2 hover:bg-gray-100 transition-colors border-l border-gray-300">暗い</button>
+        </div>
+        <p class="text-xs text-gray-500 leading-relaxed">「自動」は、この機械の設定に合わせます。</p>
+        <!-- 回すほうのボタン。コマンドパレットと既存の導線がこれを指しているので残す。
+             ここでは押せる必要が無いので、読み上げからも外して隠しておく -->
+        <button id="themeToggle" data-i18n-skip type="button" aria-live="off" aria-hidden="true" tabindex="-1"
+                class="hidden text-sm text-gray-500 border border-gray-300 rounded px-2 py-1 leading-none">◐</button>
+      </div>
+
+      <!-- 結果の行の高さ。1280x800 の実測で 1 行 29px・13 行だった。
+           詰めると 22px・17 行になる。既定は変えない（読みやすさが先） -->
+      <div class="flex flex-col gap-2">
+        <div class="text-sm font-semibold text-gray-800">結果の行の高さ</div>
+        <div id="densityChoice" class="flex border border-gray-300 rounded overflow-hidden text-sm leading-none w-fit" role="group" aria-label="結果の行の高さ">
+          <button type="button" data-density="normal" class="px-4 py-2 hover:bg-gray-100 transition-colors">標準</button>
+          <button type="button" data-density="tight" class="px-4 py-2 hover:bg-gray-100 transition-colors border-l border-gray-300">詰める</button>
+        </div>
+        <p class="text-xs text-gray-500 leading-relaxed">「詰める」にすると、1 画面に入る行が 3 割ほど増えます。</p>
+      </div>
+
+      <!-- 実行ログ -->
+      <div class="flex flex-col gap-2">
+        <div class="text-sm font-semibold text-gray-800">実行ログ</div>
+        <p class="text-xs text-gray-500 leading-relaxed">左下に出る小さな窓です。つまみを掴むと動かせます。</p>
+        <label class="flex items-center gap-2 text-sm text-gray-700">
+          <input id="consoleVisiblePref" type="checkbox" class="rounded border-gray-300">
+          <span>実行ログの入口を出す</span>
+        </label>
+      </div>
+
+      <!-- 変えたものを戻す道。**変えられる場所には、戻せる場所も要る**。
+           配色を「暗い」にしてから読みにくくなった人が、
+           どれを触ったのか思い出さずに済む -->
+      <div class="border-t border-gray-100 pt-3">
+        <button id="settingsResetBtn" type="button" class="text-xs text-gray-600 hover:text-gray-900 border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded transition-colors"
+                title="表示言語・配色・行の高さ・実行ログの入口を、はじめの状態へ戻します">表示の設定を既定へ戻す</button>
+      </div>
+      </div><!-- /settingsPaneView -->
+
+      <!-- ========================= データ ========================= -->
+      <div id="settingsPaneData" class="settingsPane hidden flex-col gap-4">
+      <!-- データ -->
+      <div class="flex flex-col gap-2">
+        <div class="text-sm font-semibold text-gray-800">データ</div>
+        <p class="text-xs text-gray-500 leading-relaxed">保存・読み込み・書き出し・テストデータ。左下の保存状態を押しても同じ画面が開きます。</p>
+        <button id="openDataBtn" data-opens="dataModal" title="保存・読み込み・書き出し・テストデータ (Ctrl+Shift+D)" class="w-full bg-white hover:bg-gray-100 border border-gray-300 py-2 rounded text-blue-600 font-medium transition-colors shadow-sm flex items-center justify-center gap-1.5">
+          <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 1.66 3.58 3 8 3s8-1.34 8-3V7M4 7c0 1.66 3.58 3 8 3s8-1.34 8-3M4 7c0-1.66 3.58-3 8-3s8 1.34 8 3m0 5c0 1.66-3.58 3-8 3s-8-1.34-8-3"/></svg>
+          データ — 保存 / 読み込み / 入出力
+        </button>
+      </div>
+
+      <!-- 控えを最後にいつ取ったか。自動保存はこのブラウザの中だけなので、
+           **端末が壊れたら一緒に消える**。ファイルへの控えがいつのものかは、
+           どこにも出ていなかった。文言は js/ui/data-io.js が入れる -->
+      <div class="flex flex-col gap-1 border-t border-gray-100 pt-3">
+        <div class="text-sm font-semibold text-gray-800">控え（ファイル）</div>
+        <p id="lastBackupLine" data-i18n-skip class="text-xs text-gray-500 leading-relaxed">まだ控えを取っていません。</p>
+      </div>
+      </div><!-- /settingsPaneData -->
+
+      <!-- ========================= キー操作 ========================= -->
+      <div id="settingsPaneKeys" class="settingsPane hidden flex-col gap-3">
+        <p class="text-xs text-gray-500 leading-relaxed">よく使うものだけを並べています。全部の一覧は下のボタンから開けます。</p>
+        <dl class="text-sm text-gray-700 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 items-center">
+          <dt><kbd class="border border-gray-300 bg-gray-50 rounded px-1.5 py-0.5 text-xs font-mono">Ctrl + Enter</kbd></dt>
+          <dd class="text-xs">カーソルのある文だけ実行</dd>
+          <dt><kbd class="border border-gray-300 bg-gray-50 rounded px-1.5 py-0.5 text-xs font-mono">Ctrl + S</kbd></dt>
+          <dd class="text-xs">このブラウザへ今すぐ保存</dd>
+          <dt><kbd class="border border-gray-300 bg-gray-50 rounded px-1.5 py-0.5 text-xs font-mono">Ctrl + K</kbd></dt>
+          <dd class="text-xs">操作を名前で探す</dd>
+          <dt><kbd class="border border-gray-300 bg-gray-50 rounded px-1.5 py-0.5 text-xs font-mono">Ctrl + F</kbd></dt>
+          <dd class="text-xs">編集欄の中を検索</dd>
+          <dt><kbd class="border border-gray-300 bg-gray-50 rounded px-1.5 py-0.5 text-xs font-mono">Ctrl + ↑ / ↓</kbd></dt>
+          <dd class="text-xs">前に実行した文を呼び戻す</dd>
+          <dt><kbd class="border border-gray-300 bg-gray-50 rounded px-1.5 py-0.5 text-xs font-mono">Esc</kbd></dt>
+          <dd class="text-xs">開いている画面を閉じる</dd>
+        </dl>
+        <div>
+          <button id="settingsShortcutsBtn" data-opens="shortcutModal" type="button" class="text-xs text-gray-600 hover:text-gray-900 border border-gray-300 bg-white hover:bg-gray-50 px-3 py-1.5 rounded transition-colors">全部の一覧を開く</button>
+        </div>
+      </div><!-- /settingsPaneKeys -->
+    </div>
+  </div>
+
+  <!-- ファイルを落としている最中だけ出る覆い。
+       落とせる場所がデータ画面の奥だけだったので、**その画面へ辿り着くには
+       落とせることを先に知っている必要がある**という順番になっていた。
+       常時置くと下が押せなくなるので、落としている最中だけ出す -->
+  <div id="dropOverlay" data-i18n-skip aria-hidden="true"
+       class="hidden fixed inset-0 z-50 bg-blue-600/10 backdrop-blur-sm pointer-events-none flex items-center justify-center">
+    <div class="bg-white border-2 border-dashed border-blue-500 rounded-lg shadow-2xl px-8 py-6 text-center">
+      <div class="text-3xl mb-2" aria-hidden="true">⬇</div>
+      <div class="text-base font-bold text-gray-800">ここに落として読み込む</div>
+      <div class="text-xs text-gray-600 mt-1">CSV / TSV / SQL / 控えのファイル（.lumina）</div>
+    </div>
+  </div>
+
 </body>
 </html>
